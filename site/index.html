@@ -1,0 +1,96 @@
+<!DOCTYPE html>
+<html lang="ja">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>熊本駅前・桜町BT バス発車案内（外部公開版）</title>
+<style>
+  :root { color-scheme: dark; }
+  * { box-sizing: border-box; }
+  body { margin: 0; font-family: -apple-system, "Hiragino Sans", "Noto Sans JP", sans-serif; background: #101418; color: #e8edf2; }
+  header { position: sticky; top: 0; background: #101418; padding: 8px 12px; border-bottom: 1px solid #2a323c; z-index: 10; }
+  .head-row { display: flex; align-items: center; gap: 10px; flex-wrap: wrap; }
+  #clock { font-size: 20px; font-weight: 700; }
+  #status { color: #9fb0c0; font-size: 12px; }
+  #refresh { margin-left: auto; background: #1d2733; color: #e8edf2; border: 1px solid #3a4656; border-radius: 8px; padding: 6px 12px; }
+  .chips { display: flex; gap: 6px; overflow-x: auto; padding: 8px 0 2px; }
+  .chip { flex: 0 0 auto; background: #1d2733; color: #c9d6e2; border: 1px solid #3a4656; border-radius: 999px; padding: 5px 12px; font-size: 14px; }
+  .chip.active { background: #ffb020; color: #191204; border-color: #ffb020; font-weight: 700; }
+  main { padding: 10px 12px 24px; max-width: 860px; margin: 0 auto; }
+  #hero { background: #182130; border: 1px solid #31405a; border-radius: 12px; padding: 12px 14px; margin-bottom: 12px; }
+  .hero-label { color: #9fb0c0; font-size: 13px; }
+  .hero-time { font-size: 44px; font-weight: 800; line-height: 1.1; }
+  .hero-state { font-size: 16px; margin-left: 10px; vertical-align: middle; }
+  .hero-main { font-size: 20px; font-weight: 700; }
+  .hero-sub { color: #9fb0c0; font-size: 13px; margin-top: 2px; }
+  .pf-head { margin: 14px 0 4px; font-weight: 700; color: #ffb020; }
+  .row { display: flex; align-items: baseline; gap: 8px; padding: 7px 4px; border-bottom: 1px solid #232c37; flex-wrap: wrap; }
+  .row .time { font-size: 19px; font-weight: 700; min-width: 52px; }
+  .row.compact .time { font-size: 16px; }
+  .row .pf { color: #ffb020; font-weight: 700; font-size: 12px; }
+  .row .route { font-weight: 700; color: #7fd4ff; }
+  .row .dest { font-weight: 600; }
+  .row .op { color: #9fb0c0; font-size: 12px; border: 1px solid #3a4656; border-radius: 6px; padding: 0 5px; }
+  .row .pos, .row .veh { color: #9fb0c0; font-size: 12px; }
+  .state { font-size: 13px; font-weight: 700; }
+  .st-delayed { color: #ff7a59; }
+  .st-ontime { color: #57d977; }
+  .st-notstarted, .st-unknown { color: #9fb0c0; }
+  .st-canceled { color: #ff5252; }
+  #destinations { margin-top: 16px; }
+  .dest-head { font-weight: 700; margin-bottom: 4px; }
+  .dest-row { padding: 5px 4px; border-bottom: 1px solid #232c37; font-size: 14px; }
+  .dest-label { display: inline-block; min-width: 5.5em; font-weight: 700; color: #7fd4ff; }
+  #alerts { margin-top: 18px; }
+  .alert { background: #2a2118; border: 1px solid #6b4d1f; border-radius: 8px; padding: 8px 10px; margin-bottom: 6px; font-size: 14px; }
+  .alert-none { color: #9fb0c0; font-size: 13px; }
+  .empty { color: #9fb0c0; padding: 12px 4px; }
+  footer { border-top: 1px solid #2a323c; padding: 14px 12px 30px; color: #9fb0c0; font-size: 12px; line-height: 1.7; max-width: 860px; margin: 0 auto; }
+  footer a { color: #7fd4ff; }
+  .credit { color: #c9d6e2; font-weight: 600; }
+  label.past { font-size: 13px; color: #9fb0c0; }
+</style>
+</head>
+<body>
+<header>
+  <div class="head-row">
+    <span id="clock">--:--</span>
+    <span id="status">読み込み中…</span>
+    <button id="refresh" type="button">更新</button>
+  </div>
+  <div class="chips" id="stop-tabs"></div>
+  <div class="chips" id="tabs"></div>
+  <label class="past"><input type="checkbox" id="show-past"> 発車済みも表示</label>
+</header>
+<main>
+  <section id="hero"></section>
+  <section id="list"></section>
+  <section id="destinations"></section>
+  <section id="alerts"></section>
+</main>
+<footer>
+  <div class="credit">このページは「バスきたくまさん オープンデータ」を利用して作成しています。</div>
+  <div>
+    データ出典: <a href="https://km.bus-vision.jp/kumamoto/view/opendataKuma.html" target="_blank" rel="noopener">バスきたくまさん オープンデータ</a>
+    （熊本県内のバス事業者が提供するGTFS／GTFS-RTデータを、表示用に加工して掲載しています）
+  </div>
+  <div>
+    ライセンス: <a href="https://creativecommons.org/licenses/by/4.0/" target="_blank" rel="noopener">クリエイティブ・コモンズ 表示 4.0 国際（CC BY 4.0）</a>
+  </div>
+  <div>
+    事業者公式HP:
+    <a href="https://www.kyusanko.co.jp/sankobus" target="_blank" rel="noopener">産交バス</a>／
+    <a href="https://www.kumamotodentetsu.co.jp/bus" target="_blank" rel="noopener">熊本電鉄バス</a>／
+    <a href="https://www.kuma-bus.co.jp" target="_blank" rel="noopener">熊本バス</a>／
+    <a href="https://www.kumamoto-toshibus.co.jp" target="_blank" rel="noopener">熊本都市バス</a>
+  </div>
+  <div>
+    遅れ状態の見方: 「運行前」は始発地の発車時刻より前、「運行不明」は始発地の発車時刻を過ぎても
+    リアルタイム情報が届いていない状態です（車両側の事情・運用変更・通信不良などを区別できないため、まとめて表示しています）。
+    時刻は予告なく変更される場合があります。実際の運行状況は各事業者の公式情報をご確認ください。
+  </div>
+</footer>
+<script src="gtfsrt.js"></script>
+<script src="app.js"></script>
+</body>
+</html>
