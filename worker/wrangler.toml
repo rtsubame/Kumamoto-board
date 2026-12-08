@@ -1,0 +1,23 @@
+# 熊本駅前バス発車案内ボード（外部公開版）— GTFS-RT 中継 Worker の設定
+# デプロイ方法は同ディレクトリの README.md を参照。
+
+name = "kumamoto-board-rt"
+main = "worker.js"
+compatibility_date = "2025-01-01"
+
+# workers.dev サブドメインでも利用できるようにする。
+# 独自ドメインの routes を使う場合も、この設定があると
+# https://kumamoto-board-rt.<アカウント>.workers.dev で動作確認できる。
+workers_dev = true
+
+# --- ルートの例（独自ドメイン／サブドメイン運用時）---
+# フロント（Cloudflare Pages）と同一ドメイン配下に /api/* を割り当てると、
+# ブラウザからは同一オリジン fetch になり CORS が不要になる（推奨構成）。
+# 独自ドメインを取得したら、下記のコメントを外してドメイン名を差し替える。
+#
+# routes = [
+#   { pattern = "example.com/api/*", zone_name = "example.com" },
+# ]
+#
+# サブドメインで分ける場合の例:
+#   { pattern = "board.example.com/api/*", zone_name = "example.com" }
