@@ -3,93 +3,318 @@
 <head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
-<title>熊本駅前・桜町BT バス発車案内（外部公開版）</title>
+<title>熊本 バス発車案内</title>
 <style>
-  :root { color-scheme: dark; }
+  :root {
+    color-scheme: dark;
+    --bg: #101214; --surface: #17191c; --surface-raised: #1e2126;
+    --text: #f2f0e9; --dim: #9aa0a3; --border: #2b2f36; --separator: #4a515b;
+    --accent: #d29a35; --on-accent: #000000; --accent-solid: #d29a35;
+    --held-bg: #3a2f1a; --delay: #cf6152;
+    --delay-sm: #d9a13e; --delay-md: #d92323; --delay-lg: #9e2b25;
+    --ontime: #7ca982; --alert: #d94835; --rt: #8ba3b8;
+    --radius: 10px;
+    --font-sans: "Zen Kaku Gothic New", "Hiragino Kaku Gothic ProN", "Noto Sans JP", system-ui, sans-serif;
+  }
+  html[data-theme="light"] {
+    color-scheme: light;
+    --bg: #ffffff; --surface: #f4f4f2; --surface-raised: #eaeae6;
+    --text: #191b1d; --dim: #595e64; --border: #d8d8d2; --separator: #a6a69e;
+    --accent: #86600a; --on-accent: #ffffff; --accent-solid: #e7b83d;
+    --held-bg: #f6e5c4; --delay: #b3372a;
+    --ontime: #27713c; --alert: #c93a26; --rt: #46657f;
+  }
   * { box-sizing: border-box; }
-  body { margin: 0; font-family: -apple-system, "Hiragino Sans", "Noto Sans JP", sans-serif; background: #101418; color: #e8edf2; }
-  header { position: sticky; top: 0; background: #101418; padding: 8px 12px; border-bottom: 1px solid #2a323c; z-index: 10; }
-  .head-row { display: flex; align-items: center; gap: 10px; flex-wrap: wrap; }
-  #clock { font-size: 20px; font-weight: 700; }
-  #status { color: #9fb0c0; font-size: 12px; }
-  #refresh { margin-left: auto; background: #1d2733; color: #e8edf2; border: 1px solid #3a4656; border-radius: 8px; padding: 6px 12px; }
-  .chips { display: flex; gap: 6px; overflow-x: auto; padding: 8px 0 2px; }
-  .chip { flex: 0 0 auto; background: #1d2733; color: #c9d6e2; border: 1px solid #3a4656; border-radius: 999px; padding: 5px 12px; font-size: 14px; }
-  .chip.active { background: #ffb020; color: #191204; border-color: #ffb020; font-weight: 700; }
-  main { padding: 10px 12px 24px; max-width: 860px; margin: 0 auto; }
-  #hero { background: #182130; border: 1px solid #31405a; border-radius: 12px; padding: 12px 14px; margin-bottom: 12px; }
-  .hero-label { color: #9fb0c0; font-size: 13px; }
-  .hero-time { font-size: 44px; font-weight: 800; line-height: 1.1; }
-  .hero-state { font-size: 16px; margin-left: 10px; vertical-align: middle; }
-  .hero-main { font-size: 20px; font-weight: 700; }
-  .hero-sub { color: #9fb0c0; font-size: 13px; margin-top: 2px; }
-  .pf-head { margin: 14px 0 4px; font-weight: 700; color: #ffb020; }
-  .row { display: flex; align-items: baseline; gap: 8px; padding: 7px 4px; border-bottom: 1px solid #232c37; flex-wrap: wrap; }
-  .row .time { font-size: 19px; font-weight: 700; min-width: 52px; }
-  .row.compact .time { font-size: 16px; }
-  .row .pf { color: #ffb020; font-weight: 700; font-size: 12px; }
-  .row .route { font-weight: 700; color: #7fd4ff; }
-  .row .dest { font-weight: 600; }
-  .row .op { color: #9fb0c0; font-size: 12px; border: 1px solid #3a4656; border-radius: 6px; padding: 0 5px; }
-  .row .pos, .row .veh { color: #9fb0c0; font-size: 12px; }
-  .state { font-size: 13px; font-weight: 700; }
-  .st-delayed { color: #ff7a59; }
-  .st-ontime { color: #57d977; }
-  .st-notstarted, .st-unknown { color: #9fb0c0; }
-  .st-canceled { color: #ff5252; }
-  #destinations { margin-top: 16px; }
-  .dest-head { font-weight: 700; margin-bottom: 4px; }
-  .dest-row { padding: 5px 4px; border-bottom: 1px solid #232c37; font-size: 14px; }
-  .dest-label { display: inline-block; min-width: 5.5em; font-weight: 700; color: #7fd4ff; }
-  #alerts { margin-top: 18px; }
-  .alert { background: #2a2118; border: 1px solid #6b4d1f; border-radius: 8px; padding: 8px 10px; margin-bottom: 6px; font-size: 14px; }
-  .alert-none { color: #9fb0c0; font-size: 13px; }
-  .empty { color: #9fb0c0; padding: 12px 4px; }
-  footer { border-top: 1px solid #2a323c; padding: 14px 12px 30px; color: #9fb0c0; font-size: 12px; line-height: 1.7; max-width: 860px; margin: 0 auto; }
-  footer a { color: #7fd4ff; }
-  .credit { color: #c9d6e2; font-weight: 600; }
-  label.past { font-size: 13px; color: #9fb0c0; }
+  html { font-size: 16px; }
+  @media (min-width: 1024px) { html { font-size: 17px; } }
+  @media (min-width: 1440px) { html { font-size: 18px; } }
+  @media (min-width: 1920px) { html { font-size: 19px; } }
+  body { margin: 0; font-family: var(--font-sans); background: var(--bg); color: var(--text); }
+  .tnum { font-variant-numeric: tabular-nums; }
+  button { min-height: 2rem; font-family: inherit; cursor: pointer; }
+  .wrap { max-width: 48rem; margin: 0 auto; }
+  @media (min-width: 1024px) { .wrap { max-width: 72rem; } }
+  @media (min-width: 1280px) { .wrap { max-width: 80rem; } }
+  @media (min-width: 1700px) { .wrap { max-width: 96rem; } }
+
+  header { position: sticky; top: 0; background: var(--bg); border-bottom: 1px solid var(--border); z-index: 20; }
+  .head-in { padding: 0.375rem 0.75rem 0.5rem; }
+  .head-row { display: flex; align-items: center; gap: 0.625rem; flex-wrap: wrap; }
+  #clock { font-size: 1.125rem; font-weight: 700; }
+  #status { color: var(--dim); font-size: 0.625rem; }
+  @media (min-width: 1024px) { #status { font-size: 0.75rem; } }
+  #theme-btn { margin-left: auto; background: var(--surface-raised); color: var(--dim); border: 1px solid var(--border); border-radius: 0.375rem; padding: 0.25rem 0.375rem; font-size: 0.625rem; }
+  #refresh { background: var(--accent-solid); color: var(--on-accent); border: none; border-radius: 0.375rem; padding: 0.25rem 0.625rem; font-size: 0.75rem; font-weight: 700; }
+  .chips { display: flex; gap: 0.375rem; overflow-x: auto; padding: 0.375rem 0 0.125rem; scrollbar-width: none; }
+  .chips::-webkit-scrollbar { display: none; }
+  .chip { flex: 0 0 auto; background: var(--surface-raised); color: var(--dim); border: 1px solid var(--border); border-radius: 0.375rem; padding: 0.25rem 0.5rem; font-size: 0.75rem; font-weight: 700; white-space: nowrap; }
+  .chip.term { padding: 0.375rem 0.5rem; font-size: 0.8125rem; font-weight: 900; }
+  @media (min-width: 1024px) { .chip.term { padding: 0.5rem 0.75rem; font-size: 0.9375rem; } }
+  .chip.active { background: var(--accent-solid); color: var(--on-accent); border-color: var(--accent-solid); }
+
+  main { padding: 0.5rem 0.75rem 1.5rem; }
+  .caution { background: var(--held-bg); border: 1px solid var(--accent); border-radius: var(--radius); padding: 0.5rem 0.625rem; font-size: 0.8125rem; margin-bottom: 0.625rem; }
+  .stale { color: var(--alert); font-size: 0.75rem; margin-bottom: 0.5rem; }
+  .empty, .loading { color: var(--dim); padding: 0.75rem 0.25rem; font-size: 0.875rem; }
+  .ended { text-align: center; padding: 2rem 1rem; }
+  .ended h2 { font-size: 1.125rem; margin: 0 0 0.5rem; }
+  .ended p { color: var(--dim); font-size: 0.875rem; }
+
+  /* ===== 全日行 ===== */
+  .row { display: flex; align-items: center; gap: 0.25rem; padding: 0.5rem 0.375rem; border-bottom: 1px solid var(--border); cursor: pointer; }
+  @media (min-width: 640px) { .row { gap: 0.75rem; padding: 0.5rem 0.75rem; } }
+  .row.departed { opacity: 0.5; }
+  .row.held { background: var(--held-bg); }
+  .pole-badge { flex: 0 0 auto; width: 2.25rem; height: 2.5rem; background: var(--surface-raised); display: flex; flex-direction: column; align-items: center; justify-content: center; }
+  @media (min-width: 640px) { .pole-badge { width: 2.75rem; height: 3rem; } }
+  .pole-badge .num { font-size: 1.25rem; font-weight: 900; line-height: 1; color: var(--accent); }
+  @media (min-width: 640px) { .pole-badge .num { font-size: 1.5rem; } }
+  .pole-badge .cap { font-size: 0.5rem; font-weight: 700; color: var(--dim); margin-top: 0.125rem; }
+  @media (min-width: 640px) { .pole-badge .cap { font-size: 0.5625rem; } }
+  .main-col { flex: 1 1 auto; min-width: 0; display: flex; flex-direction: column; gap: 0.125rem; }
+  .line1 { height: 1.75rem; display: flex; align-items: center; gap: 0.375rem; overflow: hidden; }
+  @media (min-width: 640px) { .line1 { height: 2rem; } }
+  .line2 { height: 1.25rem; display: flex; align-items: center; gap: 0.25rem; }
+  @media (min-width: 640px) { .line2 { height: 1.5rem; gap: 0.75rem; } }
+  .route-chip { flex: 0 0 auto; background: var(--surface-raised); color: var(--accent); padding: 0.125rem 0.375rem; font-size: 0.75rem; font-weight: 700; white-space: nowrap; }
+  .dest { font-weight: 700; flex: 1 1 auto; min-width: 3rem; }
+  .via { color: var(--dim); font-size: 0.75rem; flex: 1 1 auto; min-width: 0; }
+  .badge-outline { flex: 0 0 auto; border: 1px solid var(--accent); color: var(--accent); padding: 0.125rem 0.5rem; font-size: 0.75rem; font-weight: 900; white-space: nowrap; }
+  .tokkai { color: var(--accent); font-size: 0.75rem; font-weight: 900; white-space: nowrap; }
+  .cont-badge { flex: 0 0 auto; border: 1px solid var(--accent); color: var(--accent); padding: 0 0.375rem; font-size: 0.625rem; font-weight: 900; white-space: nowrap; }
+  .origin-badge { color: var(--accent); font-weight: 900; font-size: 0.75rem; white-space: nowrap; }
+  .pos-slot { flex: 0 0 auto; width: 3.75rem; text-align: right; font-size: 0.75rem; font-weight: 700; white-space: nowrap; overflow: hidden; }
+  @media (min-width: 640px) { .pos-slot { width: 4rem; } }
+  .delay-slot { flex: 0 0 auto; width: 3.75rem; text-align: right; white-space: nowrap; }
+  @media (min-width: 640px) { .delay-slot { width: 4.5rem; } }
+  .departed-badge { display: inline-block; background: var(--surface-raised); color: var(--dim); padding: 0.125rem 0.25rem; font-size: 0.75rem; font-weight: 700; }
+  @media (min-width: 640px) { .departed-badge { padding: 0.125rem 0.375rem; } }
+  .time-col { flex: 0 0 auto; width: 4.5rem; display: flex; flex-direction: column; gap: 0.125rem; }
+  @media (min-width: 640px) { .time-col { width: 5.5rem; } }
+  @media (min-width: 1024px) { .time-col { width: 6rem; } }
+  @media (min-width: 1280px) { .time-col { width: 6.5rem; } }
+  .time-line { height: 1.75rem; display: flex; align-items: center; justify-content: flex-end; gap: 0.125rem; }
+  @media (min-width: 640px) { .time-line { height: 2rem; } }
+  .time-line2 { height: 1.25rem; display: flex; align-items: center; justify-content: flex-end; gap: 0.125rem; }
+  @media (min-width: 640px) { .time-line2 { height: 1.5rem; } }
+  .sched-time { font-size: 1.25rem; font-weight: 700; }
+  @media (min-width: 640px) { .sched-time { font-size: 1.5rem; } }
+  .pred-time { font-size: 1rem; font-weight: 700; }
+  @media (min-width: 640px) { .pred-time { font-size: 1.125rem; } }
+  .vlabel { writing-mode: vertical-rl; font-size: 0.5rem; font-weight: 700; line-height: 1; color: var(--dim); flex: 0 0 auto; }
+  @media (min-width: 1024px) { .vlabel { font-size: 0.625rem; } }
+  .thin-strike { text-decoration-line: line-through; text-decoration-thickness: 1px; text-decoration-color: color-mix(in srgb, currentColor 45%, transparent); }
+  .op-col { flex: 0 0 auto; width: 2rem; display: flex; flex-direction: column; gap: 0.125rem; align-items: flex-end; }
+  @media (min-width: 640px) { .op-col { width: 2.25rem; } }
+  .op-chip { width: 1.75rem; height: 1.75rem; border: 2px solid var(--text); display: flex; align-items: center; justify-content: center; font-size: 0.6875rem; font-weight: 700; }
+  @media (min-width: 640px) { .op-chip { width: 2rem; height: 2rem; font-size: 0.75rem; } }
+  .op-chip.compact { width: 1.75rem; height: 1.75rem; font-size: 0.625rem; }
+  .veh-num { font-size: 0.75rem; color: var(--dim); height: 1.25rem; line-height: 1.25rem; white-space: nowrap; }
+  @media (min-width: 640px) { .veh-num { height: 1.5rem; line-height: 1.5rem; } }
+  .delay-chip { display: inline-block; font-size: 0.75rem; font-weight: 700; padding: 0.125rem 0.25rem; white-space: nowrap; }
+  @media (min-width: 640px) { .delay-chip { padding: 0.125rem 0.5rem; } }
+  .delay-plain { font-size: 0.75rem; font-weight: 700; white-space: nowrap; }
+  .pred-time.tier-sm, .pred-time.tier-md, .pred-time.tier-lg { padding: 0 0.25rem; }
+  .tier-sm { background: var(--delay-sm); color: #000; }
+  .tier-md { background: var(--delay-md); color: #fff; }
+  .tier-lg { background: var(--delay-lg); color: #fff; }
+  .alert-chip { display: inline-block; background: var(--alert); color: #fff; font-size: 0.75rem; font-weight: 900; padding: 0.125rem 0.25rem; white-space: nowrap; }
+  @media (min-width: 640px) { .alert-chip { padding: 0.125rem 0.5rem; } }
+  .st-ontime { color: var(--ontime); } .st-unknown { color: var(--accent); } .st-notstarted { color: var(--dim); }
+  .rt-badge { display: inline-block; border: 1px solid var(--rt); color: var(--rt); font-size: 0.75rem; font-weight: 700; padding: 0.125rem 0.25rem; white-space: nowrap; }
+  @media (min-width: 640px) { .rt-badge { padding: 0.125rem 0.5rem; } }
+
+  /* ===== まとめ行 ===== */
+  .pf-section { border-bottom: 3px solid var(--separator); display: flex; }
+  .pf-rail { flex: 0 0 auto; width: 2.25rem; padding: 0.375rem 0.25rem; text-align: center; }
+  @media (min-width: 420px) { .pf-rail { width: 2.75rem; } }
+  .pf-rail .num { font-size: 1.125rem; font-weight: 900; color: var(--accent); line-height: 1; }
+  @media (min-width: 420px) { .pf-rail .num { font-size: 1.25rem; } }
+  .pf-rail .cap { font-size: 0.5rem; font-weight: 700; color: var(--dim); }
+  @media (min-width: 420px) { .pf-rail .cap { font-size: 0.5625rem; } }
+  .pf-rail .rest1 { font-size: 0.5625rem; color: var(--accent); font-weight: 700; margin-top: 0.25rem; }
+  .pf-rows { flex: 1 1 auto; min-width: 0; }
+  .crow { display: flex; flex-wrap: nowrap; align-items: center; gap: 0.25rem; padding: 0.25rem 0.5rem; border-bottom: 1px solid var(--border); cursor: pointer; }
+  @media (min-width: 640px) { .crow { gap: 0.375rem; padding: 0.25rem 0.75rem; } }
+  .crow.departed { opacity: 0.5; }
+  .crow.held { background: var(--held-bg); }
+  .seg-chip { flex: 0 0 auto; display: flex; align-items: stretch; background: var(--surface-raised); overflow: hidden; }
+  .seg-chip .seg { padding: 0 0.25rem; font-size: 0.625rem; font-weight: 700; line-height: 1rem; color: var(--accent); white-space: nowrap; }
+  .seg-chip .seg + .seg { border-left: 1px solid var(--border); }
+  .seg-chip .seg.b { font-size: 0.5625rem; font-weight: 900; }
+  .crow .dest { font-size: 0.8125rem; line-height: 1.25rem; }
+  @media (min-width: 640px) { .crow .dest { font-size: 0.875rem; } }
+  @media (min-width: 1024px) { .crow .dest { font-size: 1rem; } }
+  .status-col { flex: 0 0 auto; width: 6.5rem; display: flex; flex-direction: column; gap: 0.125rem; text-align: right; }
+  @media (min-width: 640px) { .status-col { width: 7rem; } }
+  @media (min-width: 1024px) { .status-col { width: 8rem; } }
+  @media (min-width: 1280px) { .status-col { width: 9rem; } }
+  .status-line { height: 1.25rem; display: flex; align-items: center; justify-content: flex-end; gap: 0.25rem; }
+  .rot-slot { display: inline-flex; align-items: center; justify-content: flex-end; min-height: 1rem; }
+  .c-delay { font-size: 0.625rem; font-weight: 700; line-height: 1rem; padding: 0 0.25rem; white-space: nowrap; display: inline-block; }
+  .c-pos { font-size: 0.625rem; font-weight: 700; line-height: 1rem; white-space: nowrap; }
+  .c-alert { display: inline-block; background: var(--alert); color: #fff; font-size: 0.625rem; font-weight: 900; line-height: 1rem; padding: 0 0.25rem; white-space: nowrap; }
+  .c-rt { display: inline-block; border: 1px solid var(--rt); color: var(--rt); font-size: 0.5625rem; font-weight: 700; line-height: 1rem; padding: 0 0.125rem; white-space: nowrap; }
+  @media (min-width: 640px) { .c-rt { font-size: 0.625rem; padding: 0 0.25rem; } }
+  .ctime-col { flex: 0 0 auto; width: 5rem; display: flex; flex-direction: column; gap: 0.125rem; }
+  @media (min-width: 640px) { .ctime-col { width: 5.25rem; } }
+  @media (min-width: 1024px) { .ctime-col { width: 6rem; } }
+  @media (min-width: 1280px) { .ctime-col { width: 6.5rem; } }
+  .ctime-line { height: 1.25rem; display: flex; align-items: center; justify-content: flex-end; gap: 0.125rem; }
+  .ctime { font-size: 1rem; font-weight: 700; line-height: 1.25rem; }
+  @media (min-width: 640px) { .ctime { font-size: 1.125rem; } }
+  .ctime-pred { font-size: 1rem; font-weight: 700; line-height: 1.25rem; padding: 0 0.125rem; }
+  @media (min-width: 640px) { .ctime-pred { font-size: 1.125rem; } }
+  @media (min-width: 1024px) { .summary-grid { display: grid; grid-template-columns: 1fr 1fr; column-gap: 2rem; align-items: start; } }
+  @media (min-width: 1700px) { .summary-grid { grid-template-columns: 1fr 1fr 1fr; } }
+  .group-end { color: var(--dim); font-size: 0.75rem; padding: 0.375rem 0.5rem; }
+
+  /* ===== 主な行先チャンク ===== */
+  .feat-head { font-size: 1rem; font-weight: 900; margin: 1rem 0 0.25rem; }
+  .feat-sub { color: var(--dim); font-size: 0.625rem; margin-bottom: 0.5rem; }
+  .feat-group { border-bottom: 3px solid var(--separator); padding: 0.1875rem 0.5rem; }
+  @media (min-width: 640px) { .feat-group { padding: 0.1875rem 0.75rem; } }
+  .feat-group h3 { font-size: 0.6875rem; font-weight: 900; line-height: 1rem; margin: 0.125rem 0; }
+  @media (min-width: 420px) { .feat-group h3 { font-size: 0.75rem; } }
+  .chunk { display: flex; flex-wrap: nowrap; align-items: center; gap: 0.25rem; padding: 0.125rem 0; border-bottom: 1px solid var(--border); cursor: pointer; }
+  .chunk:last-child { border-bottom: none; }
+  .chunk.held { background: var(--held-bg); }
+  .chunk.departed { opacity: 0.5; }
+  .mini-chip { flex: 0 0 auto; background: var(--surface-raised); color: var(--accent); padding: 0 0.125rem; font-size: 0.5625rem; font-weight: 900; line-height: 0.75rem; white-space: nowrap; }
+  .mini-chip.route { font-weight: 700; }
+  .chunk .dest { font-size: 0.6875rem; line-height: 1rem; min-width: 3rem; }
+  @media (min-width: 1024px) { .chunk .dest { font-size: 0.8125rem; line-height: 1.25rem; } }
+  .chunk-status { flex: 0 0 auto; width: 5.5rem; height: 2rem; display: flex; align-items: center; justify-content: flex-end; }
+  @media (min-width: 640px) { .chunk-status { width: 6rem; } }
+  .chunk-time { flex: 0 0 auto; width: 4rem; display: flex; flex-direction: column; }
+  .chunk-time .ctime-line { height: 1rem; }
+  .chunk-time .ctime, .chunk-time .ctime-pred { font-size: 0.8125rem; line-height: 1rem; }
+  @media (min-width: 1024px) { .chunk-time .ctime, .chunk-time .ctime-pred { font-size: 0.9375rem; } }
+  .arr-stack { flex: 0 0 auto; width: 3.75rem; display: flex; flex-direction: column; text-align: right; }
+  .arr-line { height: 1rem; display: flex; align-items: center; justify-content: flex-end; gap: 0.125rem; font-size: 0.6875rem; color: var(--dim); }
+  @media (min-width: 1024px) { .arr-line { font-size: 0.8125rem; } }
+  .arr-line .alabel { font-size: 0.5625rem; }
+  .arr-line.pred { color: var(--text); font-weight: 700; }
+  .arr-line.tall { height: 2rem; }
+
+  /* ===== 転送チャンク ===== */
+  .tchunk { display: flex; flex-wrap: nowrap; align-items: center; gap: 0.25rem; padding: 0.125rem 0; }
+  .bt-chip { flex: 0 0 auto; border: 1px solid var(--accent); color: var(--accent); padding: 0 0.125rem; font-size: 0.5625rem; font-weight: 900; line-height: 0.75rem; white-space: nowrap; }
+  .tchunk-time { flex: 0 0 auto; width: 7rem; display: flex; align-items: center; justify-content: flex-end; gap: 0.125rem; }
+  @media (min-width: 1024px) { .tchunk-time { width: 9rem; } }
+  @media (min-width: 1280px) { .tchunk-time { width: 10rem; } }
+  .tchunk-extra { flex: 0 0 auto; width: 3rem; text-align: right; font-size: 0.5625rem; color: var(--dim); }
+  .tchunk-arr { flex: 0 0 auto; width: 7.25rem; text-align: right; font-size: 0.6875rem; color: var(--dim); white-space: nowrap; }
+  @media (min-width: 1024px) { .tchunk-arr { width: 10rem; } }
+  @media (min-width: 1280px) { .tchunk-arr { width: 11rem; } }
+  .tchunk-arr .pred { color: var(--text); font-weight: 700; }
+
+  /* ===== 運行情報 ===== */
+  #alerts { margin-top: 1.125rem; }
+  .alert-box { background: var(--surface); border: 1px solid var(--accent); border-radius: var(--radius); padding: 0.5rem 0.625rem; margin-bottom: 0.375rem; font-size: 0.875rem; }
+  .alert-none { color: var(--dim); font-size: 0.8125rem; }
+
+  /* ===== 詳細 ===== */
+  #detail-overlay { position: fixed; inset: 0; background: rgba(0,0,0,0.7); z-index: 30; display: none; overflow-y: auto; }
+  #detail-overlay.open { display: block; }
+  .detail-panel { background: var(--bg); max-width: 48rem; margin: 0 auto; min-height: 100%; }
+  @media (min-width: 640px) { .detail-panel { margin: 1rem auto; border: 1px solid var(--border); min-height: 0; } }
+  @media (min-width: 1024px) { .detail-panel { max-width: 64rem; } }
+  @media (min-width: 1280px) { .detail-panel { max-width: 80rem; } }
+  .detail-head { padding: 0.625rem 0.75rem; border-bottom: 1px solid var(--border); }
+  .detail-head .l1 { display: flex; align-items: center; gap: 0.5rem; }
+  .detail-head .dest { font-size: 1rem; font-weight: 900; }
+  .detail-head .l2 { display: flex; align-items: center; gap: 0.5rem; flex-wrap: wrap; margin-top: 0.375rem; font-size: 0.75rem; }
+  .detail-note { padding: 0.375rem 0.75rem; color: var(--dim); font-size: 0.75rem; border-bottom: 1px solid var(--border); }
+  #detail-close { margin-left: auto; background: var(--surface-raised); color: var(--text); border: 1px solid var(--border); border-radius: 0.375rem; padding: 0.375rem 0.75rem; font-size: 0.875rem; }
+  .section-label { padding: 0.5rem 0.75rem 0.25rem; color: var(--accent); font-weight: 900; font-size: 0.75rem; }
+  .dstop { display: flex; gap: 0.75rem; padding: 0 0.75rem; }
+  .dstop.passed { opacity: 0.5; }
+  .rail { flex: 0 0 auto; width: 0.75rem; display: flex; flex-direction: column; align-items: center; }
+  .dot { width: 0.75rem; height: 0.75rem; border-radius: 50%; border: 2px solid var(--dim); background: var(--bg); flex: 0 0 auto; margin-top: 0.25rem; }
+  .dot.boarding { border-color: var(--accent); background: var(--accent); }
+  .dot.current { border-color: var(--accent); background: var(--bg); }
+  .rail-line { width: 2px; flex: 1 1 auto; background: var(--border); min-height: 0.75rem; }
+  .dstop-body { flex: 1 1 auto; padding-bottom: 0.75rem; min-width: 0; }
+  .dstop-name { font-size: 0.875rem; line-height: 1.25rem; font-weight: 700; display: flex; align-items: center; gap: 0.375rem; flex-wrap: wrap; }
+  .dstop-name.strong { font-weight: 900; }
+  .d-badge { border: 1px solid var(--dim); color: var(--dim); padding: 0 0.25rem; font-size: 0.5625rem; font-weight: 700; line-height: 0.75rem; }
+  .d-badge.accent { border-color: var(--accent); color: var(--accent); font-weight: 900; }
+  .d-badge.nodrop { border: none; color: var(--dim); font-weight: 700; padding: 0 0.125rem; }
+  .d-badge.skip { background: var(--dim); color: var(--bg); border: none; }
+  .dstop-times { font-size: 0.75rem; line-height: 1rem; display: flex; gap: 0.5rem; flex-wrap: wrap; margin-top: 0.125rem; }
+  .dstop-times .fare { color: var(--dim); }
+  .dstop-times .late { color: var(--delay); font-weight: 700; }
+  .boundary-arr { font-size: 0.75rem; line-height: 1rem; display: flex; gap: 0.5rem; flex-wrap: wrap; margin-bottom: 0.125rem; }
+  .boundary-arr .blabel { color: var(--accent); font-weight: 900; }
+
+  /* ===== フッター・凡例 ===== */
+  footer { border-top: 1px solid var(--border); padding: 0.875rem 0.75rem 1.875rem; font-size: 0.75rem; line-height: 1.7; color: var(--dim); }
+  footer a { color: var(--accent); }
+  .credit { color: var(--text); font-weight: 600; }
+  #legend { display: none; margin-top: 0.5rem; }
+  #legend.open { display: block; }
+  #legend h4 { color: var(--text); margin: 0.75rem 0 0.25rem; font-size: 0.8125rem; }
+  #legend p { margin: 0.25rem 0; }
+  #legend-toggle, #force-btn { background: var(--surface-raised); color: var(--text); border: 1px solid var(--border); border-radius: 0.375rem; padding: 0.25rem 0.625rem; font-size: 0.75rem; }
+  #force-btn.on { background: var(--accent-solid); color: var(--on-accent); font-weight: 700; }
+  .mq { overflow: hidden; white-space: nowrap; }
+  .mq-inner { display: inline-block; white-space: nowrap; will-change: transform; }
 </style>
 </head>
 <body>
 <header>
-  <div class="head-row">
-    <span id="clock">--:--</span>
-    <span id="status">読み込み中…</span>
-    <button id="refresh" type="button">更新</button>
+  <div class="wrap head-in">
+    <div class="head-row">
+      <span id="clock" class="tnum">--:--</span>
+      <span id="status">発車情報を読み込み中…</span>
+      <button id="theme-btn" type="button">ダーク／ライト</button>
+      <button id="refresh" type="button">更新</button>
+    </div>
+    <div class="chips" id="stop-tabs"></div>
+    <div class="chips" id="tabs"></div>
   </div>
-  <div class="chips" id="stop-tabs"></div>
-  <div class="chips" id="tabs"></div>
-  <label class="past"><input type="checkbox" id="show-past"> 発車済みも表示</label>
 </header>
-<main>
-  <section id="hero"></section>
-  <section id="list"></section>
-  <section id="destinations"></section>
+<main class="wrap">
+  <div id="caution"></div>
+  <div id="stale"></div>
+  <section id="content"></section>
   <section id="alerts"></section>
 </main>
-<footer>
-  <div class="credit">このページは「バスきたくまさん オープンデータ」を利用して作成しています。</div>
-  <div>
-    データ出典: <a href="https://km.bus-vision.jp/kumamoto/view/opendataKuma.html" target="_blank" rel="noopener">バスきたくまさん オープンデータ</a>
-    （熊本県内のバス事業者が提供するGTFS／GTFS-RTデータを、表示用に加工して掲載しています）
+<footer class="wrap">
+  <div class="credit">データ：バスきたくまさん オープンデータ（CC BY 4.0）</div>
+  <div style="margin-top:0.5rem">
+    <button id="legend-toggle" type="button">凡例とデータについて ▽ 開く</button>
+    <button id="force-btn" type="button">開発用表示 OFF</button>
+    <span id="force-desc">開発用：発車済みの便も含めて1日分を表示（「本日の運行は終了しました」画面も出ません）</span>
   </div>
-  <div>
-    ライセンス: <a href="https://creativecommons.org/licenses/by/4.0/" target="_blank" rel="noopener">クリエイティブ・コモンズ 表示 4.0 国際（CC BY 4.0）</a>
-  </div>
-  <div>
-    事業者公式HP:
-    <a href="https://www.kyusanko.co.jp/sankobus" target="_blank" rel="noopener">産交バス</a>／
-    <a href="https://www.kumamotodentetsu.co.jp/bus" target="_blank" rel="noopener">熊本電鉄バス</a>／
-    <a href="https://www.kuma-bus.co.jp" target="_blank" rel="noopener">熊本バス</a>／
-    <a href="https://www.kumamoto-toshibus.co.jp" target="_blank" rel="noopener">熊本都市バス</a>
-  </div>
-  <div>
-    遅れ状態の見方: 「運行前」は始発地の発車時刻より前、「運行不明」は始発地の発車時刻を過ぎても
-    リアルタイム情報が届いていない状態です（車両側の事情・運用変更・通信不良などを区別できないため、まとめて表示しています）。
-    時刻は予告なく変更される場合があります。実際の運行状況は各事業者の公式情報をご確認ください。
+  <div id="legend">
+    <h4>表示の見方</h4>
+    <p>並び順は定刻順です。発車時刻には小さい縦書きの「定刻」ラベルが付き、遅れの状態は、全タブで発車時刻の近くに表示します。</p>
+    <p><strong>○分遅れ：</strong>直前に発車したバス停での実測の遅れ（実績発車時刻−定刻）。実測が定刻どおりなら「定刻」。遅れの大きさで色分け（1〜2分は軽微な遅れとして装飾なし、3〜4分＝黄、5〜9分＝明るい赤、10分以上＝暗い赤）。まだどのバス停も発車していない便には実測がないため表示しません。</p>
+    <p><strong>発車時刻の表示（定刻→予測）：</strong>遅れている便（このバス停での発車予測が定刻より遅い便）は、定刻の時刻に横線を引いて、発車予測時刻を表示します（まとめタブと主な行先では矢印「→」の後ろに、すべて・のりば別タブでは2行目に表示します）。予測時刻には小さい縦書きの「予測」ラベルが付き、色はそのバス停での予測の遅れ（予測−定刻）の大きさで色分けします（1〜2分は軽微な遅れとして装飾なし、3〜4分＝黄、5〜9分＝明るい赤、10分以上＝暗い赤。実測の遅れではなく予測の遅れで判定します）。予測がない便と、予測が定刻どおりの便は定刻の時刻のみを表示します。まとめタブと主な行先では、「○分遅れ」と現在位置を数秒ごとに交互に表示します。この切り替えのタイミングは、行先表示のスクロールとも全行で同期しています（切り替わる瞬間にスクロールは先頭に戻ります）。</p>
+    <p><strong>定刻：</strong>リアルタイム情報あり・遅れなし（実測・予測のどちらもない場合）。</p>
+    <p><strong>運行前：</strong>始発地の発車時刻前。</p>
+    <p><strong>位置不明：</strong>始発地の発車時刻を過ぎてもリアルタイム情報なし。運行中だが届いていない／車両が前便から回っていない／運休、の判別はできません。発車したかどうか分からないため、始発バス停の発車時刻から30分と、このバス停の発車時刻から15分の両方を過ぎるまでは「発車済み」にせず、この状態のまま一覧に残して表示します（まとめタブでは通常の次の2便に加えて表示します）。この保留中の便は、過ぎた便と分かるよう行全体の背景色を変えて表示します。</p>
+    <p><strong>表示テーマ：</strong>ヘッダーの「ダーク／ライト」切替で、黒背景と白背景を選べます。選択はこの端末に保存され、次回もそのまま使われます。</p>
+    <p><strong>RTなし：</strong>時刻表（予定）。公式時刻表のみで運行する便で、遅れ・現在位置などのリアルタイム情報はありません（対象は下の「データについて」）。</p>
+    <p><strong>現在位置：</strong>「○停前」など、接近中のバスの位置（発車・停車中は区別しません）。まとめタブと主な行先では「○分遅れ」と交互に表示します。</p>
+    <p id="legend-continuation"><strong>連続運行：</strong>都市バスの循環系統（O系統）で、同じ車両が前の周回から続けて運行することが車両位置情報で確認できた便に表示します（始発表示はしません）。車両がまだ前の周回を運行中の間は、現在位置に「○停前／到着」と表示することがあり、その場合は前の周回の遅れ状態と車両番号も引き継いで表示します（担当車両は運行中のため「運行前」にはなりません）。確認できていない便は通常の始発表示のままです。停車バス停詳細では、確認できた便は前の周回の停留所から続けて1本の路線図として表示します（境目の熊本駅前は1回だけ表示し、前の周回の到着とこの便の発車を併記します。各停留所の時刻はその周回自身の情報によるもので、運賃はこの便の乗車分のみです）。</p>
+    <p><strong>種別・経由の強調表示：</strong>都市間バスと空港リムジンは経由地を表示せず、該当便のみ種別・経由（特快、スーパーノンストップ、植木IC経由、各停、ノンストップ、大野インター経由、リゾラテラス経由など）を強調表示します。他路線の経由地は、幅に収まらない場合に枠内でスクロール表示します。</p>
+    <p><strong>停車バス停詳細：</strong>便をタップすると路線図形式で表示。各停留所の定刻と、その停留所自身のリアルタイム情報がある場合のみ実績（通過済み）・予測（これから先）、運賃（データがある場合のみ）、現在位置。開いたまま15秒ごとに更新されます。</p>
+    <p id="legend-featured"></p>
+    <p id="legend-transfer"><strong>桜町バスターミナルで乗り換え（特快）：</strong>阿蘇くまもと空港の行の下に、桜町バスターミナル始発の空港特快（AP-1）の次の2便を表示します（時刻は桜町BT発）。駅前からの直通便の待ちが長いとき、一般路線バスで桜町バスターミナルへ行って乗り換えるための案内で、駅前→桜町バスターミナルのバスは同じ欄の「桜町バスターミナル」行で確認してください。AP-2・AP-3は駅前にも停まるため含めません。</p>
+    <p><strong>降車不可：</strong>詳細で、乗車するバス停より後ろの降車できない停留所に表示します（乗車専用停留所など）。データに明記がある停留所のみ。</p>
+    <p><strong>運賃：</strong>詳細の運賃は乗車するバス停からの大人運賃。GTFS便はGTFSの運賃データ、RTなし（時刻表（予定））の便は事業者の運賃表に基づき、確認できない区間は表示しません。サンライズ号は期間制運賃のため表示なし。</p>
+    <h4>データについて</h4>
+    <p><strong>データ提供：</strong>本ボードは、バスきたくまさんで公開されているオープンデータ（GTFS / GTFS-RT）を利用しています。このデータはクリエイティブ・コモンズ 表示 4.0 国際ライセンス（CC BY 4.0）の下に提供されており、本ボードでは発車案内として表示するためにデータを加工しています。（<a href="https://km.bus-vision.jp/kumamoto/view/opendataKuma.html" target="_blank" rel="noopener">オープンデータ</a>／<a href="https://creativecommons.org/licenses/by/4.0/" target="_blank" rel="noopener">CC BY 4.0</a>）</p>
+    <p><strong>各事業者のホームページ：</strong><a href="https://www.kyusanko.co.jp/sankobus" target="_blank" rel="noopener">産交バス</a>／<a href="https://www.kumamotodentetsu.co.jp/bus" target="_blank" rel="noopener">熊本電鉄バス</a>／<a href="https://www.kuma-bus.co.jp" target="_blank" rel="noopener">熊本バス</a>／<a href="https://www.kumamoto-toshibus.co.jp" target="_blank" rel="noopener">熊本都市バス</a></p>
+    <p><strong>RTなしの便：</strong>西鉄バス運行のひのくに号、大分バス運行のやまびこ号、りんどう号、きりしま号、なんぷう号、サンライズ号。一覧では「RTなし」と表示します（路線図詳細のヘッダーでは「時刻表（予定）」）。公式時刻表の予定時刻のみで、リアルタイム情報はありません。詳細も公式時刻表の停留所・時刻です。</p>
+    <p id="legend-kirishima"><strong>きりしま号：</strong>14:30発・16:30発は鹿児島交通と南国交通の月替わり運行（14:30発は奇数月が鹿児島交通・偶数月が南国交通、16:30発はその逆）。ハイウェイバスドットコムで確認したパターンで表示します。</p>
+    <p><strong>サンライズ号：</strong>運行会社は産交バスと近鉄バスの隔日交代（発車オーライネットの掲載に基づく）。</p>
   </div>
 </footer>
+<div id="detail-overlay"><div class="detail-panel" id="detail-panel"></div></div>
 <script src="gtfsrt.js"></script>
 <script src="app.js"></script>
 </body>
