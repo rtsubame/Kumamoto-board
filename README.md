@@ -10,10 +10,15 @@ Museスペース「熊本 バス発車案内」を、Cloudflareの無料枠で�
 ```
 [GitHub Actions 日次] --前処理--> site/data.json（1日分の時刻表JSON）
 [訪問者のブラウザ] <--静的配信-- Cloudflare Pages（site/）
-[訪問者のブラウザ] --/api/rt--> Cloudflare Worker（中継のみ・解析しない）
+[訪問者のブラウザ] --/api/rt--> Cloudflare Pages Functions（中継のみ・解析しない）
                                     └── 共有キャッシュ13秒で
                                         km.bus-vision.jp の GTFS-RT 12本を束ねる
 ```
+
+※ RT中継の本線は Pages Functions（`site/functions/api/rt.js`）で、Pagesへの
+デプロイだけで同一オリジン `/api/rt` として有効になります（Worker単独デプロイや
+CORS設定は不要）。`worker/` は将来独自ドメイン構成で `/api/*` をWorkerへ
+分離する場合の代替として残しています。
 
 なぜ分離するのか（検証済みの制約）:
 
@@ -30,8 +35,9 @@ Museスペース「熊本 バス発車案内」を、Cloudflareの無料枠で�
 | 場所 | 内容 |
 |---|---|
 | `preprocess/` | `build_data.py` — GTFS→`site/data.json` の前処理（詳細は `preprocess/README.md`） |
-| `worker/` | GTFS-RT中継専用Worker（詳細は `worker/README.md`） |
+| `worker/` | GTFS-RT中継専用Worker（詳細は `worker/README.md`）。将来の独自ドメイン構成用の代替で、本線は `site/functions/` のPages Functions |
 | `site/` | 静的フロント（`index.html` / `app.js` / `gtfsrt.js`）。`data.json` は前処理で生成 |
+| `site/functions/` | Pages Functions: `api/rt.js` がGTFS-RT中継（本線）。Pagesデプロイで自動的に有効化 |
 | `local-dev/` | ローカル開発用RTプロキシ（Workerの代替） |
 | `.github/workflows/daily.yml` | 日次（04:00 JST）＋手動で前処理→Pagesデプロイ |
 
@@ -69,8 +75,9 @@ python3 -m http.server 8000 --directory site
 必要なもの: **Cloudflareアカウント（無料）** と **GitHubアカウント**（このリポジトリを置く）。
 
 1. Cloudflareにサインアップ（無料プラン。クレジットカード不要）
-2. Workerをデプロイ: `cd worker && npx wrangler login && npx wrangler deploy`
+2. （代替構成用）Workerをデプロイ: `cd worker && npx wrangler login && npx wrangler deploy`
    → `kumamoto-board-rt.<アカウント>.workers.dev` が発行される
+   ※ 本線のPages Functions方式ではこの手順は不要（RT中継は手順4のPagesデプロイで自動的に有効になる）
 3. このリポジトリをGitHubへpushし、リポジトリの Settings > Secrets に
    `CLOUDFLARE_API_TOKEN`（Pages編集権限）と `CLOUDFLARE_ACCOUNT_ID` を登録
 4. Actionsタブから `daily-build` を手動実行 → 前処理が走り、Pagesプロジェクト
