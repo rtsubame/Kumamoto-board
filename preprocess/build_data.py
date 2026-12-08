@@ -6,7 +6,10 @@
 4事業者（sankobus / dentetsu / kumabus / toshibus）の静的GTFSから、
 指定した運行日（サービス日）に、対象停留所（熊本駅前 親100339、
 桜町バスターミナル 親100002）へ停車する便だけを抽出し、
-ブラウザ描画用のコンパクトなJSONを出力する。
+ブラウザ描画用のコンパクトなJSONを出力する。あわせて、GTFSに無い
+都市間高速バスの「参考行」（公式時刻表由来、reference_data.json）を
+当日の分だけ生成して混ぜ、運賃（fare_rules のうち対象便分のみ）と
+経由地・種別バッジを便ごとに解決して同梱する。
 
 使い方:
   python3 build_data.py [--date YYYY-MM-DD] [--out PATH]
@@ -31,9 +34,11 @@
   },
   "stopNames": {"100339_1": "熊本駅前", ...},   # 登場する全停留所
   "operators": {"sankobus": {"name": "産交バス", "short": "産交", "hp": "..."} , ...},
+  "fares": {"<op>:<route_id>|<乗車停留所stop_id>": {"<降車停留所stop_id>": 価格円, ...}},
+  "referenceCaution": "年末年始の…" | null,
   "trips": [
     {
-      "id": "<op>:<trip_id>", "op": "sankobus",
+      "id": "<op>:<trip_id>", "op": "sankobus", "rid": "<route_id>",
       "route": "表示用系統コード（愛称変換・スラッシュ解決済み）",
       "raw": "元の系統コード",
       "dest": "最終停留所名",
@@ -42,6 +47,19 @@
       "seq": [[stop_id, stop_sequence, 発車秒], ...],  # 停車順
       "arr": {stop_sequence: 到着秒}  # 到着≠発車の停留所だけ。無ければ省略
       "np": [stop_sequence, ...]   # 乗車不可（pickup_type=1）のseq。無ければ省略
+      "nd": [stop_sequence, ...]   # 降車不可（drop_off_type=1）のseq。無ければ省略
+      "via": {"<乗車ポールstop_id>": ["経由地", ...]}  # 乗車停留所〜行先間に絞った経由地。無ければ省略
+      "badge": {"<乗車ポールstop_id>": "種別バッジ"}    # 無ければ省略
+    },
+    {  # 参考行（都市間高速バス）。seq は乗車ポールの1件のみで、詳細は ref に持つ
+      "id": "ref-<idKey>-<YYYYMMDD>-<HHMM>", "op": "<解決済み事業者キー>",
+      "route": "ひのくに号：…", "dest": "行先", "headsign": "行先",
+      "origin": 発車秒, "seq": [["<ポールstop_id>", 1, 発車秒]],
+      "badge": {"<ポールstop_id>": "種別バッジ"},   # 無い場合あり
+      "ref": {"bi": 乗車停留所のindex,
+              "stops": [{"n": "停留所名", "t": 秒|null, "b": "pickup"|"dropoff"|null,
+                          "pass": true?, "mark": "no_pickup"|"no_dropoff"?,
+                          "nextDay": true?, "fare": 円?}, ...]}
     }, ...
   ]
 }
@@ -53,8 +71,10 @@ import gzip
 import io
 import json
 import os
+import re
 import sys
 import time
+import unicodedata
 import urllib.request
 import zipfile
 
@@ -64,11 +84,82 @@ OPERATOR_INFO = {
     "dentetsu": {"name": "熊本電鉄バス", "short": "電鉄", "hp": "https://www.kumamotodentetsu.co.jp/bus"},
     "kumabus": {"name": "熊本バス", "short": "熊本", "hp": "https://www.kuma-bus.co.jp"},
     "toshibus": {"name": "熊本都市バス", "short": "都市", "hp": "https://www.kumamoto-toshibus.co.jp"},
+    # 参考行の事業者（GTFSフィードは無い）
+    "nishitetsu": {"name": "西鉄バス", "short": "西鉄"},
+    "nagasaki-kenei": {"name": "長崎県営バス", "short": "県営"},
+    "kagoshima": {"name": "鹿児島交通", "short": "鹿交"},
+    "nangoku": {"name": "南国交通", "short": "南国"},
+    "miyakoh": {"name": "宮崎交通", "short": "宮交"},
+    "kintetsu": {"name": "近鉄バス", "short": "近鉄"},
+    "oitabus": {"name": "大分バス", "short": "大分"},
 }
 GTFS_URL = "https://km.bus-vision.jp/gtfs/{op}/gtfsFeed"
 TARGET_PARENTS = {"100339": "熊本駅前", "100002": "桜町バスターミナル"}
 DAYCOLS = ["monday", "tuesday", "wednesday", "thursday", "friday", "saturday", "sunday"]
 JST = datetime.timezone(datetime.timedelta(hours=9))
+
+# ---------------------------------------------------------------------------
+# 参考行（都市間高速バス）の運行会社解決ルール等
+# （Museスペース版 server/src/actions.ts の確定仕様を移植）
+
+JP_HOLIDAYS = {
+    "2026-01-01", "2026-01-12", "2026-02-11", "2026-02-23", "2026-03-20",
+    "2026-04-29", "2026-05-03", "2026-05-04", "2026-05-05", "2026-05-06",
+    "2026-07-20", "2026-08-11", "2026-09-21", "2026-09-22", "2026-09-23",
+    "2026-10-12", "2026-11-03", "2026-11-23",
+    "2027-01-01", "2027-01-11", "2027-02-11", "2027-02-23", "2027-03-20",
+    "2027-03-22", "2027-04-29", "2027-05-03", "2027-05-04", "2027-05-05",
+    "2027-07-19", "2027-08-11", "2027-09-20", "2027-09-23", "2027-10-11",
+    "2027-11-03", "2027-11-23",
+}
+HINOKUNI_SPECIAL_UNCONFIRMED = {
+    "20261229", "20261230", "20261231", "20270101", "20270102", "20270103",
+}
+HINOKUNI_SPECIAL_CAUTION = (
+    "年末年始の特別ダイヤが未公表のため、西鉄バス運行分の時刻表（予定）を"
+    "表示していません（通常ダイヤとは異なります）。"
+)
+REF_OPERATOR_NAMES = {
+    "nishitetsu": "西鉄バス",
+    "sankobus": "九州産交バス",
+    "nagasaki-kenei": "長崎県営バス",
+    "kagoshima": "鹿児島交通",
+    "nangoku": "南国交通",
+    "miyakoh": "宮崎交通",
+    "kintetsu": "近鉄バス",
+    "oitabus": "大分バス",
+}
+SUNRISE_ANCHOR = datetime.date(2026, 12, 8)  # この日は九州産交バス
+NANPU_KAKUTEI_BT = "07:50"
+EKIMAE_POLE = "100339_7"
+EKIMAE_STOP_NAME = "熊本駅前"
+EK_HINOKUNI_WEEKDAY_TIMES = ["07:14", "09:59", "10:59", "12:29", "14:19", "20:59", "22:09"]
+EK_HINOKUNI_WEEKEND_TIMES = ["13:19", "18:19", "18:59", "19:59", "21:09", "22:09"]
+EK_RINDOU_TRIPS = [
+    ("07:28", "sankobus", "りんどう号：熊本駅前 → 長崎駅前", "長崎駅前", None),
+    ("14:28", "nagasaki-kenei", "りんどう号：熊本駅前 → 長崎駅前", "長崎駅前", None),
+    ("17:48", "nagasaki-kenei", "りんどう号：熊本駅前 → 長崎駅前", "長崎駅前", None),
+]
+EK_KIRISHIMA_TRIPS = [
+    ("06:08", "sankobus", "きりしま号：熊本駅前 → 鹿児島本港（高速船ターミナル）", "鹿児島本港（高速船ターミナル）", None),
+    ("08:48", "sankobus", "きりしま号：熊本駅前 → 鹿児島本港（高速船ターミナル）", "鹿児島本港（高速船ターミナル）", None),
+    ("10:48", "sankobus", "きりしま号：熊本駅前 → 鹿児島本港（高速船ターミナル）", "鹿児島本港（高速船ターミナル）", None),
+]
+EK_NANPU_TRIPS = [
+    ("06:38", "sankobus", "なんぷう号：熊本駅前 → 宮崎駅", "宮崎駅", "ノンストップ"),
+    ("07:38", "sankobus", "なんぷう号（各停）：熊本駅前 → 宮崎駅", "宮崎駅", "各停"),
+    ("09:48", "sankobus", "なんぷう号：熊本駅前 → 宮崎駅", "宮崎駅", "ノンストップ"),
+    ("12:18", "sankobus", "なんぷう号：熊本駅前 → 宮崎駅", "宮崎駅", "ノンストップ"),
+    ("14:08", "miyakoh", "なんぷう号：熊本駅前 → 宮崎駅", "宮崎駅", "ノンストップ"),
+    ("14:58", "miyakoh", "なんぷう号：熊本駅前 → 宮崎駅", "宮崎駅", "ノンストップ"),
+    ("15:38", "miyakoh", "なんぷう号：熊本駅前 → 宮崎駅", "宮崎駅", "ノンストップ"),
+    ("17:18", "miyakoh", "なんぷう号：熊本駅前 → 宮崎駅", "宮崎駅", "ノンストップ"),
+    ("18:28", "miyakoh", "なんぷう号：熊本駅前 → 宮崎駅", "宮崎駅", "ノンストップ"),
+]
+EK_YAMABIKO_TRIPS = [
+    ("13:20", "oitabus", "やまびこ号：熊本駅前 → 大分県庁正門前", "大分県庁正門前", "大野インター経由"),
+    ("16:50", "oitabus", "やまびこ号：熊本駅前 → 大分県庁正門前", "大分県庁正門前", "大野インター経由"),
+]
 
 
 def parse_hms(s):
@@ -77,6 +168,13 @@ def parse_hms(s):
         return None
     h, m, sec = s.split(":")
     return int(h) * 3600 + int(m) * 60 + int(sec)
+
+
+def hhmm_to_sec(s):
+    if not s:
+        return None
+    h, m = s.split(":")
+    return int(h) * 3600 + int(m) * 60
 
 
 def service_date_now():
@@ -176,6 +274,348 @@ def display_route(raw_code, long_name, dest_name, boarding_parent):
     return code
 
 
+# ---------------------------------------------------------------------------
+# 経由地（スペース版 computeViaPoints の移植）
+
+def norm_place_name(s):
+    s = re.sub(r"\s+", "", s or "")
+    s = re.sub(r"[（(][^）)]*[）)]$", "", s)
+    s = unicodedata.normalize("NFKC", s)
+    return s.replace("ッ", "ツ").replace("っ", "つ")
+
+
+def place_matches(point, stop_name):
+    p = norm_place_name(point)
+    s = norm_place_name(stop_name)
+    if not p or not s:
+        return False
+    return s == p or s.startswith(p) or p.startswith(s) or (len(p) >= 2 and p in s)
+
+
+def is_anchor_point(point, anchor):
+    n = norm_place_name(point)
+    if anchor == "sakuramachi":
+        return n in ("桜町バスターミナル", "熊本桜町バスターミナル", "桜町BT")
+    return n in ("熊本駅前", "熊本駅")
+
+
+NON_PLACE_POINTS = {"高速道路", "SNS", "各停", "急行", "快速", "直行", "ノンストップ", "深夜"}
+
+
+def route_points(route_long):
+    idx = route_long.find("：")
+    summary = route_long[idx + 1:] if 0 < idx <= 14 else route_long
+    points = []
+    for seg in summary.split("→"):
+        for p in re.split(r"[～・]", seg):
+            t = p.strip()
+            if t and t not in NON_PLACE_POINTS:
+                points.append(t)
+    return points
+
+
+def compute_via(route_long, headsign, stop_names_seq, boarding_idx, anchor):
+    """乗車停留所〜行先間に絞った経由地（スペース版 computeViaPoints 移植）。
+    stop_names_seq: 便の全停留所名（停車順）。boarding_idx: 乗車停留所の位置。"""
+    if not stop_names_seq:
+        return []
+    names = stop_names_seq
+    last_idx = len(names) - 1
+    points = route_points(route_long)
+    matched = []
+    cls = []
+    for p in points:
+        if is_anchor_point(p, anchor):
+            matched.append(None)
+            cls.append("station")
+            continue
+        m = [i for i, n in enumerate(names) if n and place_matches(p, n)]
+        matched.append(m if m else None)
+        if not m:
+            cls.append(None)
+        elif min(m) > boarding_idx:
+            cls.append("after")
+        elif max(m) < boarding_idx:
+            cls.append("before")
+        else:
+            cls.append("ambig")
+    kept = []
+    for i, c in enumerate(cls):
+        if c == "after":
+            final = "after"
+        elif c == "before":
+            final = "before"
+        elif c in ("station", "ambig"):
+            final = "drop"
+        else:
+            left = None
+            for j in range(i - 1, -1, -1):
+                if cls[j] is not None:
+                    left = cls[j]
+                    break
+            right = None
+            for j in range(i + 1, len(cls)):
+                if cls[j] is not None:
+                    right = cls[j]
+                    break
+            if left in ("after", "station") and right in ("after", "station", None):
+                final = "after"
+            elif right in ("before", "station") and left in ("before", None):
+                final = "before"
+            else:
+                final = "drop"
+        if final == "after":
+            kept.append(i)
+    if kept:
+        last_kept = kept[-1]
+        lp = points[last_kept]
+        dest = re.sub(r"\s*行き$", "", headsign or "").strip()
+        nd = norm_place_name(dest)
+        npn = norm_place_name(lp)
+        m = matched[last_kept]
+        drop = False
+        if nd and npn and (npn == nd or nd.startswith(npn) or npn.startswith(nd)):
+            drop = True
+        if m and all(x == last_idx for x in m):
+            drop = True
+        if is_anchor_point(dest, anchor) and not m:
+            drop = True
+        if drop:
+            kept.pop()
+    seen = set()
+    out = []
+    for i in kept:
+        p = points[i]
+        if p not in seen:
+            seen.add(p)
+            out.append(p)
+    return out
+
+
+def service_badge_gtfs(route_long, headsign, stop_names_after, operator_name):
+    """GTFS便の種別バッジ（スペース版 serviceBadgeForGtfs 移植）。"""
+    idx = route_long.find("：")
+    code = route_long[:idx].strip() if 0 < idx <= 14 else ""
+    if code == "産交" and ("西鉄天神" in route_long or "福岡空港" in route_long):
+        if "各停" in route_long:
+            return "各停"
+        if "植木" in route_long:
+            return "植木IC経由"
+        if "SNS" in route_long:
+            return "スーパーノンストップ"
+        return "植木IC経由" if any(re.sub(r"\s", "", n).startswith("植木") for n in stop_names_after) else "スーパーノンストップ"
+    if code == "AM":
+        rizola = any("リゾラテラス" in n for n in stop_names_after)
+        misumi = any(n == "三角産交" for n in stop_names_after)
+        if rizola and misumi:
+            return "三角産交・リゾラテラス経由"
+        if rizola:
+            return "リゾラテラス経由"
+        return None
+    if (code == "特急" or "特急" in route_long) and ("大分" in route_long or "大分" in (headsign or "")):
+        if "大分バス" not in (operator_name or ""):
+            return None
+        return "大野インター経由" if any(n == "大野インター" for n in stop_names_after) else None
+    return None
+
+
+def service_badge_reference(id_key, bt, stop_names):
+    """参考行の種別バッジ（スペース版 serviceBadgeForReference 移植）。"""
+    if id_key == "nishitetsu-hinokuni":
+        return "植木IC経由" if any(n == "植木IC" for n in stop_names) else "スーパーノンストップ"
+    if id_key == "nanpu":
+        return "各停" if bt == NANPU_KAKUTEI_BT else "ノンストップ"
+    if id_key == "oita-yamabiko":
+        return "大野インター経由" if any(n == "大野インター" for n in stop_names) else None
+    return None
+
+
+def sunrise_operator(target):
+    offset = (target - SUNRISE_ANCHOR).days
+    return "sankobus" if offset % 2 == 0 else "kintetsu"
+
+
+def kirishima_operator(target, bt):
+    odd_month = target.month % 2 == 1
+    kagoshima = odd_month if bt == "14:30" else not odd_month
+    return "kagoshima" if kagoshima else "nangoku"
+
+
+def is_weekend_pattern(target):
+    return target.weekday() >= 5 or target.isoformat() in JP_HOLIDAYS
+
+
+def build_reference_trips(target):
+    """当日の参考行（trips形式）を生成する。(trips, caution) を返す。"""
+    here = os.path.dirname(os.path.abspath(__file__))
+    with open(os.path.join(here, "reference_data.json"), encoding="utf-8") as f:
+        refdata = json.load(f)
+    with open(os.path.join(here, "reference_data_ekimae.json"), encoding="utf-8") as f:
+        refdata.update(json.load(f))
+    ymd = target.strftime("%Y%m%d")
+    weekend = is_weekend_pattern(target)
+    suppressed = ymd in HINOKUNI_SPECIAL_UNCONFIRMED
+    caution = HINOKUNI_SPECIAL_CAUTION if suppressed else None
+    trips = []
+
+    def ref_stop_list_bt(route, trip):
+        fares = route.get("fares") or {}
+        stops = []
+        bi = None
+        for i, s in enumerate(trip["stops"]):
+            o = {"n": s["n"], "t": hhmm_to_sec(s.get("t")), "b": s.get("b")}
+            stops.append(o)
+            if bi is None and s.get("t") == trip["bt"]:
+                bi = i
+        if bi is None:
+            bi = 0
+        for i, o in enumerate(stops):
+            if i > bi and o["n"] in fares:
+                o["fare"] = fares[o["n"]]
+        return stops, bi
+
+    # --- 桜町BT版 ---
+    for route in refdata["routes"]:
+        id_key = route["idKey"]
+        if id_key == "nishitetsu-hinokuni" and suppressed:
+            continue
+        for trip in route["trips"]:
+            pat = trip.get("pattern", "daily")
+            if pat == "weekday" and weekend:
+                continue
+            if pat == "weekend" and not weekend:
+                continue
+            op = trip["op"]
+            if op == "sunrise":
+                op = sunrise_operator(target)
+            elif op == "kagoshima-nangoku":
+                op = kirishima_operator(target, trip["bt"])
+            label = route["routeLabel"]
+            if id_key == "nanpu" and trip["bt"] == NANPU_KAKUTEI_BT:
+                label = "なんぷう号（各停）：熊本桜町バスターミナル → 宮崎駅"
+            stops, bi = ref_stop_list_bt(route, trip)
+            badge = service_badge_reference(id_key, trip["bt"], [s["n"] for s in trip["stops"]])
+            tobj = {
+                "id": f"ref-{id_key}-{ymd}-{trip['bt'].replace(':', '')}",
+                "op": op,
+                "route": label,
+                "dest": route["headsign"],
+                "headsign": route["headsign"],
+                "origin": hhmm_to_sec(trip["bt"]),
+                "seq": [[route["stopId"], 1, hhmm_to_sec(trip["bt"])]],
+                "ref": {"bi": bi, "stops": stops},
+            }
+            if badge:
+                tobj["badge"] = {route["stopId"]: badge}
+            trips.append(tobj)
+
+    # --- 熊本駅前版 ---
+    ek_stops = refdata["ekimaeStops"]
+    ek_fares = refdata["ekimaeFares"]
+
+    def ref_stop_list_ek(id_key, time_str, hinokuni_list_key=None):
+        if id_key == "nishitetsu-hinokuni":
+            lists = ek_stops[hinokuni_list_key]
+        else:
+            lists = ek_stops[{"rindou": "rindou", "kirishima": "kirishima", "nanpu": "nanpu",
+                              "sunrise": "sunrise", "oita-yamabiko": "yamabikoOita"}[id_key]]
+        for lst in lists:
+            for i, s in enumerate(lst):
+                if s["name"] == EKIMAE_STOP_NAME and s.get("time") == time_str:
+                    fares = ek_fares.get(id_key) or {}
+                    stops = []
+                    for j, x in enumerate(lst):
+                        o = {"n": x["name"], "t": hhmm_to_sec(x.get("time")), "b": None}
+                        if x.get("pass"):
+                            o["pass"] = True
+                        if x.get("mark"):
+                            o["mark"] = x["mark"]
+                        if x.get("nextDay"):
+                            o["nextDay"] = True
+                        if (j > i and not x.get("pass") and x.get("mark") != "no_dropoff"
+                                and x["name"] in fares):
+                            o["fare"] = fares[x["name"]]
+                        stops.append(o)
+                    return stops, i
+        return None, None
+
+    def add_ek(time_str, op, label, headsign, id_key, badge, hinokuni_list_key=None):
+        stops, bi = ref_stop_list_ek(id_key, time_str, hinokuni_list_key)
+        if stops is None:
+            print(f"[warn] ekimae ref stops not found: {id_key} {time_str}", file=sys.stderr)
+            return
+        tobj = {
+            "id": f"ref-{id_key}-{ymd}-{time_str.replace(':', '')}",
+            "op": op,
+            "route": label,
+            "dest": headsign,
+            "headsign": headsign,
+            "origin": hhmm_to_sec(time_str),
+            "seq": [[EKIMAE_POLE, 1, hhmm_to_sec(time_str)]],
+            "ref": {"bi": bi, "stops": stops},
+        }
+        if badge:
+            tobj["badge"] = {EKIMAE_POLE: badge}
+        trips.append(tobj)
+
+    if not suppressed:
+        times = EK_HINOKUNI_WEEKEND_TIMES if weekend else EK_HINOKUNI_WEEKDAY_TIMES
+        list_key = "hinokuniWeekend" if weekend else "hinokuniWeekday"
+        for t in times:
+            add_ek(t, "nishitetsu", "ひのくに号：熊本駅前 → 西鉄天神高速バスターミナル",
+                   "西鉄天神高速バスターミナル", "nishitetsu-hinokuni", None, list_key)
+    for t, op, label, headsign, badge in EK_RINDOU_TRIPS:
+        add_ek(t, op, label, headsign, "rindou", badge)
+    for t, op, label, headsign, badge in EK_KIRISHIMA_TRIPS:
+        add_ek(t, op, label, headsign, "kirishima", badge)
+    for t, op, label, headsign, badge in EK_NANPU_TRIPS:
+        add_ek(t, op, label, headsign, "nanpu", badge)
+    for t, op, label, headsign, badge in EK_YAMABIKO_TRIPS:
+        add_ek(t, op, label, headsign, "oita-yamabiko", badge)
+    add_ek("20:45", sunrise_operator(target), "サンライズ号：熊本駅前 → 京都駅八条口",
+           "京都駅八条口", "sunrise", None)
+    return trips, caution
+
+
+def extract_fares(files, anchor_stop_ids, serving_route_ids):
+    """fare_attributes/fare_rules から (route_id, 乗車停留所) -> {降車停留所: 価格} を抽出。
+    origin が対象ターミナルのポールで、route がターミナルに停まる便を持つものだけ。
+    同一三つ組に異なる価格がある場合はその三つ組を破棄する（推測で選ばない）。"""
+    price_by_fare = {}
+    for r in rows(files, "fare_attributes.txt"):
+        try:
+            price = int(float(r["price"]))
+        except Exception:
+            continue
+        if r.get("fare_id"):
+            price_by_fare[r["fare_id"]] = price
+    if not price_by_fare:
+        return {}
+    acc = {}
+    conflicts = set()
+    for r in rows(files, "fare_rules.txt"):
+        origin = r.get("origin_id") or ""
+        if origin not in anchor_stop_ids:
+            continue
+        route_id = r.get("route_id") or ""
+        if route_id not in serving_route_ids:
+            continue
+        dest = r.get("destination_id") or ""
+        price = price_by_fare.get(r.get("fare_id") or "")
+        if not dest or price is None:
+            continue
+        key = f"{route_id}|{origin}"
+        cur = acc.get(key, {}).get(dest)
+        if cur is not None and cur != price:
+            conflicts.add((key, dest))
+            continue
+        acc.setdefault(key, {})[dest] = price
+    for key, dest in conflicts:
+        if key in acc:
+            acc[key].pop(dest, None)
+    return {k: v for k, v in acc.items() if v}
+
+
 def main():
     ap = argparse.ArgumentParser()
     ap.add_argument("--date", help="運行日 YYYY-MM-DD（省略時はJST・03:00切替で自動）")
@@ -194,6 +634,7 @@ def main():
     all_trips = []
     stop_names = {}
     platforms = {p: set() for p in TARGET_PARENTS}
+    all_fares = {}
     stats = {}
 
     for op in OPERATORS:
@@ -240,6 +681,9 @@ def main():
             seq.setdefault(r["trip_id"], []).append(r)
         kept = 0
         dep_count = {p: 0 for p in TARGET_PARENTS}
+        kept_route_ids = set()
+        anchor_stop_ids = set()
+        parsed = []  # (trip_obj, entries, trow) — via/badge/運賃は後段で付ける
         for tid, trow in trips.items():
             entries = seq.get(tid)
             if not entries:
@@ -252,6 +696,7 @@ def main():
             built = []
             arr_diff = {}
             no_pickup = []
+            no_dropoff = []
             for r in entries:
                 sid = r["stop_id"]
                 stop_names[sid] = stops.get(sid, stop_names.get(sid, ""))
@@ -263,8 +708,11 @@ def main():
                     arr_diff[str(sq)] = arr
                 if r.get("pickup_type") == "1":
                     no_pickup.append(sq)
+                if r.get("drop_off_type") == "1":
+                    no_dropoff.append(sq)
                 parent = sid.split("_")[0]
                 if parent in TARGET_PARENTS:
+                    anchor_stop_ids.add(sid)
                     pc = sid.rsplit("_", 1)[-1]
                     if pc.isdigit():
                         platforms[parent].add(pc)
@@ -276,6 +724,7 @@ def main():
             trip_obj = {
                 "id": f"{op}:{tid}",
                 "op": op,
+                "rid": trow["route_id"],
                 "route": display_route(raw, route_long.get(trow["route_id"], ""), dest_name, first_parent),
                 "raw": raw,
                 "dest": dest_name,
@@ -287,15 +736,55 @@ def main():
                 trip_obj["arr"] = arr_diff
             if no_pickup:
                 trip_obj["np"] = no_pickup
-            all_trips.append(trip_obj)
+            if no_dropoff:
+                trip_obj["nd"] = no_dropoff
+            parsed.append((trip_obj, entries, trow))
+            kept_route_ids.add(trow["route_id"])
             kept += 1
             # 発車本数（対象停留所での乗車可能な停車回数。最終停車は到着のみなので除く）
             for i, e in enumerate(built):
                 parent = e[0].split("_")[0]
                 if parent in TARGET_PARENTS and i < len(built) - 1 and e[1] not in no_pickup:
                     dep_count[parent] += 1
-        stats[op] = {"trips": kept, "departures": dep_count}
-        print(f"{op}: trips={kept} departures={dep_count}", file=sys.stderr)
+        # --- 経由地・種別バッジ（乗車ポールごと） ---
+        op_name = OPERATOR_INFO[op]["name"]
+        for trip_obj, entries, trow in parsed:
+            long_name = route_long.get(trow["route_id"], "")
+            headsign = trow.get("trip_headsign", "")
+            names_seq = [stops.get(r["stop_id"], "") for r in entries]
+            via = {}
+            badge = {}
+            for i, r in enumerate(entries):
+                sid = r["stop_id"]
+                parent = sid.split("_")[0]
+                if parent not in TARGET_PARENTS:
+                    continue
+                if i >= len(entries) - 1 or r.get("pickup_type") == "1":
+                    continue
+                anchor = "sakuramachi" if parent == "100002" else "ekimae"
+                v = compute_via(long_name, headsign, names_seq, i, anchor)
+                if v:
+                    via[sid] = v
+                b = service_badge_gtfs(long_name, headsign, names_seq[i + 1:], op_name)
+                if b:
+                    badge[sid] = b
+            if via:
+                trip_obj["via"] = via
+            if badge:
+                trip_obj["badge"] = badge
+            all_trips.append(trip_obj)
+        # --- 運賃（対象便分のみ） ---
+        fares = extract_fares(files, anchor_stop_ids, kept_route_ids)
+        for key, destmap in fares.items():
+            all_fares[f"{op}:{key}"] = destmap
+        stats[op] = {"trips": kept, "departures": dep_count, "fareKeys": len(fares)}
+        print(f"{op}: trips={kept} departures={dep_count} fareKeys={len(fares)}", file=sys.stderr)
+
+    # --- 参考行（都市間高速バス） ---
+    ref_trips, caution = build_reference_trips(target)
+    all_trips.extend(ref_trips)
+    stats["reference"] = {"trips": len(ref_trips), "caution": bool(caution)}
+    print(f"reference: trips={len(ref_trips)} caution={bool(caution)}", file=sys.stderr)
 
     out_obj = {
         "serviceDate": target.isoformat(),
@@ -306,6 +795,8 @@ def main():
         },
         "stopNames": stop_names,
         "operators": OPERATOR_INFO,
+        "fares": all_fares,
+        "referenceCaution": caution,
         "trips": all_trips,
     }
     os.makedirs(os.path.dirname(os.path.abspath(args.out)), exist_ok=True)
