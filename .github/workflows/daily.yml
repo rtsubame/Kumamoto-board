@@ -1,0 +1,52 @@
+# 熊本駅前バス発車案内ボード（外部公開版）— 日次ビルド＆デプロイ
+#
+# 静的データ（GTFS の時刻表など）は日次で前処理して site/data.json を作り、
+# サイト一式（site/）を Cloudflare Pages へデプロイする。
+# リアルタイム情報はこのワークフローでは扱わず、Worker（worker/）が中継する。
+
+name: daily-build
+
+on:
+  # 定時実行: 毎日 19:00 UTC = 04:00 JST
+  # バスの運行日は 03:00 JST で切り替わるため、その 1 時間後の 04:00 JST に
+  # 新しい運行日分のデータで再ビルドする。
+  schedule:
+    - cron: "0 19 * * *"
+  # 手動実行: GitHub の Actions 画面からいつでも再ビルド＆デプロイできる。
+  workflow_dispatch:
+
+jobs:
+  build-and-deploy:
+    runs-on: ubuntu-latest
+    steps:
+      # 1. リポジトリのコードを取得する。
+      - name: リポジトリをチェックアウト
+        uses: actions/checkout@v4
+
+      # 2. 前処理スクリプト（preprocess/build_data.py、別担当が作成）用の
+      #    Python 3.12 を用意する。
+      - name: Python 3.12 をセットアップ
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      # 3. 前処理を実行し、静的データ site/data.json を生成する。
+      #    data.json は次のデプロイステップで site/ ごと Pages へ送られる。
+      - name: 静的データを前処理する
+        run: python preprocess/build_data.py --out site/data.json --download
+
+      # 4. site/ 一式を Cloudflare Pages（プロジェクト名: kumamoto-board）へ
+      #    デプロイする。
+      #
+      #    必要なシークレット（未設定だとこのステップで認証エラーになり失敗する）:
+      #      - CLOUDFLARE_API_TOKEN : Pages へのデプロイ権限を持つ API トークン
+      #      - CLOUDFLARE_ACCOUNT_ID: Cloudflare のアカウント ID
+      #    リポジトリの Settings > Secrets and variables > Actions で登録すること。
+      #    シークレット未設定の場合は、上の前処理ステップまでは成功し、
+      #    このデプロイステップだけが失敗するので、失敗箇所が分かる。
+      - name: Cloudflare Pages へデプロイ
+        uses: cloudflare/wrangler-action@v3
+        with:
+          apiToken: ${{ secrets.CLOUDFLARE_API_TOKEN }}
+          accountId: ${{ secrets.CLOUDFLARE_ACCOUNT_ID }}
+          command: pages deploy site --project-name kumamoto-board
