@@ -53,7 +53,7 @@
     },
     {  # 参考行（都市間高速バス）。seq は乗車ポールの1件のみで、詳細は ref に持つ
       "id": "ref-<idKey>-<YYYYMMDD>-<HHMM>", "op": "<解決済み事業者キー>",
-      "route": "ひのくに号：…", "dest": "行先", "headsign": "行先",
+      "route": "ひのくに号", "routeFull": "ひのくに号：…（ラベル全文）", "dest": "行先", "headsign": "行先",
       "origin": 発車秒, "seq": [["<ポールstop_id>", 1, 発車秒]],
       "badge": {"<ポールstop_id>": "種別バッジ"},   # 無い場合あり
       "ref": {"bi": 乗車停留所のindex,
@@ -430,6 +430,18 @@ def service_badge_reference(id_key, bt, stop_names):
     return None
 
 
+def ref_short_route(label, badge=None):
+    """参考行の系統チップ用短縮名（全文ラベルの「：」より前の部分）。
+    バッジと同文の末尾注記（例: 「なんぷう号（各停）」＋バッジ「各停」）は
+    二重表示になるため取り除く。"""
+    head = label.split("：", 1)[0].strip()
+    if badge:
+        suffix = f"（{badge}）"
+        if head.endswith(suffix):
+            head = head[: -len(suffix)].strip()
+    return head
+
+
 def sunrise_operator(target):
     offset = (target - SUNRISE_ANCHOR).days
     return "sankobus" if offset % 2 == 0 else "kintetsu"
@@ -498,7 +510,8 @@ def build_reference_trips(target):
             tobj = {
                 "id": f"ref-{id_key}-{ymd}-{trip['bt'].replace(':', '')}",
                 "op": op,
-                "route": label,
+                "route": ref_short_route(label, badge),
+                "routeFull": label,
                 "dest": route["headsign"],
                 "headsign": route["headsign"],
                 "origin": hhmm_to_sec(trip["bt"]),
@@ -547,7 +560,8 @@ def build_reference_trips(target):
         tobj = {
             "id": f"ref-{id_key}-{ymd}-{time_str.replace(':', '')}",
             "op": op,
-            "route": label,
+            "route": ref_short_route(label, badge),
+            "routeFull": label,
             "dest": headsign,
             "headsign": headsign,
             "origin": hhmm_to_sec(time_str),
