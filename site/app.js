@@ -1434,10 +1434,12 @@ if (typeof document !== "undefined") {
       (options.isNext && !emph ? " next-frame" : "") +
       (dep.reference ? " ref-row" : "");
     let line2Left = "";
+    let line2Marquee = false;
     if (isIntercity(dep)) {
       if (dep.badge) line2Left = `<span class="badge-outline">${escapeHtml(dep.badge)}</span>`;
     } else if (dep.via && dep.via.length) {
       line2Left = marquee(dep.via.join("・") + "経由", "via");
+      line2Marquee = true;
     } else if (dep.badge) {
       line2Left = `<span class="badge-outline">${escapeHtml(dep.badge)}</span>`;
     }
@@ -1461,7 +1463,7 @@ if (typeof document !== "undefined") {
       (showPole ? `<span class="pole-badge"><span class="num tnum">${escapeHtml(dep.platform)}</span><span class="cap">番のりば</span></span>` : "") +
       `<div class="main-col">` +
         `<div class="line1">${dep.route ? `<span class="route-chip">${escapeHtml(dep.route)}</span>` : ""}${dep.tokhai ? `<span class="tokkai">特快</span>` : ""}${marquee(dep.dest, "dest")}${options.isNext ? `<span class="next-chip">次発</span>` : ""}</div>` +
-        `<div class="line2">${line2Left}<span style="flex:1 1 auto"></span><span class="pos-slot">${posSlot}</span><span class="delay-slot">${delaySlot}</span></div>` +
+        `<div class="line2">${line2Left}${line2Marquee ? "" : `<span style="flex:1 1 auto"></span>`}<span class="pos-slot">${posSlot}</span><span class="delay-slot">${delaySlot}</span></div>` +
       `</div>` +
       timeStackHtml(dep, dayStart, "row-time") +
       `<div class="op-col"><div class="time-line">${opChip(dep.op, false)}</div><div class="veh-num tnum">${dep.vehicleLabel ? escapeHtml(dep.vehicleLabel) : ""}</div></div>` +
