@@ -1532,7 +1532,7 @@ if (typeof document !== "undefined") {
     return `<div class="tchunk${emphClass(dep, nowUnix)}" data-dep="${escapeHtml(depKeyOf(dep))}">` +
       `<span class="bt-chip">桜町BT発</span>` +
       (dep.route ? `<span class="mini-chip route">${escapeHtml(dep.route)}</span>` : "") +
-      `<span class="tokkai" style="font-size:0.625rem">特快</span>` +
+      `<span class="tokkai">特快</span>` +
       `<span style="flex:1 1 auto"></span>` +
       `<span class="tchunk-time">${mainTimeInline(dep, dayStart)}</span>` +
       `<span class="tchunk-extra">${extra}</span>` +
