@@ -182,38 +182,33 @@
   .feat-sub { color: var(--dim); font-size: 0.625rem; margin-bottom: 0.5rem; }
   .feat-group { border-bottom: 3px solid var(--separator); padding: 0.1875rem 0.5rem; }
   @media (min-width: 640px) { .feat-group { padding: 0.1875rem 0.75rem; } }
-  .feat-group h3 { font-size: 0.6875rem; font-weight: 900; line-height: 1rem; margin: 0.125rem 0; }
-  @media (min-width: 420px) { .feat-group h3 { font-size: 0.75rem; } }
+  .feat-group h3 { font-size: 0.8125rem; font-weight: 900; line-height: 1.25rem; margin: 0.125rem 0; }
+  @media (min-width: 420px) { .feat-group h3 { font-size: 0.875rem; } }
   .chunk { display: flex; flex-wrap: nowrap; min-width: 0; align-items: center; gap: 0.25rem; padding: 0.125rem 0; border-bottom: 1px solid var(--border); cursor: pointer; }
   .chunk:last-child { border-bottom: none; }
   .chunk.departed { opacity: 0.5; }
-  .mini-chip { flex: 0 0 auto; background: var(--surface-raised); color: var(--accent); padding: 0 0.125rem; font-size: 0.5625rem; font-weight: 900; line-height: 0.75rem; white-space: nowrap; }
+  .mini-chip { flex: 0 0 auto; background: var(--surface-raised); color: var(--accent); padding: 0 0.125rem; font-size: 0.625rem; font-weight: 900; line-height: 1rem; white-space: nowrap; }
   .mini-chip.route { font-weight: 700; }
-  .chunk .dest { font-size: 0.6875rem; line-height: 1rem; min-width: 0; }
-  @media (min-width: 1024px) { .chunk .dest { font-size: 0.8125rem; line-height: 1.25rem; } }
-  .chunk-status { flex: 0 0 auto; width: 3.25rem; height: 2rem; display: flex; align-items: center; justify-content: flex-end; }
-  .chunk-time { flex: 0 0 auto; width: 4rem; display: flex; flex-direction: column; }
-  .chunk-time .ctime-line { height: 1rem; }
-  .chunk-time .ctime, .chunk-time .ctime-pred { font-size: 0.8125rem; line-height: 1rem; }
-  @media (min-width: 1024px) { .chunk-time .ctime, .chunk-time .ctime-pred { font-size: 0.9375rem; } }
-  .arr-stack { flex: 0 0 auto; width: 3rem; display: flex; flex-direction: column; text-align: right; }
-  .arr-line { height: 1rem; display: flex; align-items: center; justify-content: flex-end; gap: 0.125rem; font-size: 0.6875rem; color: var(--dim); }
-  @media (min-width: 1024px) { .arr-line { font-size: 0.8125rem; } }
-  .arr-line .alabel { font-size: 0.5625rem; }
-  .arr-line.pred { color: var(--text); font-weight: 700; }
-  .arr-line.tall { height: 2rem; }
+  .chunk .dest { font-size: 0.8125rem; line-height: 1.25rem; min-width: 0; }
+  @media (min-width: 640px) { .chunk .dest { font-size: 0.875rem; } }
+  @media (min-width: 1024px) { .chunk .dest { font-size: 1rem; } }
+  .chunk-status { flex: 0 0 auto; width: 3.375rem; height: 2.5rem; display: flex; align-items: center; justify-content: flex-end; }
+  .arr-stack { flex: 0 0 auto; width: 3.875rem; display: flex; flex-direction: column; text-align: right; }
+  @media (min-width: 640px) { .arr-stack { width: 4.125rem; } }
+  .arr-line { height: 1.25rem; display: flex; align-items: center; justify-content: flex-end; gap: 0.125rem; font-size: 1rem; font-weight: 700; line-height: 1.25rem; color: var(--dim); }
+  @media (min-width: 640px) { .arr-line { font-size: 1.125rem; } }
+  .arr-line.pred { color: var(--text); }
+  .arr-line.tall { height: 2.5rem; }
 
   /* ===== 転送チャンク ===== */
   .tchunk { display: flex; flex-wrap: nowrap; min-width: 0; align-items: center; gap: 0.25rem; padding: 0.125rem 0; }
-  .bt-chip { flex: 0 0 auto; border: 1px solid var(--accent); color: var(--accent); padding: 0 0.125rem; font-size: 0.5625rem; font-weight: 900; line-height: 0.75rem; white-space: nowrap; }
-  .tchunk-time { flex: 0 1 auto; min-width: 0; width: 7rem; display: flex; align-items: center; justify-content: flex-end; gap: 0.125rem; }
-  @media (min-width: 1024px) { .tchunk-time { width: 9rem; } }
-  @media (min-width: 1280px) { .tchunk-time { width: 10rem; } }
-  .tchunk-extra { flex: 0 0 auto; width: 3rem; text-align: right; font-size: 0.5625rem; color: var(--dim); }
-  .tchunk-arr { flex: 0 1 auto; min-width: 0; overflow: hidden; text-overflow: ellipsis; width: 7.25rem; text-align: right; font-size: 0.6875rem; color: var(--dim); white-space: nowrap; }
-  @media (min-width: 1024px) { .tchunk-arr { width: 10rem; } }
-  @media (min-width: 1280px) { .tchunk-arr { width: 11rem; } }
-  @media (min-width: 1800px) { .tchunk-time { width: 7.5rem; } .tchunk-arr { width: 7.5rem; } .tchunk-extra { width: 2.5rem; } }
+  .bt-chip { flex: 0 0 auto; border: 1px solid var(--accent); color: var(--accent); padding: 0 0.25rem; font-size: 0.625rem; font-weight: 900; line-height: 1rem; white-space: nowrap; }
+  .tchunk-time { flex: 0 1 auto; min-width: 0; width: 7.25rem; display: flex; align-items: center; justify-content: flex-end; gap: 0.125rem; }
+  @media (min-width: 640px) { .tchunk-time { width: 8rem; } }
+  @media (min-width: 1024px) { .tchunk-time { width: 8.25rem; } }
+  .tchunk-extra { flex: 0 0 auto; width: 2.5rem; text-align: right; font-size: 0.625rem; color: var(--dim); }
+  .tchunk-arr { flex: 0 1 auto; min-width: 0; overflow: hidden; text-overflow: ellipsis; width: 7.25rem; text-align: right; font-size: 0.75rem; color: var(--dim); white-space: nowrap; }
+  @media (min-width: 1024px) { .tchunk-arr { width: 9rem; font-size: 0.8125rem; } }
   .tchunk-arr .pred { color: var(--text); font-weight: 700; }
 
   /* ===== 運行情報 ===== */
@@ -288,11 +283,19 @@
   .crow-time .ts-line, .crow-time .ts-line2 { height: 1.25rem; }
   .crow-time .ts-sched, .crow-time .ts-pred { font-size: 1rem; }
   @media (min-width: 640px) { .crow-time .ts-sched, .crow-time .ts-pred { font-size: 1.125rem; } }
-  .chunk-time { flex: 0 0 auto; width: 3rem; }
-  .chunk-time .ts-line, .chunk-time .ts-line2 { height: 1rem; }
-  .chunk-time .ts-sched, .chunk-time .ts-pred { font-size: 0.8125rem; }
-  @media (min-width: 1024px) { .chunk-time .ts-sched, .chunk-time .ts-pred { font-size: 0.9375rem; } }
-  .tlabel { writing-mode: vertical-rl; font-size: 0.5625rem; font-weight: 900; line-height: 1; color: var(--dim); flex: 0 0 auto; }
+  .chunk-time { flex: 0 0 auto; width: 3.875rem; }
+  @media (min-width: 640px) { .chunk-time { width: 4.125rem; } }
+  .chunk-time .ts-line, .chunk-time .ts-line2 { height: 1.25rem; }
+  .chunk-time .ts-sched, .chunk-time .ts-pred { font-size: 1rem; }
+  @media (min-width: 640px) { .chunk-time .ts-sched, .chunk-time .ts-pred { font-size: 1.125rem; } }
+  .tlabel { writing-mode: vertical-rl; font-size: 0.625rem; font-weight: 900; line-height: 1; color: var(--dim); flex: 0 0 auto; }
+  @media (max-width: 419px) {
+    .chunk { gap: 0.125rem; }
+    .chunk-status { width: 3.25rem; }
+    .chunk-time, .arr-stack { width: 3.375rem; }
+    .chunk-time .ts-sched, .chunk-time .ts-pred, .arr-line { font-size: 0.9375rem; }
+    .tlabel { font-size: 0.5625rem; }
+  }
 
   /* ===== 次発・まもなく発車／発車済かも ===== */
   .next-frame { outline: 3px solid var(--emph); outline-offset: -3px; }
@@ -308,7 +311,7 @@
   .final-notice { text-align: center; padding: 2rem 1rem; }
   .final-msg { font-size: 1rem; font-weight: 900; }
   .final-sub { color: var(--dim); font-size: 0.8125rem; margin-top: 0.375rem; }
-  .transfer-head { font-size: 0.6875rem; font-weight: 900; color: var(--accent); margin: 0.375rem 0 0.125rem; }
+  .transfer-head { font-size: 0.8125rem; font-weight: 900; color: var(--accent); margin: 0.375rem 0 0.125rem; }
 
   /* ===== 時刻表読み取り便ウォーターマーク ===== */
   .ref-row { position: relative; overflow: hidden; }
