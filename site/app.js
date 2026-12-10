@@ -17,8 +17,14 @@ const O_LOOP_RAW = new Set(["O1-0", "O2-0", "O3-0", "O4-0"]);
 const ROTATE_MS = 3500;
 const UNKNOWN_HOLD_ORIGIN_MS = 30 * 60 * 1000;
 const UNKNOWN_HOLD_BOARDING_MS = 15 * 60 * 1000;
-const FEATURED_HOLD_MS = 30 * 60 * 1000;
 const FEATURED_SOON_MS = 5 * 60 * 1000;
+const SUMMARY_SOON_SEC = 5 * 60;
+const TRANSFER_MIN_LEAD_SEC = 10 * 60;
+const UNKNOWN_GRACE_SEC = 2 * 60;
+const DEBUG_REPLAY_SEC = 12 * 60 * 60;
+const DEBUG_PREDICTION_HORIZON_SEC = 60 * 60;
+const TARGET_STOP_IDS = new Set(["100002", "100339"]);
+const ABS_TIME_TOLERANCE_SEC = 6 * 60 * 60;
 
 const FEATURED_DESTINATIONS = {
   "100002": [
@@ -77,10 +83,19 @@ function arrivalSecAt(trip, entry) {
 function rtOf(rtByOp, op) {
   return (rtByOp && rtByOp[op]) || { tripUpdates: new Map(), vehicles: new Map(), alerts: [] };
 }
-function updFor(rt, rawId, seq) {
+function updFor(rt, rawId, seq, schedUnix) {
   const tu = rt.tripUpdates.get(rawId);
   if (!tu) return null;
-  const stu = tu.updates.get(seq) || null;
+  let stu = tu.updates.get(seq) || null;
+  // 絶対時刻が定刻から6時間超離れたエントリは別運行日の便のもの
+  // （深夜に翌日分へ繰り上がったフィードが 47:30 等を出す実例、
+  // 2026-12-10）。エントリ全体を破棄し、運休フラグだけ残す。
+  if (stu && schedUnix !== null && schedUnix !== undefined) {
+    const implausible = (ev) =>
+      ev && ev.time !== null && ev.time !== undefined &&
+      Math.abs(ev.time - schedUnix) > ABS_TIME_TOLERANCE_SEC;
+    if (implausible(stu.departure) || implausible(stu.arrival)) stu = null;
+  }
   return {
     hasStu: !!stu,
     tripCancelled: !!tu.canceled,
@@ -90,6 +105,9 @@ function updFor(rt, rawId, seq) {
     arrDelay: stu && stu.arrival ? stu.arrival.delay : null,
     arrTime: stu && stu.arrival ? stu.arrival.time : null,
   };
+}
+function hasTripUpdate(rt, rawId) {
+  return !!(rt && rt.tripUpdates && rt.tripUpdates.has(rawId));
 }
 function vehicleFor(rt, rawId, trip) {
   const vp = rt.vehicles.get(rawId);
@@ -134,9 +152,9 @@ function measuredDelayMinutes(trip, rt, rawId, dayStart, nowUnix, capExclusive) 
     const e = trip.seq[i];
     const depSec = e[2];
     if (depSec === null || depSec === undefined) continue;
-    const upd = updFor(rt, rawId, e[1]);
-    if (!upd || !upd.hasStu || upd.tripCancelled || upd.stopSkipped) continue;
     const schedUnix = dayStart + depSec;
+    const upd = updFor(rt, rawId, e[1], schedUnix);
+    if (!upd || !upd.hasStu || upd.tripCancelled || upd.stopSkipped) continue;
     const actualUnix = upd.depTime !== null && upd.depTime !== undefined
       ? upd.depTime
       : upd.depDelay !== null && upd.depDelay !== undefined
@@ -155,6 +173,70 @@ function positionFor(origin, vehicle, stopIndex) {
   if (behind < 0) return null;
   if (behind === 0) return vehicle.status === "STOPPED_AT" ? "停車中" : null;
   return vehicle.status === "STOPPED_AT" ? behind + "停前に停車中" : behind + "停前を発車";
+}
+
+// デバッグモードの固定疑似ランダム遅れ（スペース版 debugDelayMinutes）。
+// 便+乗車停留所のFNV-1aハッシュで決まるため、更新のたびに変わらない。
+function debugDelayMinutes(tripId, stopId) {
+  let h = 2166136261 >>> 0;
+  const key = tripId + "|" + stopId;
+  for (let i = 0; i < key.length; i++) {
+    h ^= key.charCodeAt(i);
+    h = Math.imul(h, 16777619) >>> 0;
+  }
+  const band = h % 100;
+  const v = (h >>> 7) % 100;
+  if (band < 40) return 0;
+  if (band < 65) return 1 + (v % 2);
+  if (band < 85) return 3 + (v % 2);
+  if (band < 95) return 5 + (v % 5);
+  return 10 + (v % 6);
+}
+
+// 発車済み便の進捗「○停先」/「終点到着」（スペース版 progressLabelFor）。
+// 車両位置があればそれだけ、無ければ乗車停留所より先の実績から。
+function progressLabelFor(trip, rt, rawId, dayStart, nowUnix, stopIndex, vehicle) {
+  const lastIdx = trip.seq.length - 1;
+  if (stopIndex < 0) return null;
+  if (vehicle && vehicle.index !== null && vehicle.index !== undefined) {
+    const k = vehicle.index;
+    if (k > stopIndex) {
+      if (k >= lastIdx && vehicle.status === "STOPPED_AT") return "終点到着";
+      return Math.min(k - stopIndex, 199) + "停先";
+    }
+    return null;
+  }
+  for (let i = lastIdx; i > stopIndex; i--) {
+    const e = trip.seq[i];
+    if (e[2] === null || e[2] === undefined) continue;
+    const schedUnix = dayStart + e[2];
+    const upd = updFor(rt, rawId, e[1], schedUnix);
+    if (!upd || !upd.hasStu || upd.tripCancelled || upd.stopSkipped) continue;
+    const actualUnix = upd.depTime !== null && upd.depTime !== undefined
+      ? upd.depTime
+      : upd.depDelay !== null && upd.depDelay !== undefined
+        ? schedUnix + upd.depDelay
+        : null;
+    if (actualUnix === null || actualUnix > nowUnix) continue;
+    if (i >= lastIdx) return "終点到着";
+    return Math.min(i + 1 - stopIndex, 199) + "停先";
+  }
+  return null;
+}
+function observedProgressFor(obs, trip, stopIndex) {
+  if (!obs || stopIndex < 0) return null;
+  const lastIdx = trip.seq.length - 1;
+  if (obs.terminus) return "終点到着";
+  if (obs.vehIndex !== null && obs.vehIndex !== undefined && obs.vehIndex > stopIndex) {
+    return Math.min(obs.vehIndex - stopIndex, 199) + "停先";
+  }
+  for (let i = lastIdx; i > stopIndex; i--) {
+    const e = trip.seq[i];
+    if (!obs.actuals || obs.actuals[String(e[1])] === undefined) continue;
+    if (i >= lastIdx) return "終点到着";
+    return Math.min(i + 1 - stopIndex, 199) + "停先";
+  }
+  return null;
 }
 
 // 便×対象停留所の発車エントリ一覧（定刻順）
@@ -177,7 +259,10 @@ function buildDepartures(data, parent) {
   return out;
 }
 
-// 1発車エントリにRTを合体して表示用オブジェクトにする
+// 1発車エントリにRTを合体して表示用オブジェクトにする。
+// ctx: {data, rtByOp, dayStart, nowUnix, obs, debug}
+// obs は端末内観測ストア（accumulateObservations）。debug 時は
+// 実RTの代わりに固定疑似ランダム遅れで12時間前を再現する。
 function enrichDeparture(dep, ctx) {
   const trip = dep.trip;
   const dayStart = ctx.dayStart;
@@ -194,18 +279,47 @@ function enrichDeparture(dep, ctx) {
     tokkai: trip.raw === "AP-1",
     continuation: false,
     prevTripId: null, approachPrevTripId: null,
+    originStop: !trip.ref && dep.idx === 0,
+    lastPredictedUnix: null, actualUnix: null, progress: null,
+    departureConfirmed: false,
   };
   if (trip.ref) {
     return {
       ...base, predictedUnix: schedUnix, delayMinutes: null, measured: null,
       realtime: false, cancelled: false, skipped: false,
       origin: false, position: null, vehicleLabel: null,
+      vehicleIndex: null, vehicleStatus: null,
       departed: schedUnix < nowUnix,
+    };
+  }
+  const obs = ctx.obs && ctx.obs.trips ? ctx.obs.trips[trip.id] : null;
+  if (obs && obs.predDeps && obs.predDeps[String(dep.seq)] !== undefined) {
+    base.lastPredictedUnix = obs.predDeps[String(dep.seq)];
+  }
+  if (ctx.debug) {
+    const delay = debugDelayMinutes(rawTripId(trip), dep.stopId);
+    const predUnix = schedUnix + delay * 60;
+    const hasPrediction = predUnix <= nowUnix + DEBUG_PREDICTION_HORIZON_SEC;
+    const started = base.originUnix + delay * 60 <= nowUnix;
+    const simDeparted = base.originStop
+      ? nextMinuteBoundary(predUnix) <= nowUnix
+      : predUnix < nowUnix;
+    return {
+      ...base,
+      predictedUnix: predUnix,
+      delayMinutes: hasPrediction ? delay : null,
+      measured: started && (!base.originStop || simDeparted) ? delay : null,
+      realtime: hasPrediction, cancelled: false, skipped: false,
+      origin: dep.isOrigin, position: null, vehicleLabel: null,
+      vehicleIndex: null, vehicleStatus: null,
+      lastPredictedUnix: null,
+      actualUnix: simDeparted && hasPrediction ? predUnix : null,
+      departed: simDeparted,
     };
   }
   const rt = rtOf(ctx.rtByOp, trip.op);
   const rawId = rawTripId(trip);
-  const upd = updFor(rt, rawId, dep.seq);
+  const upd = updFor(rt, rawId, dep.seq, schedUnix);
   const cancelled = !!(upd && upd.tripCancelled);
   const skipped = !!(upd && upd.hasStu && upd.stopSkipped);
   let predictedUnix = schedUnix;
@@ -217,21 +331,196 @@ function enrichDeparture(dep, ctx) {
     ? displayedDiffMin(predictedUnix, schedUnix, dayStart)
     : null;
   const vehicle = vehicleFor(rt, rawId, trip);
-  const cap = vehicle && vehicle.index !== null ? vehicle.index : dep.idx + 1;
+  // 進捗（○停先/終点到着）。始発便では予測時刻ゲートなしで判定し、
+  // これが「実際に発車した」RT確認になる（始発便の発車済み判定）。
+  let progress = null;
+  if (!cancelled && !skipped && (predictedUnix < nowUnix || base.originStop)) {
+    progress = progressLabelFor(trip, rt, rawId, dayStart, nowUnix, dep.idx, vehicle);
+    if (!progress && obs) progress = observedProgressFor(obs, trip, dep.idx);
+  }
+  const departureConfirmed = base.originStop && progress !== null;
+  const originThreshold = base.originStop
+    ? nextMinuteBoundary(
+        !(upd && upd.hasStu) && base.lastPredictedUnix !== null
+          ? base.lastPredictedUnix
+          : predictedUnix)
+    : null;
+  const originBoundaryPassed = originThreshold !== null && originThreshold <= nowUnix;
+  // 実測: 車両位置でcap。未確認の始発便は自停留所を実測に含めない
+  // （予測の秒が来ただけでは発車していない可能性があるため）。
+  const cap = vehicle && vehicle.index !== null
+    ? vehicle.index
+    : base.originStop && !departureConfirmed
+      ? dep.idx
+      : dep.idx + 1;
   const measured = cancelled ? null
     : measuredDelayMinutes(trip, rt, rawId, dayStart, nowUnix, cap);
-  return {
+  // 実績: 乗車停留所自身のエントリの時刻が過ぎたら記録済み実績。
+  // 始発便はRT確認か表示分の終了までは実績にしない。
+  const actualStampable = !base.originStop || departureConfirmed || originBoundaryPassed;
+  let actualUnix = null;
+  if (!cancelled && !skipped && actualStampable && upd && upd.hasStu &&
+      ((upd.depTime !== null && upd.depTime !== undefined) ||
+       (upd.depDelay !== null && upd.depDelay !== undefined)) &&
+      predictedUnix <= nowUnix) {
+    actualUnix = predictedUnix;
+  } else if (!cancelled && !skipped && actualStampable && obs &&
+      obs.actuals && obs.actuals[String(dep.seq)] !== undefined &&
+      (predictedUnix <= nowUnix || departureConfirmed)) {
+    const obsUnix = obs.actuals[String(dep.seq)];
+    if (obsUnix <= nowUnix) actualUnix = obsUnix;
+  }
+  const out = {
     ...base,
     predictedUnix, delayMinutes, measured,
     realtime: !!(upd && upd.hasStu),
     cancelled, skipped,
     origin: dep.isOrigin,
-    position: positionFor(dep.isOrigin, vehicle, dep.idx),
+    position: departureConfirmed ? null : positionFor(dep.isOrigin, vehicle, dep.idx),
     vehicleLabel: vehicle ? vehicle.label : null,
     vehicleIndex: vehicle ? vehicle.index : null,
     vehicleStatus: vehicle ? vehicle.status : null,
+    progress, departureConfirmed, actualUnix,
     departed: predictedUnix < nowUnix,
   };
+  out.departed = isDepartedAt(out, nowUnix, dayStart);
+  return out;
+}
+
+// ---------- 端末内観測ストア ----------
+// スペース版はサーバーが常時観測して実績・終点到着・最後の捕捉予測を
+// 蓄積する。公開版はサーバーが無いため、ページを開いている間だけ
+// localStorage に蓄積する（近似: 開いた直後は過去の実績が無い）。
+const OBS_KEY = "kumamoto-board-observations";
+function loadObservations(serviceDate) {
+  try {
+    const raw = localStorage.getItem(OBS_KEY);
+    if (raw) {
+      const parsed = JSON.parse(raw);
+      if (parsed && parsed.serviceDate === serviceDate && parsed.trips) return parsed;
+    }
+  } catch { /* ignore */ }
+  return { serviceDate, trips: {} };
+}
+function saveObservations(obs) {
+  try { localStorage.setItem(OBS_KEY, JSON.stringify(obs)); } catch { /* ignore */ }
+}
+
+// RTの1スナップショットを観測ストアへ蓄積する。
+// - 各停留所の発車実績（最初に観測した値。始発停留所は車両が先行するか
+//   表示分の終了後でなければ固定しない）
+// - 最後の車両位置 / 終点到着（直接観測・消失推定）
+// - 対象ターミナル乗車停留所ごとの最後の捕捉発車予測
+function accumulateObservations(data, obs, rtByOp, dayStart, nowUnix) {
+  const changedTrips = new Set();
+  for (const trip of data.trips) {
+    if (trip.ref) continue;
+    const rt = rtOf(rtByOp, trip.op);
+    if (!rt) continue;
+    const rawId = rawTripId(trip);
+    const hasStu = hasTripUpdate(rt, rawId);
+    const vehicle = vehicleFor(rt, rawId, trip);
+    const prev = obs.trips[trip.id] || null;
+    if (!prev && !hasStu && !(rt.vehicles && rt.vehicles[rawId])) continue;
+    const firstStop = trip.seq[0];
+    const originSched = firstStop ? dayStart + firstStop[2] : null;
+    const originUpd = firstStop
+      ? updFor(rt, rawId, firstStop[1], originSched) : null;
+    let originPredicted = null;
+    if (originUpd && originUpd.hasStu && !originUpd.tripCancelled && !originUpd.stopSkipped) {
+      originPredicted = originUpd.depTime !== null && originUpd.depTime !== undefined
+        ? originUpd.depTime
+        : originUpd.depDelay !== null && originUpd.depDelay !== undefined
+          ? originSched + originUpd.depDelay : null;
+    }
+    const originPassed = (vehicle !== null && vehicle.index !== null && vehicle.index > 0) ||
+      (originPredicted !== null && nextMinuteBoundary(originPredicted) <= nowUnix);
+    let entry = prev ? { ...prev } : null;
+    const ensure = () => {
+      if (!entry) entry = { actuals: {}, vehIndex: null, vehStatus: null,
+        terminus: false, terminusInferred: false, terminusEta: null, predDeps: {} };
+      if (!entry.actuals) entry.actuals = {};
+      if (!entry.predDeps) entry.predDeps = {};
+      return entry;
+    };
+    let touched = false;
+    if (hasStu) {
+      for (const st of trip.seq) {
+        const seq = st[1], sched = dayStart + st[2];
+        const u = updFor(rt, rawId, seq, sched);
+        if (!u || !u.hasStu || u.tripCancelled || u.stopSkipped) continue;
+        const pred = u.depTime !== null && u.depTime !== undefined ? u.depTime
+          : u.depDelay !== null && u.depDelay !== undefined ? sched + u.depDelay : null;
+        if (pred === null) continue;
+        const isTargetBoarding = TARGET_STOP_IDS.has(parentOf(st[0])) &&
+          !(trip.np || []).includes(st[1]) && st !== trip.seq[trip.seq.length - 1];
+        if (isTargetBoarding && pred >= originSched) {
+          const e = ensure();
+          if (e.predDeps[String(seq)] !== pred) { e.predDeps[String(seq)] = pred; touched = true; }
+        }
+        if (pred <= nowUnix && (st !== firstStop || originPassed)) {
+          const e = ensure();
+          if (e.actuals[String(seq)] === undefined) {
+            e.actuals[String(seq)] = pred; touched = true;
+          }
+        }
+      }
+    }
+    if (vehicle && vehicle.index !== null) {
+      const e = ensure();
+      if (e.vehIndex === null || vehicle.index >= e.vehIndex) {
+        if (e.vehIndex !== vehicle.index || e.vehStatus !== vehicle.status) {
+          e.vehIndex = vehicle.index; e.vehStatus = vehicle.status; touched = true;
+        }
+      }
+    }
+    // 終点到着
+    const lastIdx = trip.seq.length - 1;
+    const lastStop = trip.seq[lastIdx];
+    let directTerminus = false;
+    if (lastStop) {
+      if (vehicle && vehicle.index !== null && vehicle.index >= lastIdx &&
+          vehicle.status === "STOPPED_AT") directTerminus = true;
+      const lu = updFor(rt, rawId, lastStop[1], dayStart + lastStop[2]);
+      if (lu && lu.hasStu && !lu.tripCancelled && !lu.stopSkipped) {
+        const lastPred = lu.arrTime !== null && lu.arrTime !== undefined ? lu.arrTime
+          : lu.arrDelay !== null && lu.arrDelay !== undefined
+            ? dayStart + arrivalSecAt(trip, lastStop) + lu.arrDelay
+            : lu.depTime !== null && lu.depTime !== undefined ? lu.depTime
+            : lu.depDelay !== null && lu.depDelay !== undefined
+              ? dayStart + lastStop[2] + lu.depDelay : null;
+        if (lastPred !== null) {
+          const e = ensure();
+          if (e.terminusEta !== lastPred) { e.terminusEta = lastPred; touched = true; }
+          if (lastPred <= nowUnix) directTerminus = true;
+        }
+      }
+    }
+    if (directTerminus) {
+      const e = ensure();
+      if (!e.terminus || e.terminusInferred) {
+        e.terminus = true; e.terminusInferred = false; touched = true;
+      }
+    } else if (entry && entry.terminusInferred && (hasStu || vehicle)) {
+      // 推定後に再出現したら撤回
+      entry.terminus = false; entry.terminusInferred = false; touched = true;
+    } else if (prev && !prev.terminus && !hasStu && !vehicle &&
+        rt.tuOk !== false && rt.vpOk !== false &&
+        (prev.vehIndex !== null || Object.keys(prev.actuals || {}).length > 0)) {
+      // 両フィード取得成功時に消えた便: 最後の終点到着予測を過ぎていれば
+      // 終点到着と推定する（予測前は保持して再判定）。
+      if (prev.terminusEta !== null && prev.terminusEta !== undefined &&
+          prev.terminusEta <= nowUnix) {
+        const e = ensure();
+        e.terminus = true; e.terminusInferred = true; touched = true;
+      }
+    }
+    if (touched && entry) {
+      obs.trips[trip.id] = entry;
+      changedTrips.add(trip.id);
+    }
+  }
+  return changedTrips.size > 0;
 }
 
 function isStationParent(stopId) {
@@ -243,6 +532,49 @@ function tripStartsAtStation(trip) {
 function tripEndsAtStation(trip) {
   return trip.seq.length > 0 && isStationParent(trip.seq[trip.seq.length - 1][0]);
 }
+function nextMinuteBoundary(unix) {
+  return (Math.floor(unix / 60) + 1) * 60;
+}
+function hasRealtimeEvidence(dep) {
+  return dep.realtime || dep.delayMinutes !== null && dep.delayMinutes !== undefined ||
+    dep.measured !== null && dep.measured !== undefined ||
+    !!dep.vehicleLabel || !!dep.position || !!dep.progress;
+}
+function departureBasisUnix(dep) {
+  if (dep.realtime || dep.delayMinutes !== null && dep.delayMinutes !== undefined) {
+    return dep.predictedUnix;
+  }
+  return dep.lastPredictedUnix !== null && dep.lastPredictedUnix !== undefined
+    ? dep.lastPredictedUnix : dep.schedUnix;
+}
+// 全表面共通の発車済み判定（スペース版 isDepartedAt 相当）。
+function isDepartedAt(dep, nowUnix) {
+  if (dep.reference) return dep.schedUnix < nowUnix;
+  if (dep.cancelled || dep.skipped) return dep.predictedUnix < nowUnix;
+  if (dep.originStop) {
+    if (dep.departureConfirmed) return true;
+    return nextMinuteBoundary(departureBasisUnix(dep)) <= nowUnix;
+  }
+  if (!hasRealtimeEvidence(dep) && nowUnix >= dep.originUnix) {
+    // 位置不明・運行前猶予中: 表示分の次の分（猶予中は始発+2分）で発車済み
+    const boundary = Math.max(
+      nextMinuteBoundary(dep.lastPredictedUnix ?? dep.schedUnix),
+      dep.originUnix + UNKNOWN_GRACE_SEC);
+    return boundary <= nowUnix;
+  }
+  return dep.predictedUnix < nowUnix;
+}
+// まもなく発車（soon）/ 発車済かも（maybe）の強調判定。分単位・秒無視。
+function emphasisState(dep, nowUnix) {
+  if (dep.cancelled || dep.skipped) return null;
+  if (dep.progress || dep.departureConfirmed) return null;
+  if (dep.actualUnix !== null && dep.actualUnix !== undefined && !dep.originStop) return null;
+  const basis = departureBasisUnix(dep);
+  const diff = Math.floor(basis / 60) - Math.floor(nowUnix / 60);
+  if (diff === 1) return "soon";
+  if (diff === 0) return "maybe";
+  return null;
+}
 
 function approachPositionFor(prevTrip, vehicle) {
   if (!vehicle || vehicle.index === null || vehicle.index === undefined) return null;
@@ -252,153 +584,227 @@ function approachPositionFor(prevTrip, vehicle) {
   if (vi < 0 || vi > lastIdx) return null;
   if (vehicle.status === "STOPPED_AT") {
     const before = lastIdx - vi;
-    if (before > 0) return "前の周回 " + before + "停前に停車中";
+    if (before > 0) return "前の周回 " + Math.min(before, 199) + "停前に停車中";
     if (before === 0) return "前の周回が到着";
     return null;
   }
   if (vi === 0) return null;
   const ago = lastIdx - (vi - 1);
-  if (ago >= 1) return "前の周回 " + ago + "停前を発車";
+  if (ago >= 1) return "前の周回 " + Math.min(ago, 199) + "停前を発車";
   return null;
+}
+function prevArrivalPredictedUnix(prevTrip, rt, dayStart) {
+  const lastEntry = prevTrip.seq[prevTrip.seq.length - 1];
+  const arrSec = arrivalSecAt(prevTrip, lastEntry);
+  const updA = updFor(rt, rawTripId(prevTrip), lastEntry[1], dayStart + lastEntry[2]);
+  if (!updA || !updA.hasStu || updA.tripCancelled) return null;
+  if (updA.arrTime !== null && updA.arrTime !== undefined) return updA.arrTime;
+  if (updA.arrDelay !== null && updA.arrDelay !== undefined) return dayStart + arrSec + updA.arrDelay;
+  if (updA.depTime !== null && updA.depTime !== undefined) return updA.depTime;
+  if (updA.depDelay !== null && updA.depDelay !== undefined) return dayStart + lastEntry[2] + updA.depDelay;
+  return null;
+}
+// 前周回からの継承: 車両番号・実測遅れ・発車予測。
+// 発車予測は max(定刻, 前周回到着予測)。折り返し余裕が遅れを吸収するので
+// 「定刻+全遅れ」にも「到着予測+定刻折り返し」にもしない。
+function inheritFromPrev(dep, prevTrip, rt, dayStart, nowUnix, prevVehicle) {
+  if (!dep.vehicleLabel && prevVehicle && prevVehicle.label) dep.vehicleLabel = prevVehicle.label;
+  if (dep.measured === null && !dep.cancelled) {
+    const cap = prevVehicle && prevVehicle.index !== null && prevVehicle.index !== undefined
+      ? prevVehicle.index : prevTrip.seq.length - 1;
+    dep.measured = measuredDelayMinutes(prevTrip, rt, rawTripId(prevTrip), dayStart, nowUnix, cap);
+  }
+  if (!dep.ownRealtime && dep.delayMinutes === null && !dep.cancelled && !dep.skipped) {
+    const predArrUnix = prevArrivalPredictedUnix(prevTrip, rt, dayStart);
+    if (predArrUnix !== null) {
+      dep.predictedUnix = Math.max(dep.schedUnix, predArrUnix);
+      dep.delayMinutes = displayedDiffMin(dep.predictedUnix, dep.schedUnix, dayStart);
+      dep.realtime = true;
+      dep.inheritedPrediction = true;
+    }
+  }
 }
 
 /**
- * ボード構築: 全発車エントリの合体＋O系統連続運行（熊本駅前のみ、端末内観測）。
- * vehHistory: {label: {trip: rawTripId, at: unix秒}} 前回観測。戻り値の
- * vehHistory は今回観測で更新したもの（呼び出し側が保存する）。
+ * ボード構築: 全発車エントリの合体＋環状線連続運行。
+ * 連続運行は前処理で事前計算した時刻表ペア（data.loopPairs / loopTerminates）を
+ * 正とし、別車両がRT観測されたら継承を止める。時刻表で判定できない便は
+ * 端末内観測（vehHistory）へフォールバックする。
+ * opts: {obs, debug}
  */
-function buildBoard(data, parent, rtByOp, nowUnix, vehHistory) {
+function buildBoard(data, parent, rtByOp, nowUnix, vehHistory, opts) {
+  const options = opts || {};
+  const debug = !!options.debug;
+  const obs = options.obs || null;
   const dayStart = dayStartUnix(data.serviceDate);
-  const ctx = { data, rtByOp: rtByOp || {}, dayStart, nowUnix };
+  const obsChanged = !debug && obs
+    ? accumulateObservations(data, obs, rtByOp || {}, dayStart, nowUnix) : false;
+  const ctx = { data, rtByOp: rtByOp || {}, dayStart, nowUnix, obs, debug };
   const tripById = new Map(data.trips.map((t) => [t.id, t]));
   const deps = buildDepartures(data, parent).map((d) => enrichDeparture(d, ctx));
+  for (const d of deps) {
+    d.ownRealtime = d.realtime;
+    d.inheritedPrediction = false;
+  }
   const newHistory = { ...(vehHistory || {}) };
 
   if (parent === "100339") {
     const rt = rtOf(ctx.rtByOp, "toshibus");
-    // 現在の車両観測（車両番号 -> {rawId, trip, vehicle}）
-    const curObs = new Map();
-    for (const [rawId, vp] of rt.vehicles.entries()) {
-      if (!vp.vehicleLabel) continue;
-      const trip = tripById.get("toshibus:" + rawId);
-      if (!trip) continue;
-      curObs.set(vp.vehicleLabel, { rawId, trip, vehicle: vehicleFor(rt, rawId, trip) });
+    const loopPairs = data.loopPairs || {};
+    const terminates = new Set(data.loopTerminates || []);
+    // 時刻表ペア（実在する便だけ）
+    const ttNextToPrev = new Map();
+    const ttPrevToNext = new Map();
+    for (const [nextId, prevId] of Object.entries(loopPairs)) {
+      if (tripById.has(nextId) && tripById.has(prevId)) {
+        ttNextToPrev.set(nextId, prevId);
+        ttPrevToNext.set(prevId, nextId);
+      }
     }
-    // --- 継続リンク（前回観測との遷移） ---
-    const links = new Map(); // 今trip fullId -> 前trip fullId
-    for (const [label, cur] of curObs.entries()) {
-      if (!O_LOOP_RAW.has(cur.trip.raw) || !tripStartsAtStation(cur.trip)) continue;
-      const hist = (vehHistory || {})[label];
-      if (!hist || hist.trip === cur.rawId) continue;
-      if (nowUnix - hist.at > 2 * 3600) continue;
-      const prevTrip = tripById.get("toshibus:" + hist.trip);
-      if (!prevTrip || !O_LOOP_RAW.has(prevTrip.raw)) continue;
-      if (!tripEndsAtStation(prevTrip)) continue;
-      links.set(cur.trip.id, prevTrip.id);
+    // 現在の車両観測
+    const curObs = new Map(); // label -> {rawId, trip, vehicle}
+    const vehicleByTripId = new Map();
+    if (!debug) {
+      for (const [rawId, vp] of rt.vehicles.entries()) {
+        if (!vp.vehicleLabel) continue;
+        const trip = tripById.get("toshibus:" + rawId);
+        if (!trip) continue;
+        const vehicle = vehicleFor(rt, rawId, trip);
+        curObs.set(vp.vehicleLabel, { rawId, trip, vehicle });
+        vehicleByTripId.set(trip.id, vehicle);
+      }
+    }
+    const labelOfTrip = (tripId) => {
+      const v = vehicleByTripId.get(tripId);
+      return v && v.label ? v.label : null;
+    };
+    // 観測リンク（前回観測との遷移）。時刻表判定と矛盾するものは破棄。
+    const observedLinks = new Map();
+    if (!debug) {
+      for (const [label, cur] of curObs.entries()) {
+        if (!O_LOOP_RAW.has(cur.trip.raw) || !tripStartsAtStation(cur.trip)) continue;
+        const hist = (vehHistory || {})[label];
+        if (!hist || hist.trip === cur.rawId) continue;
+        if (nowUnix - hist.at > 2 * 3600) continue;
+        const prevTrip = tripById.get("toshibus:" + hist.trip);
+        if (!prevTrip || !O_LOOP_RAW.has(prevTrip.raw)) continue;
+        if (!tripEndsAtStation(prevTrip)) continue;
+        if (terminates.has(prevTrip.id)) continue;
+        if (ttPrevToNext.has(prevTrip.id) && ttPrevToNext.get(prevTrip.id) !== cur.trip.id) continue;
+        if (ttNextToPrev.has(cur.trip.id) && ttNextToPrev.get(cur.trip.id) !== prevTrip.id) continue;
+        observedLinks.set(cur.trip.id, prevTrip.id);
+      }
+    }
+    // 実効リンク: 時刻表ペア（車両差し替えで上書き停止）＋観測リンク
+    const effective = new Map();
+    for (const [nextId, prevId] of ttNextToPrev.entries()) {
+      const nextLabel = labelOfTrip(nextId);
+      const prevLabel = labelOfTrip(prevId);
+      if (nextLabel && prevLabel && nextLabel !== prevLabel) continue; // 差し替え
+      effective.set(nextId, prevId);
+    }
+    for (const [nextId, prevId] of observedLinks.entries()) {
+      if (!effective.has(nextId)) effective.set(nextId, prevId);
     }
     for (const d of deps) {
-      if (d.op !== "toshibus" || !links.has(d.trip.id) || !d.isOrigin) continue;
-      const prevTrip = tripById.get(links.get(d.trip.id));
+      if (d.op !== "toshibus" || !d.isOrigin || !effective.has(d.trip.id)) continue;
+      const prevTrip = tripById.get(effective.get(d.trip.id));
       d.continuation = true;
       d.origin = false;
       d.prevTripId = prevTrip.id;
-      if (d.vehicleIndex === 0) {
-        d.position = d.vehicleStatus === "STOPPED_AT" ? "停車中" : "接近中";
-      } else {
-        d.position = null;
-      }
-      if (d.measured === null && !d.cancelled) {
-        d.measured = measuredDelayMinutes(prevTrip, rt, rawTripId(prevTrip), dayStart, nowUnix, prevTrip.seq.length - 1);
-      }
-    }
-    // --- アプローチ継承（車両がまだ前周回にいる間） ---
-    const usedDeps = new Set();
-    for (const [label, cur] of curObs.entries()) {
-      if (!O_LOOP_RAW.has(cur.trip.raw) || !tripEndsAtStation(cur.trip)) continue;
-      const prevTrip = cur.trip;
-      const lastEntry = prevTrip.seq[prevTrip.seq.length - 1];
-      const arrUnix = dayStart + arrivalSecAt(prevTrip, lastEntry);
-      let best = null;
-      for (const d of deps) {
-        if (d.op !== "toshibus" || !O_LOOP_RAW.has(d.trip.raw)) continue;
-        if (!d.isOrigin || d.continuation || d.approachPrevTripId) continue;
-        if (usedDeps.has(d)) continue;
-        if (d.predictedUnix < nowUnix) continue;
-        if (d.schedUnix < arrUnix - 300 || d.schedUnix > arrUnix + 900) continue;
-        if (!best || Math.abs(d.schedUnix - arrUnix) < Math.abs(best.schedUnix - arrUnix)) best = d;
-      }
-      if (!best) continue;
-      const pos = approachPositionFor(prevTrip, cur.vehicle);
-      if (!pos) continue;
-      usedDeps.add(best);
-      best.approachPrevTripId = prevTrip.id;
-      best.origin = false;
-      best.position = pos;
-      if (!best.vehicleLabel) best.vehicleLabel = label;
-      if (best.measured === null && !best.cancelled) {
-        const cap = cur.vehicle && cur.vehicle.index !== null ? cur.vehicle.index : prevTrip.seq.length - 1;
-        best.measured = measuredDelayMinutes(prevTrip, rt, rawTripId(prevTrip), dayStart, nowUnix, cap);
-      }
-      if (best.delayMinutes === null && !best.realtime && !best.cancelled && !best.skipped) {
-        const updA = updFor(rt, cur.rawId, lastEntry[1]);
-        let predArrUnix = null;
-        if (updA && updA.hasStu && !updA.tripCancelled) {
-          const arrSec = arrivalSecAt(prevTrip, lastEntry);
-          if (updA.arrTime !== null && updA.arrTime !== undefined) predArrUnix = updA.arrTime;
-          else if (updA.arrDelay !== null && updA.arrDelay !== undefined) predArrUnix = dayStart + arrSec + updA.arrDelay;
-          else if (updA.depTime !== null && updA.depTime !== undefined) predArrUnix = updA.depTime;
-          else if (updA.depDelay !== null && updA.depDelay !== undefined) predArrUnix = dayStart + lastEntry[2] + updA.depDelay;
-        }
-        if (predArrUnix !== null) {
-          best.predictedUnix = best.schedUnix + (predArrUnix - arrUnix);
-          best.delayMinutes = displayedDiffMin(best.predictedUnix, best.schedUnix, dayStart);
-          best.realtime = true;
-          best.departed = best.predictedUnix < nowUnix;
+      if (!debug) {
+        const prevVehicle = vehicleByTripId.get(prevTrip.id) || null;
+        inheritFromPrev(d, prevTrip, rt, dayStart, nowUnix, prevVehicle);
+        if (!d.departureConfirmed && !d.progress) {
+          if (prevVehicle && prevVehicle.index !== null && prevVehicle.index !== undefined) {
+            const pos = approachPositionFor(prevTrip, prevVehicle);
+            if (pos) d.position = pos;
+          } else if (d.vehicleIndex === 0) {
+            d.position = d.vehicleStatus === "STOPPED_AT" ? "停車中" : "接近中";
+          }
         }
       }
     }
-    // --- 履歴の更新（今回観測で上書き。非O便に現れた車両はO記憶を消す） ---
-    for (const label of Object.keys(newHistory)) {
-      if (nowUnix - newHistory[label].at > 2 * 3600) delete newHistory[label];
-    }
-    for (const [label, cur] of curObs.entries()) {
-      if (O_LOOP_RAW.has(cur.trip.raw)) newHistory[label] = { trip: cur.rawId, at: nowUnix };
-      else delete newHistory[label];
+    // 接近ヒューリスティクス（時刻表で判定できない前便のみ）
+    if (!debug) {
+      const usedDeps = new Set();
+      for (const [label, cur] of curObs.entries()) {
+        if (!O_LOOP_RAW.has(cur.trip.raw) || !tripEndsAtStation(cur.trip)) continue;
+        const prevTrip = cur.trip;
+        if (terminates.has(prevTrip.id)) continue;
+        if (ttPrevToNext.has(prevTrip.id)) continue;
+        const lastEntry = prevTrip.seq[prevTrip.seq.length - 1];
+        const arrUnix = dayStart + arrivalSecAt(prevTrip, lastEntry);
+        let best = null;
+        for (const d of deps) {
+          if (d.op !== "toshibus" || !O_LOOP_RAW.has(d.trip.raw)) continue;
+          if (!d.isOrigin || d.continuation || d.approachPrevTripId) continue;
+          if (ttNextToPrev.has(d.trip.id)) continue;
+          if (usedDeps.has(d)) continue;
+          if (d.predictedUnix < nowUnix) continue;
+          if (d.schedUnix < arrUnix - 300 || d.schedUnix > arrUnix + 900) continue;
+          if (!best || d.predictedUnix < best.predictedUnix ||
+              (d.predictedUnix === best.predictedUnix && d.schedUnix < best.schedUnix)) best = d;
+        }
+        if (!best) continue;
+        const pos = approachPositionFor(prevTrip, cur.vehicle);
+        if (!pos) continue;
+        usedDeps.add(best);
+        best.approachPrevTripId = prevTrip.id;
+        best.origin = false;
+        best.position = pos;
+        inheritFromPrev(best, prevTrip, rt, dayStart, nowUnix, cur.vehicle);
+      }
+      // 履歴の更新（非O便に現れた車両はO記憶を消す）
+      for (const label of Object.keys(newHistory)) {
+        if (nowUnix - newHistory[label].at > 2 * 3600) delete newHistory[label];
+      }
+      for (const [label, cur] of curObs.entries()) {
+        if (O_LOOP_RAW.has(cur.trip.raw)) newHistory[label] = { trip: cur.rawId, at: nowUnix };
+        else delete newHistory[label];
+      }
     }
   }
-  return { deps, dayStart, vehHistory: newHistory };
+  for (const d of deps) d.departed = isDepartedAt(d, nowUnix);
+  return { deps, dayStart, vehHistory: newHistory, obs, obsChanged };
 }
 
 // --- 遅れ状態・表示モデル ---
+function delayLabel(m) {
+  if (m === null || m === undefined) return "";
+  if (m >= 100) return "大幅遅れ";
+  if (m > 0) return m + "分遅れ";
+  return "定刻";
+}
 function delayState(dep, nowUnix) {
   if (dep.reference) return null;
   if (dep.cancelled) return { kind: "cancelled", label: "運休" };
   if (dep.skipped) return { kind: "skipped", label: "通過" };
-  if (dep.delayMinutes !== null && dep.delayMinutes > 0) {
-    return { kind: "delayed", label: dep.delayMinutes + "分遅れ" };
+  if (dep.delayMinutes !== null && dep.delayMinutes !== undefined && dep.delayMinutes > 0) {
+    return { kind: "delayed", label: delayLabel(dep.delayMinutes) };
   }
-  if (dep.realtime || dep.vehicleLabel) return { kind: "onTime", label: "定刻" };
-  if (nowUnix >= dep.originUnix) return { kind: "unknown", label: "位置不明" };
-  return { kind: "notStarted", label: "運行前" };
+  if (hasRealtimeEvidence(dep)) return { kind: "onTime", label: "定刻" };
+  if (nowUnix < dep.originUnix + UNKNOWN_GRACE_SEC) return { kind: "notStarted", label: "運行前" };
+  return { kind: "unknown", label: "位置不明" };
 }
-
 function delayDisplay(dep, nowUnix, dayStart) {
   const st = delayState(dep, nowUnix);
   if (!st) return null;
   if (st.kind === "cancelled" || st.kind === "skipped") return st;
-  const measured = dep.measured;
   const predictedTime = dep.realtime ? fmtDayTime(dep.predictedUnix, dayStart) : null;
   let predictedDelay = null;
   if (predictedTime !== null) {
     const pd = predictedDelayMinutes(predictedTime, dep.schedTime);
     predictedDelay = pd !== null ? pd : dep.delayMinutes;
   }
-  if (measured !== null && measured !== undefined || predictedTime !== null) {
-    return { kind: "live", measured: measured ?? null, predictedTime, predictedDelay };
+  if ((dep.measured !== null && dep.measured !== undefined) || predictedTime !== null) {
+    // 実測がまだ無い間は乗車停留所自身の遅れ（無ければ定刻）を出す
+    const measured = dep.measured !== null && dep.measured !== undefined
+      ? dep.measured : predictedDelay;
+    return { kind: "live", measured, predictedTime, predictedDelay };
   }
   return st;
 }
-
 function departurePredicted(dep, dayStart) {
   if (!dep.realtime) return null;
   const time = fmtDayTime(dep.predictedUnix, dayStart);
@@ -407,29 +813,30 @@ function departurePredicted(dep, dayStart) {
   if (delay === null || delay === undefined || delay <= 0) return null;
   return { time, delay };
 }
-
+// 全表面共通の遅れtier: 0以下=定刻(緑), 1-2=素, 3-4=薄黄, 5-9=黄,
+// 10-14=明赤, 15+=暗赤
 function delayTier(m) {
-  if (m >= 10) return "large";
-  if (m >= 5) return "mid";
-  if (m >= 3) return "small";
+  if (m >= 15) return "large";
+  if (m >= 10) return "mid";
+  if (m >= 5) return "small";
+  if (m >= 3) return "pale";
   return "minor";
 }
 function measuredLabel(m) {
-  return m > 0 ? m + "分遅れ" : "定刻";
+  return delayLabel(m);
 }
-
-function unknownHoldDeadlineMs(dep) {
-  return Math.max(dep.originUnix + UNKNOWN_HOLD_ORIGIN_MS / 1000, dep.predictedUnix + UNKNOWN_HOLD_BOARDING_MS / 1000);
+function unknownHoldDeadline(dep) {
+  return Math.max(
+    dep.originUnix + UNKNOWN_HOLD_ORIGIN_MS / 1000,
+    dep.schedUnix + UNKNOWN_HOLD_BOARDING_MS / 1000,
+    nextMinuteBoundary(dep.lastPredictedUnix ?? dep.schedUnix));
 }
-function isHeldUnknown(dep, nowUnix, dayStart, forceDay) {
-  if (forceDay) return false;
-  if (dep.reference) return false;
-  if (!(dep.predictedUnix < nowUnix)) return false;
-  if (nowUnix > unknownHoldDeadlineMs(dep)) return false;
-  const disp = delayDisplay(dep, nowUnix, dayStart);
-  return !!disp && disp.kind === "unknown";
+function isHeldUnknown(dep, nowUnix) {
+  if (dep.reference || dep.cancelled || dep.skipped) return false;
+  const st = delayState(dep, nowUnix);
+  if (!st || st.kind !== "unknown") return false;
+  return nowUnix <= unknownHoldDeadline(dep);
 }
-
 function stripPrevLoopPrefix(position) {
   if (position === "前の周回が到着") return "到着";
   return position.replace(/^前の周回\s+/, "");
@@ -437,51 +844,73 @@ function stripPrevLoopPrefix(position) {
 function compactPositionLabel(position) {
   const stripped = stripPrevLoopPrefix(position);
   const m = /^(\d+)[つ停]前(?:を発車|を出発|に停車中)$/.exec(stripped);
-  if (m) return m[1] + "停前";
+  if (m) return Math.min(Number(m[1]), 199) + "停前";
   return stripped;
 }
-function compactPositionText(dep, held) {
-  if (dep.cancelled) return null;
-  if (dep.departed && !held) return null;
+function compactPositionText(dep) {
+  if (dep.cancelled || dep.skipped) return null;
+  if (dep.progress) return dep.progress;
   if (dep.origin) return "始発";
   if (dep.position) return compactPositionLabel(dep.position);
   return null;
 }
 
-/**
- * 次のバス選定（まとめのりば別・主な行先チャンク共通）:
- * 定刻順2 ∪ 予測順2 ∪ 予測5分以内全件、held は枠外で追加。表示順は定刻順。
- * items は dep オブジェクト（または dep を返す getDep 付き）の配列。
- */
-function pickNext(items, nowUnix, dayStart, forceDay, getDep) {
-  const depOf = getDep || ((x) => x);
-  const held = [];
-  const upcoming = [];
-  for (const it of items) {
-    const d = depOf(it);
-    if (isHeldUnknown(d, nowUnix, dayStart, forceDay)) { held.push(it); continue; }
-    if (d.cancelled || d.skipped) continue;
-    if (d.predictedUnix >= nowUnix) upcoming.push(it);
+// まとめタブ: のりばごとに定刻順で最初の未発車1便＋定刻5分以内の全便。
+// 運休・通過もプールに残る。予測では追加・並び替えしない。
+function pickSummary(group, nowUnix) {
+  const pool = group.filter((d) => !d.departed)
+    .sort((a, b) => a.schedUnix - b.schedUnix || a.predictedUnix - b.predictedUnix);
+  const picked = pool.filter((d, i) => i === 0 || d.schedUnix <= nowUnix + SUMMARY_SOON_SEC);
+  return { picked, upcomingCount: pool.length };
+}
+
+// 主な行先チャンクの適格条件
+function featuredEligible(dep, nowUnix) {
+  if (dep.reference || dep.cancelled || dep.skipped) return false;
+  if (dep.departureConfirmed) return false;
+  if (dep.predictedUnix >= nowUnix) return true;
+  if (dep.originStop) {
+    return nextMinuteBoundary(departureBasisUnix(dep)) > nowUnix;
   }
-  let picked;
-  if (forceDay && upcoming.length === 0 && held.length === 0) {
-    picked = items.filter((it) => !depOf(it).cancelled && !depOf(it).skipped).slice(0, 2);
-    if (picked.length === 0) picked = items.slice(0, 2);
-  } else {
-    const bySched = [...upcoming].sort((a, b) => depOf(a).schedUnix - depOf(b).schedUnix || depOf(a).predictedUnix - depOf(b).predictedUnix);
-    const byPred = [...upcoming].sort((a, b) => depOf(a).predictedUnix - depOf(b).predictedUnix || depOf(a).schedUnix - depOf(b).schedUnix);
-    const set = new Set([...bySched.slice(0, 2), ...byPred.slice(0, 2)]);
-    for (const it of upcoming) {
-      if (depOf(it).predictedUnix - nowUnix <= FEATURED_SOON_MS / 1000) set.add(it);
+  if (!hasRealtimeEvidence(dep)) {
+    if (nowUnix < dep.originUnix + UNKNOWN_GRACE_SEC) return true;
+    return nextMinuteBoundary(dep.lastPredictedUnix ?? dep.schedUnix) > nowUnix;
+  }
+  return false;
+}
+// チャンク選出: 基本2便（到着予測順）＋発車予測5分以内全件＋追加チェック1件。
+function pickFeatured(cands, nowUnix) {
+  const eligible = cands.filter((c) => featuredEligible(c.dep, nowUnix));
+  const arrEff = (c) => c.arrPredUnix !== null && c.arrPredUnix !== undefined ? c.arrPredUnix : c.arrUnix;
+  const byArr = [...eligible].sort((a, b) =>
+    arrEff(a) - arrEff(b) || a.dep.predictedUnix - b.dep.predictedUnix ||
+    a.dep.schedUnix - b.dep.schedUnix);
+  const shown = new Set(byArr.slice(0, 2));
+  for (const c of eligible) {
+    if (c.dep.predictedUnix <= nowUnix + FEATURED_SOON_MS / 1000) shown.add(c);
+  }
+  // 追加チェック（1回だけ）: 表示中のどれかより早く到着する未表示便のうち
+  // 最も早い到着のグループだけ。表示中に候補の発車予測以降に発車する便が
+  // あれば追加しない。
+  if (shown.size > 0) {
+    const maxShownArr = Math.max(...[...shown].map(arrEff));
+    const hidden = eligible.filter((c) => !shown.has(c) && arrEff(c) < maxShownArr);
+    if (hidden.length) {
+      const earliest = Math.min(...hidden.map(arrEff));
+      for (const c of hidden.filter((x) => arrEff(x) === earliest)) {
+        const blocked = [...shown].some((s) => s.dep.predictedUnix >= c.dep.predictedUnix);
+        if (!blocked) shown.add(c);
+      }
     }
-    picked = [...held, ...[...set]].sort(
-      (a, b) => depOf(a).schedUnix - depOf(b).schedUnix || depOf(a).predictedUnix - depOf(b).predictedUnix);
   }
-  return { picked, upcomingCount: upcoming.length };
+  const picked = [...shown].sort((a, b) =>
+    arrEff(a) - arrEff(b) || a.dep.predictedUnix - b.dep.predictedUnix ||
+    a.dep.schedUnix - b.dep.schedUnix);
+  return { picked, upcomingCount: eligible.length };
 }
 
 // 主な行先の候補（行先ごとの到着予測つき）
-function buildFeatured(data, parent, deps, rtByOp, dayStart, nowUnix) {
+function buildFeatured(data, parent, deps, rtByOp, dayStart, nowUnix, debug) {
   const defs = FEATURED_DESTINATIONS[parent] || [];
   const byKey = new Map(defs.map((d) => [d.key, []]));
   for (const dep of deps) {
@@ -499,50 +928,44 @@ function buildFeatured(data, parent, deps, rtByOp, dayStart, nowUnix) {
         if (nd.has(e[1])) continue; // 降車不可は到達手段にならない
         const arrSec = arrivalSecAt(trip, e);
         if (arrSec === null || arrSec === undefined) break;
-        const au = updFor(rt, rawId, e[1]);
-        if (au && au.stopSkipped) break;
         let arrPredUnix = null;
-        if (au && au.hasStu && !au.tripCancelled) {
-          if (au.arrTime !== null && au.arrTime !== undefined) arrPredUnix = au.arrTime;
-          else if (au.arrDelay !== null && au.arrDelay !== undefined) arrPredUnix = dayStart + arrSec + au.arrDelay;
-          else if (au.depTime !== null && au.depTime !== undefined) arrPredUnix = au.depTime;
-          else if (au.depDelay !== null && au.depDelay !== undefined && e[2] !== null) arrPredUnix = dayStart + e[2] + au.depDelay;
+        if (debug) {
+          if (dep.delayMinutes !== null && dep.delayMinutes !== undefined) {
+            arrPredUnix = dayStart + arrSec + dep.delayMinutes * 60;
+          }
+        } else {
+          const au = updFor(rt, rawId, e[1], dayStart + e[2]);
+          if (au && au.stopSkipped) break;
+          if (au && au.hasStu && !au.tripCancelled) {
+            if (au.arrTime !== null && au.arrTime !== undefined) arrPredUnix = au.arrTime;
+            else if (au.arrDelay !== null && au.arrDelay !== undefined) arrPredUnix = dayStart + arrSec + au.arrDelay;
+            else if (au.depTime !== null && au.depTime !== undefined) arrPredUnix = au.depTime;
+            else if (au.depDelay !== null && au.depDelay !== undefined && e[2] !== null) arrPredUnix = dayStart + e[2] + au.depDelay;
+          }
         }
-        byKey.get(def.key).push({
-          dep, def, arrSec, arrUnix: dayStart + arrSec, arrPredUnix,
-        });
+        byKey.get(def.key).push({ dep, def, arrSec, arrUnix: dayStart + arrSec, arrPredUnix });
         break;
       }
     }
   }
-  // 候補の保持: 予測が30分以上過去のものは捨て、上限24件（今後分4件確保）
   const out = [];
   for (const def of defs) {
-    const cands = byKey.get(def.key)
-      .filter((c) => c.dep.predictedUnix >= nowUnix - FEATURED_HOLD_MS / 1000)
-      .sort((a, b) => a.dep.schedUnix - b.dep.schedUnix || a.dep.predictedUnix - b.dep.predictedUnix);
-    const seen = new Set();
-    const kept = [];
-    let upcomingKept = 0;
-    for (const c of cands) {
-      if (seen.has(c.dep.trip.id)) continue;
-      seen.add(c.dep.trip.id);
-      kept.push(c);
-      if (c.dep.predictedUnix >= nowUnix) upcomingKept++;
-      if (kept.length >= 24 && upcomingKept >= 4) break;
-    }
-    const { picked, upcomingCount } = pickNext(kept, nowUnix, dayStart, false, (c) => c.dep);
+    const { picked, upcomingCount } = pickFeatured(byKey.get(def.key), nowUnix);
     out.push({ def, picked, upcomingCount });
   }
   return out;
 }
 
-// 駅前版: 桜町BT始発 AP-1 特快の乗換グループ
-function buildTransfers(data, rtByOp, dayStart, nowUnix, forceDay) {
-  const ctx = { data, rtByOp: rtByOp || {}, dayStart, nowUnix };
+// 駅前版: 桜町BT始発 AP-1 特快の乗り換え（10分後以降の最速1便のみ）
+function buildTransfers(data, rtByOp, dayStart, nowUnix, opts) {
+  const options = opts || {};
+  const ctx = { data, rtByOp: rtByOp || {}, dayStart, nowUnix,
+    obs: options.obs || null, debug: !!options.debug };
   const btDeps = new Map();
   for (const d of buildDepartures(data, "100002")) {
-    if (d.trip.raw === "AP-1") btDeps.set(d.trip.id + "|" + d.stopId + "|" + d.seq, enrichDeparture(d, ctx));
+    if (d.trip.raw === "AP-1") {
+      btDeps.set(d.trip.id + "|" + d.stopId + "|" + d.seq, enrichDeparture(d, ctx));
+    }
   }
   const entries = [];
   for (const trip of data.trips) {
@@ -561,80 +984,125 @@ function buildTransfers(data, rtByOp, dayStart, nowUnix, forceDay) {
     if (apIdx < 0) continue;
     const dep = btDeps.get(trip.id + "|" + trip.seq[btIdx][0] + "|" + trip.seq[btIdx][1]);
     if (!dep) continue;
+    dep.ownRealtime = dep.realtime;
+    dep.departed = isDepartedAt(dep, nowUnix);
     const arrSec = arrivalSecAt(trip, trip.seq[apIdx]);
-    const rt = rtOf(rtByOp, trip.op);
-    const au = updFor(rt, rawTripId(trip), trip.seq[apIdx][1]);
     let arrPredUnix = null;
-    if (au && au.hasStu && !au.tripCancelled) {
-      if (au.arrTime !== null && au.arrTime !== undefined) arrPredUnix = au.arrTime;
-      else if (au.arrDelay !== null && au.arrDelay !== undefined) arrPredUnix = dayStart + arrSec + au.arrDelay;
-      else if (au.depTime !== null && au.depTime !== undefined) arrPredUnix = au.depTime;
-      else if (au.depDelay !== null && au.depDelay !== undefined) arrPredUnix = dayStart + trip.seq[apIdx][2] + au.depDelay;
+    if (ctx.debug) {
+      if (dep.delayMinutes !== null && dep.delayMinutes !== undefined) {
+        arrPredUnix = dayStart + arrSec + dep.delayMinutes * 60;
+      }
+    } else {
+      const rt = rtOf(rtByOp, trip.op);
+      const au = updFor(rt, rawTripId(trip), trip.seq[apIdx][1], dayStart + trip.seq[apIdx][2]);
+      if (au && au.hasStu && !au.tripCancelled) {
+        if (au.arrTime !== null && au.arrTime !== undefined) arrPredUnix = au.arrTime;
+        else if (au.arrDelay !== null && au.arrDelay !== undefined) arrPredUnix = dayStart + arrSec + au.arrDelay;
+        else if (au.depTime !== null && au.depTime !== undefined) arrPredUnix = au.depTime;
+        else if (au.depDelay !== null && au.depDelay !== undefined) arrPredUnix = dayStart + trip.seq[apIdx][2] + au.depDelay;
+      }
     }
     entries.push({ dep, arrSec, arrUnix: dayStart + arrSec, arrPredUnix });
   }
   entries.sort((a, b) => a.dep.schedUnix - b.dep.schedUnix);
-  const { picked, upcomingCount } = pickNext(entries, nowUnix, dayStart, forceDay, (c) => c.dep);
-  return { picked, upcomingCount };
+  const remaining = entries.filter((e) => !e.dep.departed && !e.dep.cancelled && !e.dep.skipped);
+  const candidates = remaining
+    .filter((e) => e.dep.predictedUnix >= nowUnix + TRANSFER_MIN_LEAD_SEC)
+    .sort((a, b) => a.dep.predictedUnix - b.dep.predictedUnix || a.dep.schedUnix - b.dep.schedUnix);
+  return {
+    picked: candidates.slice(0, 1),
+    upcomingCount: remaining.length,
+    exists: entries.length > 0,
+  };
 }
 
 // --- 路線図詳細 ---
 function detailStopRows(trip, rt, dayStart, nowUnix, opts) {
-  // opts: {boardingIdx, withFares, fareMap, suppressNoDropoff}
+  // opts: {boardingIdx, withFares, fareMap, suppressNoDropoff, debug,
+  //        debugDelay, dep, inheritedDelayMin, suppressInheritedBeyondOrigin}
   const rawId = rawTripId(trip);
-  const vehicle = vehicleFor(rt, rawId, trip);
+  const vehicle = opts.debug ? null : vehicleFor(rt, rawId, trip);
   const nd = new Set(trip.nd || []);
-  const boardingUpd = opts.boardingIdx >= 0 ? updFor(rt, rawId, trip.seq[opts.boardingIdx][1]) : null;
-  let boardingPredUnix = null;
-  if (boardingUpd && boardingUpd.hasStu && !boardingUpd.tripCancelled && !boardingUpd.stopSkipped) {
-    const bEntry = trip.seq[opts.boardingIdx];
-    if (boardingUpd.depTime !== null && boardingUpd.depTime !== undefined) boardingPredUnix = boardingUpd.depTime;
-    else if (boardingUpd.depDelay !== null && boardingUpd.depDelay !== undefined) boardingPredUnix = dayStart + bEntry[2] + boardingUpd.depDelay;
-  }
-  return trip.seq.map((e, i) => {
+  const rows = trip.seq.map((e, i) => {
     const isBoarding = i === opts.boardingIdx;
     const dispSec = i === 0 || isBoarding ? e[2] : arrivalSecAt(trip, e);
-    const upd = updFor(rt, rawId, e[1]);
-    const skipped = !!(upd && upd.hasStu && upd.stopSkipped);
+    const schedUnix = dayStart + dispSec;
     let predUnix = null;
-    if (upd && upd.hasStu && !upd.tripCancelled && !skipped) {
-      if (i === 0) {
-        if (upd.depTime !== null && upd.depTime !== undefined) predUnix = upd.depTime;
-        else if (upd.depDelay !== null && upd.depDelay !== undefined) predUnix = dayStart + e[2] + upd.depDelay;
-      } else {
-        const arrSec = arrivalSecAt(trip, e);
-        if (upd.arrTime !== null && upd.arrTime !== undefined) predUnix = upd.arrTime;
-        else if (upd.arrDelay !== null && upd.arrDelay !== undefined) predUnix = dayStart + arrSec + upd.arrDelay;
-        else if (upd.depTime !== null && upd.depTime !== undefined) predUnix = upd.depTime;
-        else if (upd.depDelay !== null && upd.depDelay !== undefined) predUnix = dayStart + e[2] + upd.depDelay;
+    let skipped = false;
+    let inherited = false;
+    if (opts.debug) {
+      predUnix = schedUnix + (opts.debugDelay || 0) * 60;
+    } else {
+      const upd = updFor(rt, rawId, e[1], dayStart + e[2]);
+      skipped = !!(upd && upd.hasStu && upd.stopSkipped);
+      if (upd && upd.hasStu && !upd.tripCancelled && !skipped) {
+        if (i === 0) {
+          if (upd.depTime !== null && upd.depTime !== undefined) predUnix = upd.depTime;
+          else if (upd.depDelay !== null && upd.depDelay !== undefined) predUnix = dayStart + e[2] + upd.depDelay;
+        } else {
+          const arrSec = arrivalSecAt(trip, e);
+          if (upd.arrTime !== null && upd.arrTime !== undefined) predUnix = upd.arrTime;
+          else if (upd.arrDelay !== null && upd.arrDelay !== undefined) predUnix = dayStart + arrSec + upd.arrDelay;
+          else if (upd.depTime !== null && upd.depTime !== undefined) predUnix = upd.depTime;
+          else if (upd.depDelay !== null && upd.depDelay !== undefined) predUnix = dayStart + e[2] + upd.depDelay;
+        }
+      }
+      if (predUnix === null && opts.inheritedDelayMin !== null &&
+          opts.inheritedDelayMin !== undefined &&
+          !(opts.suppressInheritedBeyondOrigin && i > 0)) {
+        predUnix = schedUnix + opts.inheritedDelayMin * 60;
+        inherited = true;
       }
     }
     let passed;
-    if (vehicle && vehicle.index !== null) passed = i < vehicle.index;
-    else if (opts.boardingIdx >= 0) passed = boardingPredUnix !== null && boardingPredUnix < nowUnix && i <= opts.boardingIdx;
-    else passed = false;
+    if (opts.debug) {
+      if (isBoarding && opts.dep && opts.dep.originStop) {
+        passed = nextMinuteBoundary(predUnix) <= nowUnix;
+      } else {
+        passed = predUnix < nowUnix;
+      }
+    } else if (vehicle && vehicle.index !== null && vehicle.index !== undefined) {
+      passed = i < vehicle.index;
+    } else if (opts.boardingIdx >= 0) {
+      if (i < opts.boardingIdx) passed = (predUnix ?? schedUnix) < nowUnix;
+      else if (isBoarding) passed = !!(opts.dep && opts.dep.departed);
+      else passed = false;
+    } else {
+      passed = (predUnix ?? schedUnix) < nowUnix;
+    }
     return {
       name: (typeof DATA_STOP_NAMES !== "undefined" ? DATA_STOP_NAMES[e[0]] : "") || e[0],
       stopId: e[0],
       schedSec: dispSec,
       predUnix,
-      delayMin: predUnix !== null ? displayedDiffMin(predUnix, dayStart + dispSec, dayStart) : null,
+      delayMin: predUnix !== null ? displayedDiffMin(predUnix, schedUnix, dayStart) : null,
       fare: opts.withFares && !isBoarding && opts.fareMap ? (opts.fareMap[e[0]] ?? null) : null,
       isBoarding,
       isTerminus: i === trip.seq.length - 1,
       isCurrent: !!(vehicle && vehicle.index === i),
       passed,
       skipped,
+      inherited,
       noDropoff: !opts.suppressNoDropoff && nd.has(e[1]) && i > opts.boardingIdx,
       section: "current",
       vehicleAtStop: !!(vehicle && vehicle.status === "STOPPED_AT"),
     };
   });
+  if (opts.debug) {
+    const started = dayStart + trip.origin + (opts.debugDelay || 0) * 60 <= nowUnix;
+    if (started) {
+      const cur = rows.find((r) => !r.passed);
+      if (cur) cur.isCurrent = true;
+    }
+  }
+  return rows;
 }
 
 let DATA_STOP_NAMES = {};
 
-function buildDetail(data, dep, rtByOp, dayStart, nowUnix) {
+function buildDetail(data, dep, rtByOp, dayStart, nowUnix, opts) {
+  const options = opts || {};
+  const debug = !!options.debug;
   DATA_STOP_NAMES = data.stopNames || {};
   const trip = dep.trip;
   const rt = rtOf(rtByOp, trip.op);
@@ -645,6 +1113,7 @@ function buildDetail(data, dep, rtByOp, dayStart, nowUnix) {
     cancelled: dep.cancelled, realtime: dep.realtime,
     vehicleLabel: dep.vehicleLabel, includesPrevLoop: false,
     hasFares: false, stops: [],
+    emphasis: emphasisState(dep, nowUnix),
   };
   if (trip.ref) {
     const bi = trip.ref.bi;
@@ -670,39 +1139,57 @@ function buildDetail(data, dep, rtByOp, dayStart, nowUnix) {
   }
   const fareMap = (data.fares || {})[trip.op + ":" + trip.rid + "|" + dep.stopId] || null;
   base.hasFares = !!fareMap && Object.keys(fareMap).length > 0;
+  const prevId = dep.prevTripId || dep.approachPrevTripId;
+  const prevTrip = prevId && dep.idx === 0
+    ? data.trips.find((t) => t.id === prevId) : null;
+  const connectPrev = !!(prevTrip && prevTrip.seq.length >= 2 &&
+    O_LOOP_RAW.has(prevTrip.raw) && tripEndsAtStation(prevTrip));
+  // 継承遅れ: 当便自身の予測が無い停留所だけ埋める。前周回運行中
+  // （当便に車両もTripUpdateも無い間）は周回を越えた予測を出さず起点のみ。
+  let inheritedDelayMin = null;
+  let suppressBeyondOrigin = false;
+  if (connectPrev && !debug && !dep.ownRealtime) {
+    const prevArrPred = prevArrivalPredictedUnix(prevTrip, rt, dayStart);
+    if (prevArrPred !== null) {
+      const prevArrSched = dayStart + arrivalSecAt(prevTrip, prevTrip.seq[prevTrip.seq.length - 1]);
+      inheritedDelayMin = displayedDiffMin(
+        Math.max(dep.schedUnix, prevArrPred), dep.schedUnix, dayStart);
+    }
+    suppressBeyondOrigin = O_LOOP_RAW.has(trip.raw) &&
+      (dep.vehicleIndex === null || dep.vehicleIndex === undefined);
+  }
   const rows = detailStopRows(trip, rt, dayStart, nowUnix, {
     boardingIdx: dep.idx, withFares: true, fareMap, suppressNoDropoff: false,
+    debug, debugDelay: debug ? debugDelayMinutes(rawTripId(trip), dep.stopId) : 0,
+    dep, inheritedDelayMin, suppressInheritedBeyondOrigin: suppressBeyondOrigin,
   });
-  // 前周回接続（観測できた場合のみ）
-  const prevId = dep.prevTripId || dep.approachPrevTripId;
-  if (prevId && dep.idx === 0) {
-    const prevTrip = data.trips.find((t) => t.id === prevId);
-    if (prevTrip && prevTrip.seq.length >= 2 && O_LOOP_RAW.has(prevTrip.raw) && tripEndsAtStation(prevTrip)) {
-      const prevRows = detailStopRows(prevTrip, rt, dayStart, nowUnix, {
-        boardingIdx: -1, withFares: false, fareMap: null, suppressNoDropoff: true,
-      });
-      // 前列の passed フォールバック: 車両が当該tripにマッチ済み、または前trip到着が実証できる場合
-      const vehOnCurrent = vehicleFor(rt, rawTripId(trip), trip);
-      const prevLast = prevRows[prevRows.length - 1];
-      const prevArrPassed = prevLast.passed || prevLast.isCurrent ||
-        (prevLast.predUnix !== null && prevLast.predUnix < nowUnix) || !!vehOnCurrent;
-      if (!prevRows.some((r) => r.isCurrent) && prevArrPassed) {
-        for (const r of prevRows) r.passed = true;
-      }
-      for (const r of prevRows) r.section = "prev";
-      const boundary = { ...rows[0] };
-      boundary.arrivalSchedSec = arrivalSecAt(prevTrip, prevTrip.seq[prevTrip.seq.length - 1]);
-      boundary.arrivalPredUnix = prevLast.predUnix;
-      boundary.arrivalDelayMin = prevLast.delayMin;
-      boundary.arrivalPassed = prevArrPassed;
-      base.stops = [...prevRows.slice(0, prevRows.length - 1), boundary, ...rows.slice(1)];
-      base.includesPrevLoop = true;
-      if (!base.vehicleLabel) {
-        const pv = vehicleFor(rt, rawTripId(prevTrip), prevTrip);
-        if (pv && pv.label) base.vehicleLabel = pv.label;
-      }
-      return base;
+  if (connectPrev) {
+    const prevStationPole = prevTrip.seq[prevTrip.seq.length - 1][0];
+    const prevRows = detailStopRows(prevTrip, rt, dayStart, nowUnix, {
+      boardingIdx: -1, withFares: false, fareMap: null, suppressNoDropoff: true,
+      debug, debugDelay: debug ? debugDelayMinutes(rawTripId(prevTrip), prevStationPole) : 0,
+      dep: null, inheritedDelayMin: null, suppressInheritedBeyondOrigin: false,
+    });
+    const vehOnCurrent = debug ? null : vehicleFor(rt, rawTripId(trip), trip);
+    const prevLast = prevRows[prevRows.length - 1];
+    const prevArrPassed = prevLast.passed || prevLast.isCurrent ||
+      (prevLast.predUnix !== null && prevLast.predUnix < nowUnix) || !!vehOnCurrent;
+    if (!prevRows.some((r) => r.isCurrent) && prevArrPassed) {
+      for (const r of prevRows) r.passed = true;
     }
+    for (const r of prevRows) r.section = "prev";
+    const boundary = { ...rows[0] };
+    boundary.arrivalSchedSec = arrivalSecAt(prevTrip, prevTrip.seq[prevTrip.seq.length - 1]);
+    boundary.arrivalPredUnix = prevLast.predUnix;
+    boundary.arrivalDelayMin = prevLast.delayMin;
+    boundary.arrivalPassed = prevArrPassed;
+    base.stops = [...prevRows.slice(0, prevRows.length - 1), boundary, ...rows.slice(1)];
+    base.includesPrevLoop = true;
+    if (!base.vehicleLabel && !debug) {
+      const pv = vehicleFor(rt, rawTripId(prevTrip), prevTrip);
+      if (pv && pv.label) base.vehicleLabel = pv.label;
+    }
+    return base;
   }
   base.stops = rows;
   return base;
@@ -711,9 +1198,13 @@ function buildDetail(data, dep, rtByOp, dayStart, nowUnix) {
 if (typeof module !== "undefined" && module.exports) {
   module.exports = {
     buildDepartures, buildBoard, buildFeatured, buildTransfers, buildDetail,
-    delayState, delayDisplay, departurePredicted, delayTier, measuredLabel,
-    isHeldUnknown, pickNext, measuredDelayMinutes, positionFor, compactPositionLabel,
-    compactPositionText, dayStartUnix, fmtTime, fmtDayTime, FEATURED_DESTINATIONS,
+    enrichDeparture, accumulateObservations, loadObservations,
+    delayState, delayDisplay, departurePredicted, delayTier, delayLabel,
+    measuredLabel, isHeldUnknown, isDepartedAt, emphasisState,
+    pickSummary, pickFeatured, featuredEligible,
+    measuredDelayMinutes, positionFor, compactPositionLabel,
+    compactPositionText, debugDelayMinutes, nextMinuteBoundary,
+    dayStartUnix, fmtTime, fmtDayTime, FEATURED_DESTINATIONS,
   };
 }
 
@@ -731,15 +1222,21 @@ if (typeof document !== "undefined") {
   let anyRt = false;
   let currentStop = localStorage.getItem("board-terminal") === "ekimae" ? "100339" : "100002";
   let currentTab = "summary"; // summary | all | pf<platform>
-  let forceDay = localStorage.getItem("sakuramachi-force-day") === "1";
+  let debugMode = false; // 非永続。開くたびOFF
   let vehHistory = {};
   try {
     const h = JSON.parse(localStorage.getItem("kumamoto-board-veh-history") || "{}");
     for (const [k, v] of Object.entries(h)) if (v && v.trip) vehHistory[k] = v;
   } catch (e) { vehHistory = {}; }
-  let depCache = new Map(); // depKey -> dep
+  let obs = null;
+  let depCache = new Map();
   let detailKey = null;
   let lastPhase = null;
+  let lastMinute = null;
+  let lastBlinkPhase = null;
+  let pendingAnchor = false;
+  let renderNowUnix = Math.floor(Date.now() / 1000);
+  let renderDayStart = 0;
   const reducedMotion = window.matchMedia("(prefers-reduced-motion: reduce)").matches;
   if (localStorage.getItem("board-theme") === "light") {
     document.documentElement.setAttribute("data-theme", "light");
@@ -747,9 +1244,13 @@ if (typeof document !== "undefined") {
 
   const $ = (id) => document.getElementById(id);
   function escapeHtml(s) {
-    return String(s).replace(/[&<>"']/g, (c) => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;" }[c]));
+    return String(s).replace(/[&<>\"']/g, (c) => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;" }[c]));
   }
   function depKeyOf(d) { return d.trip.id + "|" + d.stopId + "|" + d.seq; }
+  function effectiveNowUnix() {
+    const now = Math.floor(Date.now() / 1000);
+    return debugMode ? now - DEBUG_REPLAY_SEC : now;
+  }
   function opShort(op) {
     const o = DATA.operators[op];
     if (o && o.short) return o.short;
@@ -761,9 +1262,17 @@ if (typeof document !== "undefined") {
   }
   function tierClass(m) {
     const t = delayTier(m ?? 0);
-    return t === "large" ? "tier-lg" : t === "mid" ? "tier-md" : t === "small" ? "tier-sm" : "";
+    return t === "large" ? "tier-lg" : t === "mid" ? "tier-md"
+      : t === "small" ? "tier-sm" : t === "pale" ? "tier-xs" : "";
   }
   function isIntercity(dep) { return dep.reference || INTERCITY_OR_LIMO.has(dep.route); }
+  function emphClass(dep, nowUnix) {
+    const e = emphasisState(dep, nowUnix);
+    return e === "soon" ? " emph-soon" : e === "maybe" ? " emph-maybe" : "";
+  }
+  function watermarkHtml(dep) {
+    return dep.reference ? `<span class="ref-wm" aria-hidden="true">時刻表読み取り便</span>` : "";
+  }
 
   // --- 遅れバッジ（全日行/詳細ヘッダー） ---
   function delayBadgeHtml(dep, nowUnix, dayStart) {
@@ -774,12 +1283,12 @@ if (typeof document !== "undefined") {
       return `<span class="alert-chip">${disp.label}</span>`;
     }
     if (disp.kind === "live") {
-      if (disp.measured === null) return "";
+      if (disp.measured === null || disp.measured === undefined) return "";
       if (disp.measured > 0) {
         const tc = tierClass(disp.measured);
-        return `<span class="${tc ? "delay-chip " + tc : "delay-plain"}">${measuredLabel(disp.measured)}</span>`;
+        return `<span class="${tc ? "delay-chip " + tc : "delay-plain"}">${delayLabel(disp.measured)}</span>`;
       }
-      return `<span class="delay-plain st-ontime">${measuredLabel(disp.measured)}</span>`;
+      return `<span class="delay-plain st-ontime">${delayLabel(disp.measured)}</span>`;
     }
     if (disp.kind === "delayed") {
       const tc = tierClass(dep.delayMinutes);
@@ -796,12 +1305,11 @@ if (typeof document !== "undefined") {
       return `<span class="c-alert">${disp.label}</span>`;
     }
     if (disp.kind === "live") {
-      if (disp.measured === null) return null;
+      if (disp.measured === null || disp.measured === undefined) return null;
       if (disp.measured > 0) {
-        const tc = tierClass(disp.measured);
-        return `<span class="c-delay ${tc}">${measuredLabel(disp.measured)}</span>`;
+        return `<span class="c-delay ${tierClass(disp.measured)}">${delayLabel(disp.measured)}</span>`;
       }
-      return `<span class="c-delay st-ontime">${measuredLabel(disp.measured)}</span>`;
+      return `<span class="c-delay st-ontime">${delayLabel(disp.measured)}</span>`;
     }
     if (disp.kind === "delayed") {
       return `<span class="c-delay ${tierClass(dep.delayMinutes)}">${disp.label}</span>`;
@@ -809,23 +1317,25 @@ if (typeof document !== "undefined") {
     const cls = disp.kind === "onTime" ? "st-ontime" : disp.kind === "unknown" ? "st-unknown" : "st-notstarted";
     return `<span class="c-delay ${cls}">${disp.label}</span>`;
   }
-  function positionHtml(dep, held) {
-    const t = compactPositionText(dep, held);
+  function positionHtml(dep) {
+    const t = compactPositionText(dep);
     if (!t) return null;
     if (t === "始発") return `<span class="origin-badge" style="font-size:0.625rem;line-height:1rem">始発</span>`;
     return `<span class="c-pos">${escapeHtml(t)}</span>`;
   }
-  function rotSlotHtml(dep, held, nowUnix, dayStart) {
-    const delay = dep.reference ? `<span class="c-rt">RTなし</span>` : compactDelayHtml(dep, nowUnix, dayStart);
-    const pos = positionHtml(dep, held);
-    if (!delay && !pos) return "";
-    return `<span class="rot-slot" data-rot="${escapeHtml(depKeyOf(dep))}" data-held="${held ? "1" : "0"}">${rotContent(dep, held)}</span>`;
+  function rotSlotHtml(dep) {
+    return `<span class="rot-slot" data-rot="${escapeHtml(depKeyOf(dep))}">${rotContent(dep)}</span>`;
   }
-  function rotContent(dep, held) {
-    const nowUnix = Math.floor(Date.now() / 1000);
-    const dayStart = dayStartUnix(DATA.serviceDate);
+  function rotContent(dep) {
+    const nowUnix = renderNowUnix;
+    const dayStart = renderDayStart;
+    const disp = dep.reference ? null : delayDisplay(dep, nowUnix, dayStart);
+    // 運行前で始発の便は「始発」だけを静止表示
+    if (disp && disp.kind === "notStarted" && dep.origin) {
+      return positionHtml(dep) || "";
+    }
     const delay = dep.reference ? `<span class="c-rt">RTなし</span>` : compactDelayHtml(dep, nowUnix, dayStart);
-    const pos = positionHtml(dep, held);
+    const pos = positionHtml(dep);
     if (delay && pos) {
       const phase = reducedMotion ? 0 : Math.floor(Date.now() / ROTATE_MS) % 2;
       return phase === 0 ? delay : pos;
@@ -839,26 +1349,31 @@ if (typeof document !== "undefined") {
     lastPhase = phase;
     for (const el of document.querySelectorAll("[data-rot]")) {
       const dep = depCache.get(el.getAttribute("data-rot"));
-      if (dep) el.innerHTML = rotContent(dep, el.getAttribute("data-held") === "1");
+      if (dep) el.innerHTML = rotContent(dep);
     }
     setupMarquees();
   }
 
-  // --- メイン時刻表示 ---
-  function mainTimeStack(dep, dayStart) {
-    const pred = dep.cancelled ? null : departurePredicted(dep, dayStart);
-    const schedCls = dep.cancelled ? "sched-time thin-strike" : pred ? "sched-time thin-strike" : "sched-time";
+  // --- 時刻表示 ---
+  // 2行スタック: 上段 定刻 / 下段 予測（発車済みで実績があれば実績）。
+  function timeStackHtml(dep, dayStart, variant) {
+    const showActual = dep.departed && !dep.cancelled && !dep.skipped &&
+      dep.actualUnix !== null && dep.actualUnix !== undefined;
+    const pred = !dep.departed && !dep.cancelled ? departurePredicted(dep, dayStart) : null;
+    const schedCls = dep.cancelled || pred || showActual ? "thin-strike" : "";
     const schedStyle = dep.cancelled ? ' style="color:var(--dim)"' : "";
     let line2;
-    if (pred) {
-      const tc = tierClass(pred.delay);
-      line2 = `<div class="time-line2"><span class="vlabel">予測</span><span class="pred-time ${tc}" ${tc ? "" : ""}>${pred.time}</span></div>`;
+    if (showActual) {
+      line2 = `<div class="ts-line2"><span class="vlabel">実績</span><span class="ts-pred tnum">${fmtDayTime(dep.actualUnix, dayStart)}</span></div>`;
+    } else if (pred) {
+      line2 = `<div class="ts-line2"><span class="vlabel">予測</span><span class="ts-pred tnum ${tierClass(pred.delay)}">${pred.time}</span></div>`;
     } else {
-      line2 = `<div class="time-line2"></div>`;
+      line2 = `<div class="ts-line2"></div>`;
     }
-    return `<div class="time-col"><div class="time-line"><span class="vlabel">定刻</span><span class="${schedCls} tnum"${schedStyle}>${dep.schedTime}</span></div>${line2}</div>`;
+    return `<div class="time-stack ${variant}"><div class="ts-line"><span class="vlabel">定刻</span><span class="ts-sched tnum ${schedCls}"${schedStyle}>${dep.schedTime}</span></div>${line2}</div>`;
   }
-  function mainTimeInline(dep, dayStart, small) {
+  // 1行表示（乗り換え・詳細ヘッダー。矢印あり）
+  function mainTimeInline(dep, dayStart) {
     const pred = dep.cancelled ? null : departurePredicted(dep, dayStart);
     const schedCls = dep.cancelled || pred ? "ctime thin-strike" : "ctime";
     const schedStyle = dep.cancelled ? ' style="color:var(--dim)"' : "";
@@ -867,15 +1382,6 @@ if (typeof document !== "undefined") {
       html += `<span style="color:var(--dim)">→</span><span class="vlabel">予測</span><span class="ctime-pred tnum ${tierClass(pred.delay)}">${pred.time}</span>`;
     }
     return html;
-  }
-  function mainTimeChunk(dep, dayStart) {
-    const pred = dep.cancelled ? null : departurePredicted(dep, dayStart);
-    const schedCls = dep.cancelled || pred ? "ctime thin-strike" : "ctime";
-    const schedStyle = dep.cancelled ? ' style="color:var(--dim)"' : "";
-    const line2 = pred
-      ? `<div class="ctime-line"><span class="vlabel">予測</span><span class="ctime-pred tnum ${tierClass(pred.delay)}">${pred.time}</span></div>`
-      : `<div class="ctime-line"></div>`;
-    return `<div class="chunk-time"><div class="ctime-line"><span class="vlabel">定刻</span><span class="${schedCls} tnum"${schedStyle}>${dep.schedTime}</span></div>${line2}</div>`;
   }
 
   function marquee(text, cls) {
@@ -918,9 +1424,15 @@ if (typeof document !== "undefined") {
   }
 
   // --- 全日行 ---
-  function rowHtml(dep, showPole, nowUnix, dayStart) {
-    const held = isHeldUnknown(dep, nowUnix, dayStart, forceDay);
-    const cls = "row" + (dep.departed && !held ? " departed" : "") + (held ? " held" : "");
+  function rowHtml(dep, showPole, nowUnix, dayStart, opts) {
+    const options = opts || {};
+    const held = isHeldUnknown(dep, nowUnix);
+    const emph = emphClass(dep, nowUnix);
+    let dim = held || (dep.departed && !dep.cancelled && !dep.skipped);
+    if (emph) dim = false;
+    const cls = "row" + (dim ? " departed" : "") + emph +
+      (options.isNext && !emph ? " next-frame" : "") +
+      (dep.reference ? " ref-row" : "");
     let line2Left = "";
     if (isIntercity(dep)) {
       if (dep.badge) line2Left = `<span class="badge-outline">${escapeHtml(dep.badge)}</span>`;
@@ -930,34 +1442,46 @@ if (typeof document !== "undefined") {
       line2Left = `<span class="badge-outline">${escapeHtml(dep.badge)}</span>`;
     }
     if (dep.continuation) line2Left += `<span class="cont-badge">連続運行</span>`;
-    const posText = compactPositionText(dep, held);
-    const posSlot = dep.departed && !held
-      ? `<span class="departed-badge">発車済み</span>`
-      : posText === "始発"
+    let posSlot = "";
+    if (dep.departed && !dep.cancelled && !dep.skipped) {
+      posSlot = dep.progress
+        ? escapeHtml(dep.progress)
+        : `<span class="departed-badge">発車済み</span>`;
+    } else if (!dep.cancelled && !dep.skipped) {
+      const posText = compactPositionText(dep);
+      posSlot = posText === "始発"
         ? `<span class="origin-badge">始発</span>`
         : posText ? escapeHtml(posText) : "";
-    return `<div class="${cls}" data-dep="${escapeHtml(depKeyOf(dep))}">` +
+    }
+    const disp = dep.reference ? null : delayDisplay(dep, nowUnix, dayStart);
+    const delaySlot = dep.departed && disp && disp.kind === "unknown"
+      ? "" : delayBadgeHtml(dep, nowUnix, dayStart);
+    return `<div class="${cls}" data-dep="${escapeHtml(depKeyOf(dep))}"${options.anchor ? ' data-anchor="1"' : ""}>` +
+      watermarkHtml(dep) +
       (showPole ? `<span class="pole-badge"><span class="num tnum">${escapeHtml(dep.platform)}</span><span class="cap">番のりば</span></span>` : "") +
       `<div class="main-col">` +
-        `<div class="line1">${dep.route ? `<span class="route-chip">${escapeHtml(dep.route)}</span>` : ""}${dep.tokhai ? `<span class="tokkai">特快</span>` : ""}${marquee(dep.dest, "dest")}</div>` +
-        `<div class="line2">${line2Left}<span style="flex:1 1 auto"></span><span class="pos-slot">${posSlot}</span><span class="delay-slot">${delayBadgeHtml(dep, nowUnix, dayStart)}</span></div>` +
+        `<div class="line1">${dep.route ? `<span class="route-chip">${escapeHtml(dep.route)}</span>` : ""}${dep.tokhai ? `<span class="tokkai">特快</span>` : ""}${marquee(dep.dest, "dest")}${options.isNext ? `<span class="next-chip">次発</span>` : ""}</div>` +
+        `<div class="line2">${line2Left}<span style="flex:1 1 auto"></span><span class="pos-slot">${posSlot}</span><span class="delay-slot">${delaySlot}</span></div>` +
       `</div>` +
-      mainTimeStack(dep, dayStart) +
+      timeStackHtml(dep, dayStart, "row-time") +
       `<div class="op-col"><div class="time-line">${opChip(dep.op, false)}</div><div class="veh-num tnum">${dep.vehicleLabel ? escapeHtml(dep.vehicleLabel) : ""}</div></div>` +
     `</div>`;
   }
 
   // --- まとめ行 ---
   function compactRowHtml(dep, nowUnix, dayStart) {
-    const held = isHeldUnknown(dep, nowUnix, dayStart, forceDay);
-    const cls = "crow" + (dep.departed && !held ? " departed" : "") + (held ? " held" : "");
-    const line1Status = dep.departed && !held ? `<span class="departed-badge">発車済み</span>` : "";
+    const held = isHeldUnknown(dep, nowUnix);
+    const emph = emphClass(dep, nowUnix);
+    let dim = held || (dep.departed && !dep.cancelled && !dep.skipped);
+    if (emph) dim = false;
+    const cls = "crow" + (dim ? " departed" : "") + emph + (dep.reference ? " ref-row" : "");
     return `<div class="${cls}" data-dep="${escapeHtml(depKeyOf(dep))}">` +
+      watermarkHtml(dep) +
       segChip(dep) +
       (dep.continuation ? `<span class="cont-badge">連続運行</span>` : "") +
       marquee(dep.dest, "dest") +
-      `<div class="status-col"><div class="status-line">${line1Status}</div><div class="status-line">${rotSlotHtml(dep, held, nowUnix, dayStart)}</div></div>` +
-      `<div class="ctime-col"><div class="ctime-line">${mainTimeInline(dep, dayStart)}</div><div class="ctime-line"></div></div>` +
+      `<div class="status-col"><div class="status-line"></div><div class="status-line">${rotSlotHtml(dep)}</div></div>` +
+      timeStackHtml(dep, dayStart, "crow-time") +
       opChip(dep.op, true) +
     `</div>`;
   }
@@ -965,38 +1489,45 @@ if (typeof document !== "undefined") {
   // --- 主な行先チャンク ---
   function chunkHtml(entry, nowUnix, dayStart) {
     const dep = entry.dep;
-    const held = isHeldUnknown(dep, nowUnix, dayStart, forceDay);
-    const cls = "chunk" + (held ? " held" : "") + (dep.departed && !held ? " departed" : "");
+    const held = isHeldUnknown(dep, nowUnix);
+    const emph = emphClass(dep, nowUnix);
+    let dim = held || (dep.departed && !dep.cancelled && !dep.skipped);
+    if (emph) dim = false;
+    const cls = "chunk" + (dim ? " departed" : "") + emph;
     const disp = delayDisplay(dep, nowUnix, dayStart);
     const notStarted = disp && disp.kind === "notStarted";
     const arrSched = fmtDayTime(entry.arrUnix, dayStart);
-    const arrPred = entry.arrPredUnix !== null && entry.arrPredUnix !== entry.arrUnix
-      ? fmtDayTime(entry.arrPredUnix, dayStart) : null;
-    const arrHtml = notStarted
-      ? `<div class="arr-stack"><div class="arr-line tall"><span class="alabel">→定刻</span><span class="tnum">${arrSched}</span></div></div>`
-      : `<div class="arr-stack"><div class="arr-line"><span class="alabel">→定刻</span><span class="tnum">${arrSched}</span></div>` +
-        (arrPred ? `<div class="arr-line pred"><span class="alabel">予測</span><span class="tnum">${arrPred}</span></div>` : `<div class="arr-line"></div>`) +
+    const hasArrPred = entry.arrPredUnix !== null && entry.arrPredUnix !== undefined;
+    const arrPred = hasArrPred ? fmtDayTime(entry.arrPredUnix, dayStart) : null;
+    const arrStack = notStarted && !hasArrPred
+      ? `<div class="arr-stack"><div class="arr-line tall"><span class="vlabel">定刻</span><span class="tnum">${arrSched}</span></div></div>`
+      : `<div class="arr-stack"><div class="arr-line"><span class="vlabel">定刻</span><span class="tnum">${arrSched}</span></div>` +
+        (hasArrPred
+          ? `<div class="arr-line pred"><span class="vlabel">予測</span><span class="tnum">${arrPred}</span></div>`
+          : `<div class="arr-line"></div>`) +
         `</div>`;
+    const posSaysPrevLoop = dep.position &&
+      (dep.position.startsWith("前の周回") || dep.position === "到着");
     return `<div class="${cls}" data-dep="${escapeHtml(depKeyOf(dep))}">` +
       `<span class="mini-chip">${escapeHtml(dep.platform)}番</span>` +
       (dep.route ? `<span class="mini-chip route">${escapeHtml(dep.route)}</span>` : "") +
+      (dep.continuation && !posSaysPrevLoop ? `<span class="cont-badge">連続運行</span>` : "") +
       marquee(dep.dest, "dest") +
-      `<span class="chunk-status">${rotSlotHtml(dep, held, nowUnix, dayStart)}</span>` +
-      mainTimeChunk(dep, dayStart) +
-      arrHtml +
+      `<span class="chunk-status">${rotSlotHtml(dep)}</span>` +
+      `<span class="tlabel">発車</span>` + timeStackHtml(dep, dayStart, "chunk-time") +
+      `<span class="tlabel">到着</span>` + arrStack +
     `</div>`;
   }
   function transferHtml(entry, nowUnix, dayStart) {
     const dep = entry.dep;
-    const disp = delayDisplay(dep, nowUnix, dayStart);
     let extra = "";
     if (dep.cancelled) extra = `<span class="c-alert">運休</span>`;
-    else if (dep.departed) extra = "発車済";
-    else if (disp && disp.kind === "live" && disp.measured !== null && disp.measured > 0) extra = escapeHtml(measuredLabel(disp.measured));
+    else if (dep.measured !== null && dep.measured !== undefined) extra = escapeHtml(delayLabel(dep.measured));
     const arrSched = fmtDayTime(entry.arrUnix, dayStart);
-    const arrPred = entry.arrPredUnix !== null && entry.arrPredUnix !== entry.arrUnix
+    const arrPred = entry.arrPredUnix !== null && entry.arrPredUnix !== undefined &&
+      fmtDayTime(entry.arrPredUnix, dayStart) !== arrSched
       ? fmtDayTime(entry.arrPredUnix, dayStart) : null;
-    return `<div class="tchunk" data-dep="${escapeHtml(depKeyOf(dep))}">` +
+    return `<div class="tchunk${emphClass(dep, nowUnix)}" data-dep="${escapeHtml(depKeyOf(dep))}">` +
       `<span class="bt-chip">桜町BT発</span>` +
       (dep.route ? `<span class="mini-chip route">${escapeHtml(dep.route)}</span>` : "") +
       `<span class="tokkai" style="font-size:0.625rem">特快</span>` +
@@ -1018,11 +1549,13 @@ if (typeof document !== "undefined") {
       b.onclick = () => {
         currentStop = b.getAttribute("data-stop");
         currentTab = "summary";
+        pendingAnchor = false;
         localStorage.setItem("board-terminal", currentStop === "100339" ? "ekimae" : "sakuramachi");
         renderStopTabs(); renderTabs(); renderLegendTerminal(); render();
       };
     }
   }
+  let suppressTabClickUntil = 0;
   function renderTabs() {
     const el = $("tabs");
     const mk = (key, label) =>
@@ -1031,12 +1564,60 @@ if (typeof document !== "undefined") {
     for (const p of DATA.stops[currentStop].platforms) html += mk("pf" + p, p + "番");
     el.innerHTML = html;
     for (const b of el.querySelectorAll("button")) {
-      b.onclick = () => { currentTab = b.getAttribute("data-tab"); renderTabs(); render(); };
+      b.onclick = () => {
+        if (Date.now() < suppressTabClickUntil) return;
+        currentTab = b.getAttribute("data-tab");
+        pendingAnchor = currentTab !== "summary";
+        renderTabs(); render();
+      };
     }
+    updateTabScrollButtons();
+  }
+  function updateTabScrollButtons() {
+    const el = $("tabs");
+    const prev = $("tabs-prev"), next = $("tabs-next");
+    if (!el || !prev || !next) return;
+    const overflow = el.scrollWidth > el.clientWidth + 1;
+    prev.style.display = overflow ? "" : "none";
+    next.style.display = overflow ? "" : "none";
+    prev.disabled = el.scrollLeft <= 0;
+    next.disabled = el.scrollLeft >= el.scrollWidth - el.clientWidth - 1;
+  }
+  function setupTabBar() {
+    const el = $("tabs");
+    let dragging = false, startX = 0, startScroll = 0, moved = false;
+    el.addEventListener("pointerdown", (ev) => {
+      if (ev.pointerType !== "mouse") return;
+      dragging = true; moved = false;
+      startX = ev.clientX; startScroll = el.scrollLeft;
+    });
+    window.addEventListener("pointermove", (ev) => {
+      if (!dragging) return;
+      const dx = ev.clientX - startX;
+      if (Math.abs(dx) > 4) moved = true;
+      if (moved) el.scrollLeft = startScroll - dx;
+    });
+    window.addEventListener("pointerup", () => {
+      if (dragging && moved) suppressTabClickUntil = Date.now() + 200;
+      dragging = false;
+    });
+    el.addEventListener("wheel", (ev) => {
+      if (el.scrollWidth <= el.clientWidth) return;
+      const delta = Math.abs(ev.deltaX) > Math.abs(ev.deltaY) ? ev.deltaX : ev.deltaY;
+      const atStart = el.scrollLeft <= 0 && delta < 0;
+      const atEnd = el.scrollLeft >= el.scrollWidth - el.clientWidth - 1 && delta > 0;
+      if (atStart || atEnd) return; // 端ではページスクロールへ
+      ev.preventDefault();
+      el.scrollLeft += delta;
+    }, { passive: false });
+    el.addEventListener("scroll", updateTabScrollButtons);
+    window.addEventListener("resize", updateTabScrollButtons);
+    $("tabs-prev").onclick = () => el.scrollBy({ left: -160, behavior: "smooth" });
+    $("tabs-next").onclick = () => el.scrollBy({ left: 160, behavior: "smooth" });
   }
   function renderLegendTerminal() {
     const feat = $("legend-featured");
-    const common = "まとめタブで、{DESTS}へ降車できる次のバスと到着時刻を表示します（基本は次の2便で、定刻順の2便と発車予測順の2便のどちらかに入る便を表示します。発車予測が5分以内の便は2便を超えてすべて表示し、位置不明の便は始発バス停の発車時刻から30分と発車時刻から15分の両方を過ぎるまで、2便とは別に残ります。予測はその停留所自身のリアルタイム予測がある場合のみ）。";
+    const common = "まとめタブで、{DESTS}へ降車できる次のバスと到着時刻を表示します（基本は到着予測順の2便。発車予測が5分以内の便は2便を超えてすべて表示します。表示中の便より早く到着する便があれば、最も早い到着の便を追加で表示することがあります。位置不明の便も2便に数え、発車時刻を過ぎたらこの欄では表示しません。予測はその停留所自身のリアルタイム予測がある場合のみ）。";
     if (currentStop === "100002") {
       feat.innerHTML = "<strong>主な行先への次のバス：</strong>" +
         escapeHtml(common.replace("{DESTS}", "熊本駅前・通町筋・熊本城・二の丸駐車場・阿蘇くまもと空港")) +
@@ -1052,42 +1633,98 @@ if (typeof document !== "undefined") {
 
   function render() {
     if (!DATA) return;
-    const nowUnix = Math.floor(Date.now() / 1000);
-    const board = buildBoard(DATA, currentStop, RT, nowUnix, vehHistory);
-    vehHistory = board.vehHistory;
-    try { localStorage.setItem("kumamoto-board-veh-history", JSON.stringify(vehHistory)); } catch (e) {}
+    const nowUnix = effectiveNowUnix();
+    renderNowUnix = nowUnix;
+    if (!obs || obs.serviceDate !== DATA.serviceDate) obs = loadObservations(DATA.serviceDate);
+    const board = buildBoard(DATA, currentStop, RT, nowUnix, vehHistory,
+      { obs, debug: debugMode });
+    if (!debugMode) {
+      vehHistory = board.vehHistory;
+      try { localStorage.setItem("kumamoto-board-veh-history", JSON.stringify(vehHistory)); } catch (e) {}
+      if (board.obsChanged) saveObservations(obs);
+    }
     const deps = board.deps;
     const dayStart = board.dayStart;
+    renderDayStart = dayStart;
+    const prevDetailDep = detailKey ? depCache.get(detailKey) : null;
     depCache = new Map(deps.map((d) => [depKeyOf(d), d]));
+    if (detailKey && prevDetailDep && !depCache.has(detailKey)) {
+      depCache.set(detailKey, prevDetailDep);
+    }
 
-    $("clock").textContent = new Date().toLocaleTimeString("ja-JP", { hour: "2-digit", minute: "2-digit" });
+    $("clock").textContent = new Date(nowUnix * 1000).toLocaleTimeString("ja-JP",
+      { hour: "2-digit", minute: "2-digit", timeZone: "Asia/Tokyo" });
     const fetched = rtFetchedAtMs ? new Date(rtFetchedAtMs) : null;
-    $("status").textContent = fetched
-      ? `${fetched.getMonth() + 1}/${fetched.getDate()} ${fetched.toLocaleTimeString("ja-JP", { hour: "2-digit", minute: "2-digit" })}時点・${anyRt ? "RTあり" : "時刻表のみ"}`
-      : "時刻表のみ";
-    $("stale").innerHTML = rtFetchedAtMs && Date.now() - rtFetchedAtMs > 10 * 60 * 1000
+    $("status").textContent = debugMode
+      ? "デバッグモード（12時間前を再現中）"
+      : fetched
+        ? `${fetched.getMonth() + 1}/${fetched.getDate()} ${fetched.toLocaleTimeString("ja-JP", { hour: "2-digit", minute: "2-digit" })}時点・${anyRt ? "RTあり" : "時刻表のみ"}`
+        : "時刻表のみ";
+    $("stale").innerHTML = !debugMode && rtFetchedAtMs && Date.now() - rtFetchedAtMs > 10 * 60 * 1000
       ? `<div class="stale">情報が古くなっています（最終取得 ${new Date(rtFetchedAtMs).toLocaleString("ja-JP")}）。「更新」で最新情報を取得できます。</div>`
       : "";
     $("caution").innerHTML = DATA.referenceCaution
       ? `<div class="caution">${escapeHtml(DATA.referenceCaution)}</div>` : "";
 
     const content = $("content");
-    const heldAny = deps.some((d) => isHeldUnknown(d, nowUnix, dayStart, forceDay));
-    const serviceEnded = deps.length > 0 && deps.every((d) => d.departed || d.cancelled || d.skipped);
-    if (serviceEnded && !heldAny && !forceDay) {
-      content.innerHTML = `<div class="ended"><h2>本日の運行は終了しました</h2><p>本日の最終便は発車しました。発車案内は午前3時に翌日分へ切り替わります。</p></div>`;
-    } else if (currentTab === "summary") {
-      content.innerHTML = renderSummary(deps, nowUnix, dayStart);
+    if (currentTab === "summary") {
+      const serviceEnded = !debugMode && deps.length > 0 &&
+        deps.every((d) => d.departed || d.cancelled || d.skipped);
+      content.innerHTML = serviceEnded
+        ? `<div class="ended"><h2>本日の運行は終了しました</h2><p>本日の最終便は発車しました。発車案内は午前4時に翌日分へ切り替わります。</p></div>`
+        : renderSummary(deps, nowUnix, dayStart);
     } else {
-      let rows = currentTab === "all" ? deps : deps.filter((d) => d.platform === currentTab.slice(2));
-      if (!forceDay) rows = rows.filter((d) => !d.departed || isHeldUnknown(d, nowUnix, dayStart, forceDay));
-      content.innerHTML = rows.length
-        ? rows.map((d) => rowHtml(d, currentTab === "all", nowUnix, dayStart)).join("")
-        : `<div class="empty">現在、表示できる発車情報はありません。</div>`;
+      const rows = currentTab === "all"
+        ? deps
+        : deps.filter((d) => d.platform === currentTab.slice(2));
+      // 次発: 未発車で予測時刻の分が最も早い便（同時刻は全便）
+      const upcoming = rows.filter((d) => !d.departed && !d.cancelled && !d.skipped);
+      const nextMinute = upcoming.length
+        ? Math.min(...upcoming.map((d) => Math.floor(d.predictedUnix / 60))) : null;
+      const nextKeys = new Set(upcoming
+        .filter((d) => Math.floor(d.predictedUnix / 60) === nextMinute)
+        .map(depKeyOf));
+      // 初期位置: 定刻順で最初の未発車便（予測が現在以降、または
+      // 始発便で発車分の分の中）
+      const anchorDep = rows.find((d) => !d.departed &&
+        (d.predictedUnix >= nowUnix ||
+          (d.originStop &&
+            Math.floor(departureBasisUnix(d) / 60) === Math.floor(nowUnix / 60))));
+      const allDone = rows.length > 0 &&
+        rows.every((d) => d.departed || d.cancelled || d.skipped) &&
+        rows.some((d) => d.departed && !d.cancelled && !d.skipped);
+      let html = rows.map((d) => rowHtml(d, currentTab === "all", nowUnix, dayStart, {
+        isNext: nextKeys.has(depKeyOf(d)),
+        anchor: anchorDep === d,
+      })).join("");
+      if (allDone) {
+        const terminalName = (DATA.stops[currentStop] || {}).name || "";
+        const msg = currentTab === "all"
+          ? `${terminalName}の本日の最終便は発車しました`
+          : "こののりばからの本日の最終便は発車しました";
+        html += `<div class="final-notice"${anchorDep ? "" : ' data-anchor="1"'}>` +
+          `<div class="final-msg">${escapeHtml(msg)}</div>` +
+          `<div class="final-sub">上にスクロールすると、本日発車済みの便を確認できます</div></div>`;
+      }
+      content.innerHTML = html ||
+        `<div class="empty">現在、表示できる発車情報はありません。</div>`;
+    }
+    if (pendingAnchor) {
+      pendingAnchor = false;
+      const el = content.querySelector('[data-anchor="1"]');
+      if (el) {
+        const header = document.querySelector("header");
+        const offset = header ? header.offsetHeight : 0;
+        const y = el.getBoundingClientRect().top + window.scrollY - offset;
+        window.scrollTo(0, Math.max(0, y));
+      } else {
+        window.scrollTo(0, 0);
+      }
     }
     renderAlerts();
     setupMarquees();
     lastPhase = Math.floor(Date.now() / ROTATE_MS) % 2;
+    lastMinute = Math.floor(nowUnix / 60);
     if (detailKey) renderDetail();
   }
 
@@ -1096,8 +1733,7 @@ if (typeof document !== "undefined") {
     const sections = [];
     for (const p of DATA.stops[currentStop].platforms) {
       const group = deps.filter((d) => d.platform === p);
-      const { picked, upcomingCount } = pickNext(group, nowUnix, dayStart, forceDay);
-      if (!picked.length && !forceDay) continue;
+      const { picked, upcomingCount } = pickSummary(group, nowUnix);
       const rowsHtml = picked.length
         ? picked.map((d) => compactRowHtml(d, nowUnix, dayStart)).join("")
         : `<div class="group-end">本日分は終了しました</div>`;
@@ -1106,25 +1742,29 @@ if (typeof document !== "undefined") {
         (upcomingCount === 1 ? `<div class="rest1">残り1本</div>` : "") +
         `</div><div class="pf-rows">${rowsHtml}</div></div>`);
     }
-    if (sections.length) parts.push(`<div class="summary-grid">${sections.join("")}</div>`);
-    else if (!forceDay) parts.push(`<div class="empty">現在、表示できる発車情報はありません。</div>`);
+    parts.push(`<div class="summary-grid">${sections.join("")}</div>`);
 
-    // 主な行先への次のバス
-    const featured = buildFeatured(DATA, currentStop, deps, RT, dayStart, nowUnix);
-    let featHtml = `<div class="feat-head">主な行先への次のバス</div><div class="feat-sub">のりば 系統 行先 発車・遅れと現在位置（交互表示） →定刻（下段は予測）</div>`;
+    const featured = buildFeatured(DATA, currentStop, deps, RT, dayStart, nowUnix, debugMode);
+    let featHtml = `<div class="feat-head">主な行先への次のバス</div><div class="feat-sub">のりば 系統 行先 遅れと現在位置（交互表示） 発車 到着（定刻／予測）</div>`;
     const groups = [];
     for (const g of featured) {
-      const rowsHtml = g.picked.length
+      let rowsHtml = g.picked.length
         ? g.picked.map((e) => chunkHtml(e, nowUnix, dayStart)).join("")
         : `<div class="group-end">本日分は終了しました</div>`;
+      if (currentStop === "100339" && g.def.key === "kumamoto-airport") {
+        const tr = buildTransfers(DATA, RT, dayStart, nowUnix, { obs, debug: debugMode });
+        for (const e of tr.picked) depCache.set(depKeyOf(e.dep), e.dep);
+        if (tr.exists) {
+          rowsHtml += `<div class="transfer-head">桜町バスターミナルで乗り換え（特快）</div>`;
+          if (tr.picked.length) {
+            rowsHtml += tr.picked.map((e) => transferHtml(e, nowUnix, dayStart)).join("");
+          } else if (tr.upcomingCount === 0) {
+            rowsHtml += `<div class="group-end">特快は本日分は終了しました</div>`;
+          }
+          // 残りはあるが全部10分以内なら見出しのみ
+        }
+      }
       groups.push(`<div class="feat-group"><h3>${escapeHtml(g.def.label)}</h3>${rowsHtml}</div>`);
-    }
-    if (currentStop === "100339") {
-      const tr = buildTransfers(DATA, RT, dayStart, nowUnix, forceDay);
-      const rowsHtml = tr.picked.length
-        ? tr.picked.map((e) => transferHtml(e, nowUnix, dayStart)).join("")
-        : `<div class="group-end">特快は本日分は終了しました</div>`;
-      groups.push(`<div class="feat-group"><h3>桜町バスターミナルで乗り換え（特快）</h3>${rowsHtml}</div>`);
     }
     featHtml += `<div class="summary-grid">${groups.join("")}</div>`;
     parts.push(featHtml);
@@ -1132,6 +1772,10 @@ if (typeof document !== "undefined") {
   }
 
   function renderAlerts() {
+    if (debugMode) {
+      $("alerts").innerHTML = `<div class="alert-none">運行情報はありません（デバッグモード）</div>`;
+      return;
+    }
     const seen = new Set();
     const alerts = [];
     for (const rt of Object.values(RT)) {
@@ -1160,7 +1804,7 @@ if (typeof document !== "undefined") {
     const t = fmtDayTime(row.predUnix, dayStart);
     const label = row.passed ? "実績" : "予測";
     if (row.delayMin !== null && row.delayMin > 0) {
-      return `<span class="late">${label} ${t}（${row.delayMin}分遅れ）</span>`;
+      return `<span class="late">${label} ${t}（${delayLabel(row.delayMin)}）</span>`;
     }
     return `<span>${label} ${t}（定刻）</span>`;
   }
@@ -1168,13 +1812,17 @@ if (typeof document !== "undefined") {
     const dep = depCache.get(detailKey);
     const panel = $("detail-panel");
     if (!dep) { panel.innerHTML = `<div class="detail-head"><div class="l1"><span class="dest">この便の停車バス停情報は取得できませんでした。</span><button id="detail-close" type="button">閉じる</button></div></div>`; bindDetailClose(); return; }
-    const nowUnix = Math.floor(Date.now() / 1000);
-    const dayStart = dayStartUnix(DATA.serviceDate);
-    const det = buildDetail(DATA, dep, RT, dayStart, nowUnix);
-    const fetchedTxt = rtFetchedAtMs
-      ? `${new Date(rtFetchedAtMs).getMonth() + 1}/${new Date(rtFetchedAtMs).getDate()} ${new Date(rtFetchedAtMs).toLocaleTimeString("ja-JP", { hour: "2-digit", minute: "2-digit" })}時点の情報`
-      : "";
-    let html = `<div class="detail-head"><div class="l1">` +
+    const nowUnix = renderNowUnix;
+    const dayStart = renderDayStart || dayStartUnix(DATA.serviceDate);
+    const det = buildDetail(DATA, dep, RT, dayStart, nowUnix, { debug: debugMode });
+    const fetchedTxt = debugMode
+      ? "デバッグモード（12時間前を再現）"
+      : rtFetchedAtMs
+        ? `${new Date(rtFetchedAtMs).getMonth() + 1}/${new Date(rtFetchedAtMs).getDate()} ${new Date(rtFetchedAtMs).toLocaleTimeString("ja-JP", { hour: "2-digit", minute: "2-digit" })}時点の情報`
+        : "";
+    let html = `<div class="detail-head${emphClass(dep, nowUnix)}${dep.reference ? " ref-row" : ""}">` +
+      watermarkHtml(dep) +
+      `<div class="l1">` +
       (det.route ? `<span class="route-chip">${escapeHtml(det.route)}</span>` : "") +
       (det.tokhai ? `<span class="tokkai">特快</span>` : "") +
       `<span class="dest">${escapeHtml(det.headsign)}</span>` + opChip(dep.op, false) +
@@ -1209,7 +1857,7 @@ if (typeof document !== "undefined") {
       if (row.arrivalSchedSec !== undefined && row.arrivalSchedSec !== null) {
         const arrPred = row.arrivalPredUnix !== null && row.arrivalPredUnix !== undefined
           ? (row.arrivalDelayMin > 0
-            ? `<span class="late">${row.arrivalPassed ? "実績" : "予測"} ${fmtDayTime(row.arrivalPredUnix, dayStart)}（${row.arrivalDelayMin}分遅れ）</span>`
+            ? `<span class="late">${row.arrivalPassed ? "実績" : "予測"} ${fmtDayTime(row.arrivalPredUnix, dayStart)}（${delayLabel(row.arrivalDelayMin)}）</span>`
             : `<span>${row.arrivalPassed ? "実績" : "予測"} ${fmtDayTime(row.arrivalPredUnix, dayStart)}（定刻）</span>`)
           : "";
         times += `<div class="boundary-arr"><span class="blabel">前の周回 着</span><strong class="tnum">${fmtTime(row.arrivalSchedSec)}</strong>${arrPred}</div>`;
@@ -1253,6 +1901,18 @@ if (typeof document !== "undefined") {
     }
     render();
   }
+  function syncDebugUi() {
+    $("debug-banner").style.display = debugMode ? "" : "none";
+    const b = $("debug-btn");
+    b.textContent = debugMode ? "デバッグモード ON" : "デバッグモード OFF";
+    b.className = debugMode ? "on" : "";
+  }
+  function setDebugMode(on) {
+    debugMode = on;
+    syncDebugUi();
+    pendingAnchor = currentTab !== "summary";
+    render();
+  }
 
   document.addEventListener("DOMContentLoaded", async () => {
     $("theme-btn").onclick = () => {
@@ -1265,19 +1925,9 @@ if (typeof document !== "undefined") {
         localStorage.setItem("board-theme", "light");
       }
     };
-    $("force-btn").onclick = () => {
-      forceDay = !forceDay;
-      localStorage.setItem("sakuramachi-force-day", forceDay ? "1" : "0");
-      syncForceBtn();
-      render();
-    };
-    function syncForceBtn() {
-      const b = $("force-btn");
-      b.textContent = forceDay ? "開発用表示 ON" : "開発用表示 OFF";
-      b.className = forceDay ? "on" : "";
-      b.id = "force-btn";
-    }
-    syncForceBtn();
+    $("debug-btn").onclick = () => setDebugMode(!debugMode);
+    $("debug-exit").onclick = () => setDebugMode(false);
+    syncDebugUi();
     $("legend-toggle").onclick = () => {
       const lg = $("legend");
       const open = lg.classList.toggle("open");
@@ -1291,12 +1941,20 @@ if (typeof document !== "undefined") {
     $("detail-overlay").addEventListener("click", (ev) => {
       if (ev.target === $("detail-overlay")) closeDetail();
     });
+    setupTabBar();
     await loadData();
     await loadRt();
     setInterval(() => { if (!document.hidden) loadRt(); }, 15000);
     setInterval(() => {
-      $("clock").textContent = new Date().toLocaleTimeString("ja-JP", { hour: "2-digit", minute: "2-digit" });
-    }, 1000);
-    setInterval(updateRotations, 100);
+      // 点滅位相（壁時計基準で全便同期。表示0.5秒/非表示0.5秒）
+      const blink = Math.floor(Date.now() / 500) % 2;
+      if (blink !== lastBlinkPhase) {
+        lastBlinkPhase = blink;
+        document.documentElement.setAttribute("data-blink", String(blink));
+      }
+      updateRotations();
+      // 分境界で再描画（表示分と分単位判定をずらさない）
+      if (DATA && Math.floor(effectiveNowUnix() / 60) !== lastMinute) render();
+    }, 100);
   });
 }
