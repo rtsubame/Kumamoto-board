@@ -182,7 +182,10 @@ function parseRtBundle(json) {
   const out = {};
   if (!json || !json.feeds) return out;
   for (const [op, kinds] of Object.entries(json.feeds)) {
-    const merged = { tripUpdates: new Map(), vehicles: new Map(), alerts: [] };
+    // tuOk/vpOk: そのフィードが取得・解読できたか。消失推定
+    // （両フィードから消えた便の終点到着判定）に使う。
+    const merged = { tripUpdates: new Map(), vehicles: new Map(), alerts: [],
+      tuOk: false, vpOk: false, ok: false };
     for (const kind of ["trip_update", "vpos_update", "alrt_update"]) {
       const b64 = kinds ? kinds[kind] : null;
       if (!b64) continue;
@@ -191,10 +194,13 @@ function parseRtBundle(json) {
         for (const [k, v] of parsed.tripUpdates) merged.tripUpdates.set(k, v);
         for (const [k, v] of parsed.vehicles) merged.vehicles.set(k, v);
         merged.alerts.push(...parsed.alerts);
+        if (kind === "trip_update") merged.tuOk = true;
+        if (kind === "vpos_update") merged.vpOk = true;
       } catch (e) {
         console.warn("GTFS-RT decode failed", op, kind, e);
       }
     }
+    merged.ok = merged.tuOk && merged.vpOk;
     out[op] = merged;
   }
   return out;
