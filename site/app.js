@@ -810,7 +810,7 @@ function departurePredicted(dep, dayStart) {
   const time = fmtDayTime(dep.predictedUnix, dayStart);
   const pd = predictedDelayMinutes(time, dep.schedTime);
   const delay = pd !== null ? pd : dep.delayMinutes;
-  if (delay === null || delay === undefined || delay <= 0) return null;
+  if (delay === null || delay === undefined || delay < 0) return null;
   return { time, delay };
 }
 // 全表面共通の遅れtier: 0以下=定刻(緑), 1-2=素, 3-4=薄黄, 5-9=黄,
@@ -907,6 +907,22 @@ function pickFeatured(cands, nowUnix) {
     arrEff(a) - arrEff(b) || a.dep.predictedUnix - b.dep.predictedUnix ||
     a.dep.schedUnix - b.dep.schedUnix);
   return { picked, upcomingCount: eligible.length };
+}
+
+// 複数カラム表示の分割（スペース版最終形）: 高さではなく個数基準で分け、
+// 余りは左の列から1つずつ配る（例: 17個→2列9+8、3列6+6+5）。
+function splitIntoColumns(items, cols) {
+  const n = Math.max(1, Math.min(cols || 1, items.length || 1));
+  const base = Math.floor(items.length / n);
+  const rest = items.length % n;
+  const out = [];
+  let i = 0;
+  for (let c = 0; c < n; c++) {
+    const size = base + (c < rest ? 1 : 0);
+    out.push(items.slice(i, i + size));
+    i += size;
+  }
+  return out;
 }
 
 // 主な行先の候補（行先ごとの到着予測つき）
@@ -1203,7 +1219,7 @@ if (typeof module !== "undefined" && module.exports) {
     measuredLabel, isHeldUnknown, isDepartedAt, emphasisState,
     pickSummary, pickFeatured, featuredEligible,
     measuredDelayMinutes, positionFor, compactPositionLabel,
-    compactPositionText, debugDelayMinutes, nextMinuteBoundary,
+    compactPositionText, debugDelayMinutes, nextMinuteBoundary, splitIntoColumns,
     dayStartUnix, fmtTime, fmtDayTime, FEATURED_DESTINATIONS,
   };
 }
@@ -1264,6 +1280,10 @@ if (typeof document !== "undefined") {
     const t = delayTier(m ?? 0);
     return t === "large" ? "tier-lg" : t === "mid" ? "tier-md"
       : t === "small" ? "tier-sm" : t === "pale" ? "tier-xs" : "";
+  }
+  // 予測=定刻は遅れ情報の「定刻」と同じ緑。遅延時は段階色。
+  function predTimeClass(delay) {
+    return delay === 0 ? "pred-ontime" : tierClass(delay);
   }
   function isIntercity(dep) { return dep.reference || INTERCITY_OR_LIMO.has(dep.route); }
   function emphClass(dep, nowUnix) {
@@ -1360,13 +1380,13 @@ if (typeof document !== "undefined") {
     const showActual = dep.departed && !dep.cancelled && !dep.skipped &&
       dep.actualUnix !== null && dep.actualUnix !== undefined;
     const pred = !dep.departed && !dep.cancelled ? departurePredicted(dep, dayStart) : null;
-    const schedCls = dep.cancelled || pred || showActual ? "thin-strike" : "";
+    const schedCls = dep.cancelled || showActual || (pred && pred.delay > 0) ? "thin-strike" : "";
     const schedStyle = dep.cancelled ? ' style="color:var(--dim)"' : "";
     let line2;
     if (showActual) {
       line2 = `<div class="ts-line2"><span class="vlabel">実績</span><span class="ts-pred tnum">${fmtDayTime(dep.actualUnix, dayStart)}</span></div>`;
     } else if (pred) {
-      line2 = `<div class="ts-line2"><span class="vlabel">予測</span><span class="ts-pred tnum ${tierClass(pred.delay)}">${pred.time}</span></div>`;
+      line2 = `<div class="ts-line2"><span class="vlabel">予測</span><span class="ts-pred tnum ${predTimeClass(pred.delay)}">${pred.time}</span></div>`;
     } else {
       line2 = `<div class="ts-line2"></div>`;
     }
@@ -1375,11 +1395,11 @@ if (typeof document !== "undefined") {
   // 1行表示（乗り換え・詳細ヘッダー。矢印あり）
   function mainTimeInline(dep, dayStart) {
     const pred = dep.cancelled ? null : departurePredicted(dep, dayStart);
-    const schedCls = dep.cancelled || pred ? "ctime thin-strike" : "ctime";
+    const schedCls = dep.cancelled || (pred && pred.delay > 0) ? "ctime thin-strike" : "ctime";
     const schedStyle = dep.cancelled ? ' style="color:var(--dim)"' : "";
     let html = `<span class="vlabel">定刻</span><span class="${schedCls} tnum"${schedStyle}>${dep.schedTime}</span>`;
     if (pred) {
-      html += `<span style="color:var(--dim)">→</span><span class="vlabel">予測</span><span class="ctime-pred tnum ${tierClass(pred.delay)}">${pred.time}</span>`;
+      html += `<span style="color:var(--dim)">→</span><span class="vlabel">予測</span><span class="ctime-pred tnum ${predTimeClass(pred.delay)}">${pred.time}</span>`;
     }
     return html;
   }
@@ -1501,11 +1521,15 @@ if (typeof document !== "undefined") {
     const arrSched = fmtDayTime(entry.arrUnix, dayStart);
     const hasArrPred = entry.arrPredUnix !== null && entry.arrPredUnix !== undefined;
     const arrPred = hasArrPred ? fmtDayTime(entry.arrPredUnix, dayStart) : null;
+    const arrDelay = hasArrPred
+      ? displayedDiffMin(entry.arrPredUnix, entry.arrUnix, dayStart) : null;
+    const arrSchedCls = arrDelay !== null && arrDelay > 0 ? "tnum thin-strike" : "tnum";
+    const arrPredCls = arrDelay === 0 ? "tnum pred-ontime" : "tnum";
     const arrStack = notStarted && !hasArrPred
       ? `<div class="arr-stack"><div class="arr-line tall"><span class="vlabel">定刻</span><span class="tnum">${arrSched}</span></div></div>`
-      : `<div class="arr-stack"><div class="arr-line"><span class="vlabel">定刻</span><span class="tnum">${arrSched}</span></div>` +
+      : `<div class="arr-stack"><div class="arr-line"><span class="vlabel">定刻</span><span class="${arrSchedCls}">${arrSched}</span></div>` +
         (hasArrPred
-          ? `<div class="arr-line pred"><span class="vlabel">予測</span><span class="tnum">${arrPred}</span></div>`
+          ? `<div class="arr-line pred"><span class="vlabel">予測</span><span class="${arrPredCls}">${arrPred}</span></div>`
           : `<div class="arr-line"></div>`) +
         `</div>`;
     const posSaysPrevLoop = dep.position &&
@@ -1522,25 +1546,24 @@ if (typeof document !== "undefined") {
   }
   function transferHtml(entry, nowUnix, dayStart) {
     const dep = entry.dep;
-    let extra = "";
-    if (dep.cancelled) extra = `<span class="c-alert">運休</span>`;
-    else if (dep.measured !== null && dep.measured !== undefined) extra = escapeHtml(delayLabel(dep.measured));
     const arrSched = fmtDayTime(entry.arrUnix, dayStart);
-    const arrPred = entry.arrPredUnix !== null && entry.arrPredUnix !== undefined &&
-      fmtDayTime(entry.arrPredUnix, dayStart) !== arrSched
-      ? fmtDayTime(entry.arrPredUnix, dayStart) : null;
+    // 桜町BT始発の未来便なので発車・到着とも定刻のみ表示。
+    // 他の主な行先チャンクと同一の固定列・縦ラベル・文字サイズで揃える。
+    const depStack = `<div class="time-stack chunk-time">` +
+      `<div class="ts-line"><span class="vlabel">定刻</span><span class="ts-sched tnum">${dep.schedTime}</span></div>` +
+      `<div class="ts-line2"></div></div>`;
+    const arrStack = `<div class="arr-stack">` +
+      `<div class="arr-line"><span class="vlabel">定刻</span><span class="tnum">${arrSched}</span></div>` +
+      `<div class="arr-line"></div></div>`;
     return `<div class="tchunk${emphClass(dep, nowUnix)}" data-dep="${escapeHtml(depKeyOf(dep))}">` +
       `<span class="bt-chip">桜町BT発</span>` +
       (dep.route ? `<span class="mini-chip route">${escapeHtml(dep.route)}</span>` : "") +
       `<span class="tokkai">特快</span>` +
-      `<span style="flex:1 1 auto"></span>` +
-      `<span class="tchunk-time">${mainTimeInline(dep, dayStart)}</span>` +
-      `<span class="tchunk-extra">${extra}</span>` +
-      `<span class="tchunk-arr">→定刻 <span class="tnum">${arrSched}</span>` +
-      (arrPred ? ` <span class="pred">予測 <span class="tnum">${arrPred}</span></span>` : "") +
-      `</span></div>`;
+      marquee(dep.dest, "dest") +
+      `<span class="tlabel">発車</span>` + depStack +
+      `<span class="tlabel">到着</span>` + arrStack +
+    `</div>`;
   }
-
   function renderStopTabs() {
     const el = $("stop-tabs");
     el.innerHTML = TERMINALS.map((t) => {
@@ -1629,7 +1652,7 @@ if (typeof document !== "undefined") {
         escapeHtml(common.replace("{DESTS}", "桜町バスターミナル・通町筋・熊本城・二の丸駐車場・阿蘇くまもと空港"));
     }
     $("legend-transfer").style.display = currentStop === "100339" ? "" : "none";
-    $("legend-continuation").style.display = currentStop === "100339" ? "" : "none";
+    $("legend-continuation-wrap").style.display = currentStop === "100339" ? "" : "none";
     $("legend-kirishima").style.display = currentStop === "100002" ? "" : "none";
   }
 
@@ -1730,6 +1753,22 @@ if (typeof document !== "undefined") {
     if (detailKey) renderDetail();
   }
 
+  function summaryColumnCount() {
+    if (window.matchMedia("(min-width: 1800px)").matches) return 3;
+    if (window.matchMedia("(min-width: 1152px)").matches) return 2;
+    return 1;
+  }
+  let lastSummaryColumns = null;
+  function columnGridHtml(items) {
+    const cols = summaryColumnCount();
+    lastSummaryColumns = cols;
+    return `<div class="summary-grid">` +
+      splitIntoColumns(items, cols)
+        .map((col) => `<div class="summary-col">${col.join("")}</div>`)
+        .join("") +
+      `</div>`;
+  }
+
   function renderSummary(deps, nowUnix, dayStart) {
     const parts = [];
     const sections = [];
@@ -1744,7 +1783,7 @@ if (typeof document !== "undefined") {
         (upcomingCount === 1 ? `<div class="rest1">残り1本</div>` : "") +
         `</div><div class="pf-rows">${rowsHtml}</div></div>`);
     }
-    parts.push(`<div class="summary-grid">${sections.join("")}</div>`);
+    parts.push(columnGridHtml(sections));
 
     const featured = buildFeatured(DATA, currentStop, deps, RT, dayStart, nowUnix, debugMode);
     let featHtml = `<div class="feat-head">主な行先への次のバス</div><div class="feat-sub">のりば 系統 行先 遅れと現在位置（交互表示） 発車 到着（定刻／予測）</div>`;
@@ -1768,7 +1807,7 @@ if (typeof document !== "undefined") {
       }
       groups.push(`<div class="feat-group"><h3>${escapeHtml(g.def.label)}</h3>${rowsHtml}</div>`);
     }
-    featHtml += `<div class="summary-grid">${groups.join("")}</div>`;
+    featHtml += columnGridHtml(groups);
     parts.push(featHtml);
     return parts.join("");
   }
@@ -1944,6 +1983,11 @@ if (typeof document !== "undefined") {
       if (ev.target === $("detail-overlay")) closeDetail();
     });
     setupTabBar();
+    window.addEventListener("resize", () => {
+      if (DATA && currentTab === "summary" &&
+          lastSummaryColumns !== null &&
+          summaryColumnCount() !== lastSummaryColumns) render();
+    });
     await loadData();
     await loadRt();
     setInterval(() => { if (!document.hidden) loadRt(); }, 15000);
