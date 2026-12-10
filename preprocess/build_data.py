@@ -15,8 +15,8 @@
   python3 build_data.py [--date YYYY-MM-DD] [--out PATH]
                         [--feeds-dir DIR] [--download]
 
-- --date 省略時: 実行時点のJSTで「運行日」を決める（03:00切替。
-  03:00前なら前日を運行日とする）。
+- --date 省略時: 実行時点のJSTで「運行日」を決める（04:00切替。
+  04:00前なら前日を運行日とする。2026-12-10に03:00から変更）。
 - --feeds-dir: 解凍済みGTFSが <feeds-dir>/x_<op>/ にある、または
   ZIPが <feeds-dir>/<op>.zip にあるディレクトリ。再利用を優先し、
   上流への取得は必要最小限にする。
@@ -36,6 +36,9 @@
   "operators": {"sankobus": {"name": "産交バス", "short": "産交", "hp": "..."} , ...},
   "fares": {"<op>:<route_id>|<乗車停留所stop_id>": {"<降車停留所stop_id>": 価格円, ...}},
   "referenceCaution": "年末年始の…" | null,
+  "loopPairs": {"toshibus:<次周回trip_id>": "toshibus:<前周回trip_id>", ...},
+      # 環状線の時刻表「止」マーク判定による連続運行ペア（loop_timetable.json）
+  "loopTerminates": ["toshibus:<止便trip_id>", ...],  # 熊本駅止め確定便
   "trips": [
     {
       "id": "<op>:<trip_id>", "op": "sankobus", "rid": "<route_id>",
@@ -180,7 +183,7 @@ def hhmm_to_sec(s):
 def service_date_now():
     now = datetime.datetime.now(JST)
     d = now.date()
-    if now.hour < 3:  # 運行日は03:00切替
+    if now.hour < 4:  # 運行日は04:00切替（2026-12-10変更）
         d -= datetime.timedelta(days=1)
     return d
 
@@ -246,19 +249,21 @@ def display_route(raw_code, long_name, dest_name, boarding_parent):
         return "あまくさ号"
     if code == "TM":
         return "たかもり号"
-    if code in ("AP-2", "AP-3"):
+    if code in ("AP-1", "AP-2", "AP-3"):
         return "空港リムジン"
     if code == "SS":
         return "しろめぐりん"
-    if code == "産交" and ("西鉄天神" in dest or "福岡空港" in dest):
+    if code == "産交" and ("西鉄天神" in (long_name or "") or "福岡空港" in (long_name or "")
+                          or "西鉄天神" in dest or "福岡空港" in dest):
         return "ひのくに号"
-    if code == "特急" and "大分" in dest:
-        return "やまびこ号"
-    if "別府" in (long_name or "") or "由布院" in (long_name or ""):
-        if code and ("別府" in code or "由布院" in code):
-            return "九州横断特急"
-    if "延岡" in (long_name or "") and code and "延岡" in code:
+    if code == "なんぷう号（各停）":
+        return "なんぷう号"
+    if "延岡" in (long_name or "") and ("高千穂" in (long_name or "") or "高森" in (long_name or "")):
         return "たかちほ号"
+    if "別府" in (long_name or "") or "由布院" in (long_name or ""):
+        return "九州横断特急"
+    if (code == "特急" or "特急" in (long_name or "")) and ("大分" in (long_name or "") or "大分" in dest):
+        return "やまびこ号"
     # コードを持たない路線（route_long_nameが経路文字列そのもの）は無表示
     if code in ("", "-") or "→" in code or "～" in code:
         return ""
@@ -630,9 +635,91 @@ def extract_fares(files, anchor_stop_ids, serving_route_ids):
     return {k: v for k, v in acc.items() if v}
 
 
+def loop_day_type(days):
+    """serviceの曜日フラグ（月..日）から時刻表の曜日区分。分類不能はNone。
+    祝日はfeed側で日曜パターンserviceへ寄せられるため、便自身の
+    serviceパターンが正しいキーになる（スペース版 loopDayTypeOf）。"""
+    if days == [True, True, True, True, True, False, False]:
+        return "weekday"
+    if days == [False, False, False, False, False, True, False]:
+        return "saturday"
+    if days == [False, False, False, False, False, False, True]:
+        return "sunday"
+    return None
+
+
+def compute_loop_pairs(loop_trips, service_days):
+    """環状線連続運行の時刻表ペアを事前計算する（スペース版
+    computeLoopTimetablePairs / loopTimetableVerdict の移植）。
+    loop_trips: 当日運行の都市バスO系統便 [{id, raw, seq, service_id}]
+    戻り値: (pairs {次便id: 前便id}, terminates [止便id])。
+    判定停留所は便自身の停車順序の終点1つ前、照合時刻はその停留所の
+    定刻発車。止=熊本駅止め確定、無印=同一系統の次の熊本駅前発車
+    （到着後60分以内、到着順にclaim）へペア。時刻表に一致しない便
+    （年末年始特別service等）は判定なしで、ブラウザ側の観測判定に残る。"""
+    here = os.path.dirname(os.path.abspath(__file__))
+    with open(os.path.join(here, "loop_timetable.json"), encoding="utf-8") as f:
+        table = json.load(f)["entries"]
+    by_key = {(e["routeCode"], e["preStopId"]): e for e in table}
+
+    def verdict(t):
+        seq = t["seq"]
+        if len(seq) < 2 or seq[-1][0].split("_")[0] != "100339":
+            return None
+        prev = seq[-2]
+        entry = by_key.get((t["raw"], prev[0]))
+        if entry is None:
+            return None
+        day_type = loop_day_type(service_days.get(t["service_id"]) or [])
+        if day_type is None:
+            return None
+        day = entry["days"].get(day_type)
+        if day is None or prev[2] is None:
+            return None
+        tm = f"{prev[2] // 3600:02d}:{(prev[2] % 3600) // 60:02d}"
+        if tm in day["tome"]:
+            return "tome"
+        if tm in day["all"]:
+            return "continues"
+        return None
+
+    arrivals = []
+    departures = []
+    terminates = []
+    for t in loop_trips:
+        seq = t["seq"]
+        if not seq:
+            continue
+        if seq[0][0].split("_")[0] == "100339" and seq[0][2] is not None:
+            departures.append((seq[0][2], t))
+        if seq[-1][0].split("_")[0] == "100339":
+            v = verdict(t)
+            if v == "tome":
+                terminates.append(t["id"])
+            elif v == "continues":
+                arr = seq[-1][2]
+                if t.get("arr") and str(seq[-1][1]) in t["arr"]:
+                    arr = t["arr"][str(seq[-1][1])]
+                if arr is not None:
+                    arrivals.append((arr, t))
+    arrivals.sort(key=lambda x: x[0])
+    departures.sort(key=lambda x: x[0])
+    pairs = {}
+    claimed = set()
+    for arr_sec, prev_t in arrivals:
+        for dep_sec, next_t in departures:
+            if next_t["raw"] != prev_t["raw"] or next_t["id"] in claimed:
+                continue
+            if dep_sec > arr_sec and dep_sec - arr_sec <= 3600:
+                claimed.add(next_t["id"])
+                pairs[next_t["id"]] = prev_t["id"]
+                break
+    return pairs, sorted(terminates)
+
+
 def main():
     ap = argparse.ArgumentParser()
-    ap.add_argument("--date", help="運行日 YYYY-MM-DD（省略時はJST・03:00切替で自動）")
+    ap.add_argument("--date", help="運行日 YYYY-MM-DD（省略時はJST・04:00切替で自動）")
     ap.add_argument("--out", default="site/data.json")
     ap.add_argument("--feeds-dir", default=os.path.join(os.path.dirname(__file__), ".cache"))
     ap.add_argument("--download", action="store_true", help="不足分を上流から取得する")
@@ -650,11 +737,16 @@ def main():
     platforms = {p: set() for p in TARGET_PARENTS}
     all_fares = {}
     stats = {}
+    loop_trips = []       # 都市バスO系統便（連続運行ペア事前計算用）
+    toshi_service_days = {}  # service_id -> 曜日フラグ[月..日]
 
     for op in OPERATORS:
         files = open_feed(op, args.feeds_dir, args.download)
         # --- 運行日判定（calendar + calendar_dates） ---
         active = set()
+        if op == "toshibus":
+            for r in rows(files, "calendar.txt"):
+                toshi_service_days[r["service_id"]] = [r.get(c) == "1" for c in DAYCOLS]
         for r in rows(files, "calendar.txt"):
             try:
                 sd = datetime.date(int(r["start_date"][:4]), int(r["start_date"][4:6]), int(r["start_date"][6:8]))
@@ -753,6 +845,11 @@ def main():
             if no_dropoff:
                 trip_obj["nd"] = no_dropoff
             parsed.append((trip_obj, entries, trow))
+            if op == "toshibus" and re.fullmatch(r"O\d-0", raw or ""):
+                loop_trips.append({
+                    "id": trip_obj["id"], "raw": raw, "seq": built,
+                    "arr": arr_diff, "service_id": trow["service_id"],
+                })
             kept_route_ids.add(trow["route_id"])
             kept += 1
             # 発車本数（対象停留所での乗車可能な停車回数。最終停車は到着のみなので除く）
@@ -794,6 +891,13 @@ def main():
         stats[op] = {"trips": kept, "departures": dep_count, "fareKeys": len(fares)}
         print(f"{op}: trips={kept} departures={dep_count} fareKeys={len(fares)}", file=sys.stderr)
 
+    # --- 環状線連続運行ペア（時刻表「止」マーク判定） ---
+    loop_pairs, loop_terminates = compute_loop_pairs(loop_trips, toshi_service_days)
+    stats["loop"] = {"pairs": len(loop_pairs), "terminates": len(loop_terminates),
+                     "candidates": len(loop_trips)}
+    print(f"loop: pairs={len(loop_pairs)} terminates={len(loop_terminates)} "
+          f"candidates={len(loop_trips)}", file=sys.stderr)
+
     # --- 参考行（都市間高速バス） ---
     ref_trips, caution = build_reference_trips(target)
     all_trips.extend(ref_trips)
@@ -811,6 +915,8 @@ def main():
         "operators": OPERATOR_INFO,
         "fares": all_fares,
         "referenceCaution": caution,
+        "loopPairs": loop_pairs,
+        "loopTerminates": loop_terminates,
         "trips": all_trips,
     }
     os.makedirs(os.path.dirname(os.path.abspath(args.out)), exist_ok=True)
