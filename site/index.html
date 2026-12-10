@@ -121,7 +121,7 @@
   .tier-lg { background: var(--delay-lg); color: #fff; }
   .alert-chip { display: inline-block; background: var(--alert); color: #fff; font-size: 0.75rem; font-weight: 900; padding: 0.125rem 0.25rem; white-space: nowrap; }
   @media (min-width: 640px) { .alert-chip { padding: 0.125rem 0.5rem; } }
-  .st-ontime { color: var(--ontime); } .st-unknown { color: var(--accent); } .st-notstarted { color: var(--dim); }
+  .st-ontime, .pred-ontime { color: var(--ontime); } .st-unknown { color: var(--accent); } .st-notstarted { color: var(--dim); }
   .rt-badge { display: inline-block; border: 1px solid var(--rt); color: var(--rt); font-size: 0.75rem; font-weight: 700; padding: 0.125rem 0.25rem; white-space: nowrap; }
   @media (min-width: 640px) { .rt-badge { padding: 0.125rem 0.5rem; } }
 
@@ -162,13 +162,9 @@
   @media (min-width: 640px) { .ctime { font-size: 1.125rem; } }
   .ctime-pred { font-size: 1rem; font-weight: 700; line-height: 1.25rem; padding: 0 0.125rem; }
   @media (min-width: 640px) { .ctime-pred { font-size: 1.125rem; } }
-  @media (min-width: 1152px) {
-    .summary-grid { column-count: 2; column-gap: 2rem; }
-    .summary-grid > * { break-inside: avoid; }
-  }
-  @media (min-width: 1800px) {
-    .summary-grid { column-count: 3; column-gap: 1.5rem; }
-  }
+  .summary-grid { display: flex; align-items: flex-start; gap: 2rem; }
+  @media (min-width: 1800px) { .summary-grid { gap: 1.5rem; } }
+  .summary-col { flex: 1 1 0; min-width: 0; }
   .group-end { color: var(--dim); font-size: 0.75rem; padding: 0.375rem 0.5rem; }
   @media (max-width: 419px) {
     .crow { gap: 0.125rem; padding: 0.25rem; }
@@ -195,21 +191,22 @@
   .chunk-status { flex: 0 0 auto; width: 3.375rem; height: 2.5rem; display: flex; align-items: center; justify-content: flex-end; }
   .arr-stack { flex: 0 0 auto; width: 3.875rem; display: flex; flex-direction: column; text-align: right; }
   @media (min-width: 640px) { .arr-stack { width: 4.125rem; } }
-  .arr-line { height: 1.25rem; display: flex; align-items: center; justify-content: flex-end; gap: 0.125rem; font-size: 1rem; font-weight: 700; line-height: 1.25rem; color: var(--dim); }
-  @media (min-width: 640px) { .arr-line { font-size: 1.125rem; } }
+  .arr-line { height: 1.25rem; display: flex; align-items: center; justify-content: flex-end; gap: 0.125rem; font-size: 0.875rem; font-weight: 700; line-height: 1.25rem; color: var(--dim); }
+  @media (min-width: 640px) { .arr-line { font-size: 1rem; } }
   .arr-line.pred { color: var(--text); }
   .arr-line.tall { height: 2.5rem; }
 
   /* ===== 転送チャンク ===== */
-  .tchunk { display: flex; flex-wrap: nowrap; min-width: 0; align-items: center; gap: 0.25rem; padding: 0.125rem 0; }
+  .tchunk { display: flex; flex-wrap: nowrap; min-width: 0; align-items: center; gap: 0.25rem; padding: 0.125rem 0; border-bottom: 1px solid var(--border); cursor: pointer; }
+  .tchunk .dest { font-size: 0.8125rem; line-height: 1.25rem; min-width: 0; }
+  @media (min-width: 640px) { .tchunk .dest { font-size: 0.875rem; } }
+  @media (min-width: 1024px) { .tchunk .dest { font-size: 1rem; } }
+  @media (max-width: 419px) {
+    .tchunk { gap: 0.125rem; }
+    .tchunk .bt-chip { padding: 0 0.125rem; }
+    .tchunk .tokkai { font-size: 0.6875rem; }
+  }
   .bt-chip { flex: 0 0 auto; border: 1px solid var(--accent); color: var(--accent); padding: 0 0.25rem; font-size: 0.625rem; font-weight: 900; line-height: 1rem; white-space: nowrap; }
-  .tchunk-time { flex: 0 1 auto; min-width: 0; width: 7.25rem; display: flex; align-items: center; justify-content: flex-end; gap: 0.125rem; }
-  @media (min-width: 640px) { .tchunk-time { width: 8rem; } }
-  @media (min-width: 1024px) { .tchunk-time { width: 8.25rem; } }
-  .tchunk-extra { flex: 0 0 auto; width: 2.5rem; text-align: right; font-size: 0.625rem; color: var(--dim); }
-  .tchunk-arr { flex: 0 1 auto; min-width: 0; overflow: hidden; text-overflow: ellipsis; width: 7.25rem; text-align: right; font-size: 0.75rem; color: var(--dim); white-space: nowrap; }
-  @media (min-width: 1024px) { .tchunk-arr { width: 9rem; font-size: 0.8125rem; } }
-  .tchunk-arr .pred { color: var(--text); font-weight: 700; }
 
   /* ===== 運行情報 ===== */
   #alerts { margin-top: 1.125rem; }
@@ -259,6 +256,33 @@
   #legend h4 { color: var(--text); margin: 0.75rem 0 0.25rem; font-size: 0.8125rem; }
   #legend p { margin: 0.25rem 0; }
   #legend-toggle, #debug-btn { background: var(--surface-raised); color: var(--text); border: 1px solid var(--border); border-radius: 0.375rem; padding: 0.25rem 0.625rem; font-size: 0.75rem; }
+  .legend-group { border-top: 1px solid var(--border); padding: 0.25rem 0 0.75rem; }
+  .legend-group:first-child { border-top: none; }
+  .legend-item { display: grid; grid-template-columns: minmax(0, 1fr); gap: 0.25rem 1rem; margin: 0.5rem 0; align-items: center; }
+  @media (min-width: 1024px) {
+    .legend-item { grid-template-columns: minmax(0, 24rem) minmax(0, 1fr); }
+    .legend-item.wide { grid-template-columns: minmax(0, 30rem) minmax(0, 1fr); }
+  }
+  .legend-sample { color: var(--text); background: var(--bg); border: 1px solid var(--border); border-radius: 0.375rem; padding: 0.375rem 0.5rem; min-width: 0; overflow: hidden; }
+  .legend-sample .chunk, .legend-sample .crow, .legend-sample .tchunk { cursor: default; }
+  .legend-sample .crow { padding-left: 0; padding-right: 0; }
+  .legend-desc { min-width: 0; }
+  .legend-desc p { margin: 0.125rem 0; }
+  .legend-flex { display: flex; align-items: center; gap: 0.5rem; flex-wrap: wrap; }
+  .legend-time { display: inline-flex; align-items: center; gap: 0.75rem; flex-wrap: wrap; }
+  .legend-stack { display: inline-flex; flex-direction: column; }
+  .legend-stack .ts-line, .legend-stack .ts-line2 { height: 1.25rem; justify-content: flex-start; }
+  .legend-stack .ts-sched, .legend-stack .ts-pred { font-size: 1rem; }
+  .legend-delay-row { display: flex; align-items: center; gap: 0.75rem; padding: 0.125rem 0; }
+  .legend-delay-row .c-delay { min-width: 4.5rem; text-align: center; }
+  .legend-emph { position: relative; padding: 0.375rem 0.5rem; margin: 0.25rem 0; display: flex; align-items: center; gap: 0.5rem; flex-wrap: wrap; }
+  .legend-wm-sample { position: relative; overflow: hidden; padding: 0.5rem; }
+  .legend-wm-sample .ref-wm { font-size: 1.125rem; }
+  .legend-details { border: 1px solid var(--border); border-radius: 0.375rem; padding: 0.375rem 0.625rem; margin: 0.5rem 0; }
+  .legend-details summary { cursor: pointer; color: var(--text); font-weight: 700; }
+  .theme-swatch { display: inline-flex; align-items: center; gap: 0.375rem; border: 1px solid var(--border); border-radius: 0.375rem; padding: 0.25rem 0.5rem; font-weight: 700; }
+  .theme-swatch.dark { background: #101214; color: #f2f0e9; }
+  .theme-swatch.light { background: #ffffff; color: #191b1d; }
   #debug-btn.on { background: var(--accent-solid); color: var(--on-accent); font-weight: 700; }
   .mq { overflow: hidden; white-space: nowrap; }
   .mq-inner { display: inline-block; white-space: nowrap; will-change: transform; }
@@ -293,7 +317,8 @@
     .chunk { gap: 0.125rem; }
     .chunk-status { width: 3.25rem; }
     .chunk-time, .arr-stack { width: 3.375rem; }
-    .chunk-time .ts-sched, .chunk-time .ts-pred, .arr-line { font-size: 0.9375rem; }
+    .chunk-time .ts-sched, .chunk-time .ts-pred { font-size: 0.9375rem; }
+    .arr-line { font-size: 0.8125rem; }
     .tlabel { font-size: 0.5625rem; }
   }
 
@@ -311,7 +336,8 @@
   .final-notice { text-align: center; padding: 2rem 1rem; }
   .final-msg { font-size: 1rem; font-weight: 900; }
   .final-sub { color: var(--dim); font-size: 0.8125rem; margin-top: 0.375rem; }
-  .transfer-head { font-size: 0.8125rem; font-weight: 900; color: var(--accent); margin: 0.375rem 0 0.125rem; }
+  .transfer-head { font-size: 0.8125rem; font-weight: 900; line-height: 1.25rem; color: var(--accent); margin: 0.375rem 0 0.125rem; }
+  @media (min-width: 420px) { .transfer-head { font-size: 0.875rem; } }
 
   /* ===== 時刻表読み取り便ウォーターマーク ===== */
   .ref-row { position: relative; overflow: hidden; }
@@ -355,33 +381,199 @@
     <span>デバッグモード：12時間前の状態を、便ごとに固定の疑似ランダム遅れで再現します（保存されません。ページを開くたびOFFです）</span>
   </div>
   <div id="legend">
-    <h4>表示の見方</h4>
-    <p><strong>まとめタブ：</strong>のりばごとに、定刻順で次の1便を表示します。定刻が5分以内の便はすべて表示します（予測では追加・並び替えしません）。終了したのりばも消さず「本日分は終了しました」と表示します。</p>
-    <p><strong>すべて・のりば別タブ：</strong>1日分の全便を表示します。発車済みの便も含まれるので、上にスクロールすると確認できます。タブを開いたときは、定刻順で最初の未発車便の位置から表示します。次に発車する便（予測時刻順）には黄色い四角枠と「次発」が付きます（同時刻は全便）。全便発車後は、リストの末尾に最終便の案内を表示します。発車済みの便は薄字で、2行目に発車実績「実績」（記録がある場合のみ）と「○停先」「終点到着」を表示します。</p>
-    <p><strong>まもなく発車／発車済かも：</strong>発車予測時刻（予測がない便は定刻）の1分前の分は、黄色い四角枠が点滅します。発車予測時刻の分そのものは、枠に加えて文字も点滅します（表示0.5秒・非表示0.5秒で、枠と文字は同時に切り替わります）。実績で発車済みと分かる便や運休・通過の便には表示しません。アニメーションを減らす設定（prefers-reduced-motion）の端末では点滅せず、まもなく発車は黄色い実線枠、発車済かもは黄色い破線枠で表示します。</p>
-    <p><strong>始発便の発車済み判定：</strong>このバス停が始発の便は、発車時刻の分に入っただけでは発車済みにしません。リアルタイム情報で実際に発車したことが確認できたとき、または表示時刻（予測がある便は予測、ない便は定刻）の次の分になった時点の早い方で発車済みになります。熊本駅前の連続運行便も同じです。途中停車便とRTなし便は従来どおりです。</p>
-    <p><strong>○分遅れ：</strong>直前に発車したバス停での実測の遅れ（実績発車時刻−定刻）。実測が定刻どおりなら「定刻」。色分けは、0分＝緑の文字、1〜2分＝装飾なし、3〜4分＝薄い黄色、5〜9分＝黄色、10〜14分＝明るい赤、15分以上＝暗い赤です。99分まで表示し、100分以上は「大幅遅れ」と表示します。実測がまだない間は、このバス停での発車予測に基づく遅れ（なければ「定刻」）を表示し、実測が取れたら切り替わります。</p>
-    <p><strong>発車時刻の表示（定刻／予測）：</strong>遅れている便は、定刻の時刻に横線を引いて、下段に発車予測時刻を表示します。時刻には小さい縦書きの「定刻」「予測」ラベルが付き、予測時刻の色はそのバス停での予測の遅れ（予測−定刻）の大きさで色分けします（実測の遅れではなく予測の遅れで判定します）。予測がない便と、予測が定刻どおりの便は定刻の時刻のみを表示します。まとめタブと主な行先では、「○分遅れ」と現在位置を数秒ごとに交互に表示します。この切り替えのタイミングは、行先表示のスクロールとも全行で同期しています。</p>
-    <p><strong>定刻：</strong>リアルタイム情報あり・遅れなし。</p>
-    <p><strong>運行前：</strong>始発地の発車時刻前（始発地の発車時刻から2分間は、リアルタイム情報がまだ届いていない可能性があるため運行前として扱います）。</p>
-    <p><strong>位置不明：</strong>始発地の発車時刻から2分を過ぎてもリアルタイム情報なし。運行中だが届いていない／車両が前便から回っていない／運休、の判別はできません。最後に確認できた発車予測時刻（確認できていない便は定刻）の表示分の次の分になった時点で発車済みとして扱います（例：17:19表示の便は17:20:00から発車済み）。それまでは、始発バス停の発車時刻から30分と、このバス停の発車時刻から15分の両方を過ぎるまで一覧に残し、過ぎた便と分かるよう行全体を薄字で表示します。</p>
-    <p><strong>表示テーマ：</strong>ヘッダーの「ダーク／ライト」切替で、黒背景と白背景を選べます。選択はこの端末に保存され、次回もそのまま使われます。</p>
-    <p><strong>RTなし／時刻表読み取り便：</strong>公式時刻表のみで運行する便で、遅れ・現在位置などのリアルタイム情報はありません（対象は下の「データについて」）。行全体に薄く「時刻表読み取り便」と重ねて表示します。リアルタイム情報が届いていないだけの通常便には付けません。</p>
-    <p><strong>現在位置：</strong>「○停前」など、接近中のバスの位置（発車・停車中は区別しません）。最大199停前まで表示します。まとめタブと主な行先では「○分遅れ」と交互に表示します。</p>
-    <p id="legend-continuation"><strong>連続運行：</strong>都市バスの第一環状線・中央環状線（O系統）で、公式時刻表の「止＝熊本駅止め」マークに基づき、前の周回から同じ車両が続けて運行する便に表示します（始発表示はしません）。「止」の便は熊本駅前で終了し、マークのない便は次の周回へ続くものとして、車両番号・遅れ・発車予測を引き継ぎます。次の周回に別の車両が確認された場合は引き継ぎを止めます。時刻表で判定できない便（年末年始の特別ダイヤなど）は、車両位置情報の観測で確認できた場合のみ連続運行として表示します。車両がまだ前の周回を運行中の間は、現在位置に「○停前／到着」と表示し、前の周回の遅れ状態と車両番号も引き継ぎます。発車予測は、折り返しの調整時間で遅れが吸収されるため、定刻発車か前の周回の到着予測の遅い方とします。停車バス停詳細では、前の周回の停留所から続けて1本の路線図として表示します（境目の熊本駅前は1回だけ表示し、前の周回の到着とこの便の発車を併記します。運賃はこの便の乗車分のみです）。前の周回を運行中の間は、周回を越えた途中停留所の予測時刻は表示しません。</p>
-    <p><strong>種別・経由の強調表示：</strong>都市間バスと空港リムジンは経由地を表示せず、該当便のみ種別・経由（特快、スーパーノンストップ、植木IC経由、各停、ノンストップ、大野インター経由、リゾラテラス経由など）を強調表示します。他路線の経由地は、幅に収まらない場合に枠内でスクロール表示します。</p>
-    <p><strong>停車バス停詳細：</strong>便をタップすると路線図形式で表示。各停留所の定刻と、その停留所自身のリアルタイム情報がある場合のみ実績（通過済み）・予測（これから先）、運賃（データがある場合のみ）、現在位置。開いたまま15秒ごとに更新されます。</p>
-    <p id="legend-featured"></p>
-    <p id="legend-transfer"><strong>桜町バスターミナルで乗り換え（特快）：</strong>阿蘇くまもと空港の欄の中に、桜町バスターミナル始発の空港特快（AP-1）のうち、10分後以降に発車する最も早い1便だけを表示します（時刻は桜町BT発）。駅前からの直通便の待ちが長いとき、一般路線バスで桜町バスターミナルへ行って乗り換えるための案内で、駅前→桜町バスターミナルのバスは同じ欄の「桜町バスターミナル」行で確認してください。AP-2・AP-3は駅前にも停まるため含めません。</p>
-    <p><strong>降車不可：</strong>詳細で、乗車するバス停より後ろの降車できない停留所に表示します（乗車専用停留所など）。データに明記がある停留所のみ。</p>
-    <p><strong>運賃：</strong>詳細の運賃は乗車するバス停からの大人運賃。GTFS便はGTFSの運賃データ、RTなし（時刻表（予定））の便は事業者の運賃表に基づき、確認できない区間は表示しません。サンライズ号は期間制運賃のため表示なし。</p>
-    <p><strong>デバッグモード：</strong>フッターのトグルで、12時間前の状態を便ごとに固定の疑似ランダム遅れで再現します。実在の遅れではありません。保存されず、ページを開くたびOFFです。</p>
-    <h4>データについて</h4>
-    <p><strong>データ提供：</strong>本ボードは、バスきたくまさんで公開されているオープンデータ（GTFS / GTFS-RT）を利用しています。このデータはクリエイティブ・コモンズ 表示 4.0 国際ライセンス（CC BY 4.0）の下に提供されており、本ボードでは発車案内として表示するためにデータを加工しています。（<a href="https://km.bus-vision.jp/kumamoto/view/opendataKuma.html" target="_blank" rel="noopener">オープンデータ</a>／<a href="https://creativecommons.org/licenses/by/4.0/" target="_blank" rel="noopener">CC BY 4.0</a>）</p>
-    <p><strong>各事業者のホームページ：</strong><a href="https://www.kyusanko.co.jp/sankobus" target="_blank" rel="noopener">産交バス</a>／<a href="https://www.kumamotodentetsu.co.jp/bus" target="_blank" rel="noopener">熊本電鉄バス</a>／<a href="https://www.kuma-bus.co.jp" target="_blank" rel="noopener">熊本バス</a>／<a href="https://www.kumamoto-toshibus.co.jp" target="_blank" rel="noopener">熊本都市バス</a></p>
-    <p><strong>RTなしの便：</strong>西鉄バス運行のひのくに号、大分バス運行のやまびこ号、りんどう号、きりしま号、なんぷう号、サンライズ号。一覧では「RTなし」と表示します（路線図詳細のヘッダーでは「時刻表（予定）」）。公式時刻表の予定時刻のみで、リアルタイム情報はありません。詳細も公式時刻表の停留所・時刻です。</p>
-    <p id="legend-kirishima"><strong>きりしま号：</strong>14:30発・16:30発は鹿児島交通と南国交通の月替わり運行（14:30発は奇数月が鹿児島交通・偶数月が南国交通、16:30発はその逆）。ハイウェイバスドットコムで確認したパターンで表示します。</p>
-    <p><strong>サンライズ号：</strong>運行会社は産交バスと近鉄バスの隔日交代（発車オーライネットの掲載に基づく）。</p>
+    <div class="legend-group">
+      <h4>時刻の読み方</h4>
+      <div class="legend-item">
+        <div class="legend-sample"><span class="legend-stack"><span class="ts-line"><span class="vlabel">定刻</span><span class="ts-sched tnum">13:00</span></span><span class="ts-line2"></span></span></div>
+        <div class="legend-desc"><p><strong>定刻のみ：</strong>発車予測がない便は、定刻の時刻だけを表示します。</p></div>
+      </div>
+      <div class="legend-item">
+        <div class="legend-sample"><span class="legend-stack"><span class="ts-line"><span class="vlabel">定刻</span><span class="ts-sched tnum">13:00</span></span><span class="ts-line2"><span class="vlabel">予測</span><span class="ts-pred tnum pred-ontime">13:00</span></span></span></div>
+        <div class="legend-desc"><p><strong>予測が定刻と同じ：</strong>予測時刻も表示し、定刻に打消し線は引きません。予測時刻は遅れ情報の「定刻」と同じ緑で表示します。主な行先の到着予測も同じです。</p></div>
+      </div>
+      <div class="legend-item">
+        <div class="legend-sample"><span class="legend-stack"><span class="ts-line"><span class="vlabel">定刻</span><span class="ts-sched tnum thin-strike">13:00</span></span><span class="ts-line2"><span class="vlabel">予測</span><span class="ts-pred tnum tier-sm">13:07</span></span></span></div>
+        <div class="legend-desc"><p><strong>遅れている便：</strong>定刻に横線を引き、下段に発車予測時刻を表示します。予測時刻の色は、そのバス停での予測の遅れ（予測−定刻）の大きさで決まります。定刻より早い発車予測は表示しません。</p></div>
+      </div>
+    </div>
+
+    <div class="legend-group">
+      <h4>遅れ段階の色分け</h4>
+      <div class="legend-item wide">
+        <div class="legend-sample">
+          <div class="legend-delay-row"><span class="c-delay st-ontime">定刻</span><span class="ts-pred tnum pred-ontime">13:00</span><span>0分</span></div>
+          <div class="legend-delay-row"><span class="c-delay">2分遅れ</span><span class="ts-pred tnum">13:02</span><span>1〜2分</span></div>
+          <div class="legend-delay-row"><span class="c-delay tier-xs">4分遅れ</span><span class="ts-pred tnum tier-xs">13:04</span><span>3〜4分</span></div>
+          <div class="legend-delay-row"><span class="c-delay tier-sm">7分遅れ</span><span class="ts-pred tnum tier-sm">13:07</span><span>5〜9分</span></div>
+          <div class="legend-delay-row"><span class="c-delay tier-md">12分遅れ</span><span class="ts-pred tnum tier-md">13:12</span><span>10〜14分</span></div>
+          <div class="legend-delay-row"><span class="c-delay tier-lg">18分遅れ</span><span class="ts-pred tnum tier-lg">13:18</span><span>15分以上</span></div>
+          <div class="legend-delay-row"><span class="c-delay tier-lg">大幅遅れ</span><span class="ts-pred tnum tier-lg">14:40</span><span>100分以上</span></div>
+        </div>
+        <div class="legend-desc">
+          <p><strong>○分遅れ</strong>は、直前に発車したバス停での実測の遅れ（実績発車時刻−定刻）です。実測が定刻どおりなら「定刻」と表示します。99分まで表示し、100分以上は「大幅遅れ」です。</p>
+          <p>状態表示と予測時刻の両方に同じ色分けを使います。ただし予測時刻の色は実測ではなく、そのバス停での予測の遅れで判定します。実測がまだない間は、このバス停での発車予測に基づく遅れ（なければ「定刻」）を表示し、実測が取れたら切り替わります。</p>
+          <p>まとめタブと主な行先では、「○分遅れ」と現在位置を数秒ごとに交互に表示します。この切り替えは行先表示のスクロールとも全行で同期しています。</p>
+        </div>
+      </div>
+    </div>
+
+    <div class="legend-group">
+      <h4>運行状態</h4>
+      <div class="legend-item wide">
+        <div class="legend-sample legend-flex">
+          <span class="c-delay st-ontime">定刻</span>
+          <span class="c-delay st-notstarted">運行前</span>
+          <span class="c-delay st-unknown">位置不明</span>
+          <span class="c-alert">運休</span>
+          <span class="c-alert">通過</span>
+          <span class="c-rt">RTなし</span>
+        </div>
+        <div class="legend-desc">
+          <p><strong>定刻：</strong>リアルタイム情報あり・遅れなし。</p>
+          <p><strong>運行前：</strong>始発地の発車時刻前（始発地の発車時刻から2分間は、リアルタイム情報がまだ届いていない可能性があるため運行前として扱います）。</p>
+          <p><strong>位置不明：</strong>始発地の発車時刻から2分を過ぎてもリアルタイム情報がない状態です。運行中だが届いていない／車両が前便から回っていない／運休、の判別はできません。</p>
+          <p><strong>運休・通過：</strong>リアルタイム情報で運休、またはこのバス停を通過することが示されている便です。</p>
+        </div>
+      </div>
+      <div class="legend-item wide">
+        <div class="legend-sample"><div class="legend-wm-sample"><span class="ref-wm" aria-hidden="true">時刻表読み取り便</span><span class="seg-chip"><span class="seg">ひのくに号</span></span> <strong>西鉄天神高速バスターミナル</strong> <span class="c-rt">RTなし</span></div></div>
+        <div class="legend-desc"><p><strong>RTなし／時刻表読み取り便：</strong>公式時刻表のみで運行する便で、遅れ・現在位置などのリアルタイム情報はありません（対象は下の「データについて」）。行全体に薄く「時刻表読み取り便」と重ねて表示します。リアルタイム情報が届いていないだけの通常便には付けません。</p></div>
+      </div>
+      <details class="legend-details">
+        <summary>位置不明の判定ルール</summary>
+        <p>位置不明の便は、最後に確認できた発車予測時刻（確認できていない便は定刻）の表示分の次の分になった時点で発車済みとして扱います（例：17:19表示の便は17:20:00から発車済み）。それまでは、始発バス停の発車時刻から30分と、このバス停の発車時刻から15分の両方を過ぎるまで一覧に残し、過ぎた便と分かるよう行全体を薄字で表示します。</p>
+      </details>
+    </div>
+
+    <div class="legend-group">
+      <h4>現在位置と発車済み</h4>
+      <div class="legend-item wide">
+        <div class="legend-sample legend-flex">
+          <span class="origin-badge">始発</span>
+          <span class="c-pos">3停前</span>
+          <span class="legend-stack"><span class="ts-line"><span class="vlabel">定刻</span><span class="ts-sched tnum thin-strike">13:00</span></span><span class="ts-line2"><span class="vlabel">実績</span><span class="ts-pred tnum">13:04</span></span></span>
+          <span class="c-pos">2停先</span>
+          <span class="c-pos">終点到着</span>
+          <span class="departed-badge">発車済み</span>
+        </div>
+        <div class="legend-desc">
+          <p><strong>始発：</strong>このバス停が始発の便です。</p>
+          <p><strong>○停前：</strong>接近中のバスの現在位置です（発車・停車中は区別しません）。最大199停前まで表示します。</p>
+          <p><strong>実績：</strong>発車済みの便の実際の発車時刻です（記録がある場合のみ）。</p>
+          <p><strong>○停先・終点到着：</strong>発車済みの便が今どこまで進んだかを表示します。</p>
+          <p>すべて・のりば別タブでは発車済みの便も薄字で残り、上にスクロールして確認できます。</p>
+        </div>
+      </div>
+      <details class="legend-details">
+        <summary>始発便の発車済み判定ルール</summary>
+        <p>このバス停が始発の便は、発車時刻の分に入っただけでは発車済みにしません。リアルタイム情報で実際に発車したことが確認できたとき、または表示時刻（予測がある便は予測、ない便は定刻）の次の分になった時点の早い方で発車済みになります。熊本駅前の連続運行便も同じです。途中停車便とRTなし便は従来どおりです。</p>
+      </details>
+    </div>
+
+    <div class="legend-group">
+      <h4>発車直前の強調</h4>
+      <div class="legend-item wide">
+        <div class="legend-sample">
+          <div class="legend-emph next-frame"><span class="next-chip">次発</span><strong>次に発車する便</strong><span class="tnum">13:00</span></div>
+          <div class="legend-emph emph-soon"><strong>まもなく発車</strong><span class="tnum">13:01</span></div>
+          <div class="legend-emph emph-maybe"><strong>発車済かも</strong><span class="tnum">13:00</span></div>
+        </div>
+        <div class="legend-desc">
+          <p><strong>次発：</strong>すべて・のりば別タブで、次に発車する便（予測時刻順）に黄色い四角枠と「次発」が付きます（同時刻は全便）。</p>
+          <p><strong>まもなく発車：</strong>発車予測時刻（予測がない便は定刻）の1分前の分は、黄色い四角枠が点滅します。</p>
+          <p><strong>発車済かも：</strong>発車予測時刻の分そのものは、枠に加えて文字も点滅します。</p>
+        </div>
+      </div>
+      <details class="legend-details">
+        <summary>点滅の判定と間隔</summary>
+        <p>点滅は表示0.5秒・非表示0.5秒で、枠と文字は同時に切り替わります。実績で発車済みと分かる便や運休・通過の便には表示しません。アニメーションを減らす設定（prefers-reduced-motion）の端末では点滅せず、まもなく発車は黄色い実線枠、発車済かもは黄色い破線枠で表示します。</p>
+      </details>
+    </div>
+
+    <div class="legend-group">
+      <h4>系統・のりば・運行会社・種別・連続運行</h4>
+      <div class="legend-item wide">
+        <div class="legend-sample legend-flex">
+          <span class="pole-badge"><span class="num tnum">7</span><span class="cap">番のりば</span></span>
+          <span class="route-chip">ひのくに号</span>
+          <span class="badge-outline">植木IC経由</span>
+          <span class="mini-chip">7番</span>
+          <span class="mini-chip route">AP-1</span>
+          <span class="tokkai">特快</span>
+          <span class="cont-badge">連続運行</span>
+          <span class="op-chip">産交</span>
+          <span class="op-chip">都市</span>
+          <span class="op-chip">西鉄</span>
+          <span class="op-chip">大分</span>
+        </div>
+        <div class="legend-desc">
+          <p>左から、のりば、系統、種別・経由の強調表示、主な行先でののりば・系統、特快、連続運行、運行会社です。</p>
+          <p><strong>種別・経由の強調表示：</strong>都市間バスと空港リムジンは経由地を表示せず、該当便のみ種別・経由（特快、スーパーノンストップ、植木IC経由、各停、ノンストップ、大野インター経由、リゾラテラス経由など）を強調表示します。他路線の経由地は、幅に収まらない場合に枠内でスクロール表示します。</p>
+        </div>
+      </div>
+      <details class="legend-details" id="legend-continuation-wrap">
+        <summary>連続運行の判定ルール（熊本駅前のみ）</summary>
+        <p id="legend-continuation"><strong>連続運行：</strong>都市バスの第一環状線・中央環状線（O系統）で、公式時刻表の「止＝熊本駅止め」マークに基づき、前の周回から同じ車両が続けて運行する便に表示します（始発表示はしません）。「止」の便は熊本駅前で終了し、マークのない便は次の周回へ続くものとして、車両番号・遅れ・発車予測を引き継ぎます。次の周回に別の車両が確認された場合は引き継ぎを止めます。時刻表で判定できない便（年末年始の特別ダイヤなど）は、車両位置情報の観測で確認できた場合のみ連続運行として表示します。車両がまだ前の周回を運行中の間は、現在位置に「○停前／到着」と表示し、前の周回の遅れ状態と車両番号も引き継ぎます。発車予測は、折り返しの調整時間で遅れが吸収されるため、定刻発車か前の周回の到着予測の遅い方とします。停車バス停詳細では、前の周回の停留所から続けて1本の路線図として表示します（境目の熊本駅前は1回だけ表示し、前の周回の到着とこの便の発車を併記します。運賃はこの便の乗車分のみです）。前の周回を運行中の間は、周回を越えた途中停留所の予測時刻は表示しません。</p>
+      </details>
+    </div>
+
+    <div class="legend-group">
+      <h4>主な行先チャンクと乗り換え（特快）チャンク</h4>
+      <div class="legend-item wide">
+        <div class="legend-sample">
+          <div class="chunk"><span class="mini-chip">6番</span><span class="mini-chip route">空港リムジン</span><span class="mq dest"><span class="mq-inner">阿蘇くまもと空港</span></span><span class="chunk-status"><span class="c-delay tier-sm">7分遅れ</span></span><span class="tlabel">発車</span><div class="time-stack chunk-time"><div class="ts-line"><span class="vlabel">定刻</span><span class="ts-sched tnum thin-strike">13:00</span></div><div class="ts-line2"><span class="vlabel">予測</span><span class="ts-pred tnum tier-sm">13:07</span></div></div><span class="tlabel">到着</span><div class="arr-stack"><div class="arr-line"><span class="vlabel">定刻</span><span class="tnum thin-strike">13:35</span></div><div class="arr-line pred"><span class="vlabel">予測</span><span class="tnum">13:42</span></div></div></div>
+          <div class="transfer-head">桜町バスターミナルで乗り換え（特快）</div>
+          <div class="tchunk"><span class="bt-chip">桜町BT発</span><span class="mini-chip route">空港リムジン</span><span class="tokkai">特快</span><span class="mq dest"><span class="mq-inner">阿蘇くまもと空港</span></span><span class="tlabel">発車</span><div class="time-stack chunk-time"><div class="ts-line"><span class="vlabel">定刻</span><span class="ts-sched tnum">13:25</span></div><div class="ts-line2"></div></div><span class="tlabel">到着</span><div class="arr-stack"><div class="arr-line"><span class="vlabel">定刻</span><span class="tnum">14:10</span></div><div class="arr-line"></div></div></div>
+        </div>
+        <div class="legend-desc">
+          <p>主な行先チャンクは、のりば・系統・行先・遅れ／現在位置・発車時刻・到着時刻を表示します。発車・到着とも定刻と予測を上下2段で表示し、予測が定刻と同じ場合は予測を緑で表示して打消し線は引きません。</p>
+          <p>乗り換え（特快）チャンクは桜町バスターミナル始発の未来便のため、発車・到着とも定刻のみを表示します。</p>
+        </div>
+      </div>
+      <details class="legend-details">
+        <summary>主な行先の選び方</summary>
+        <p id="legend-featured"></p>
+      </details>
+      <p id="legend-transfer"><strong>桜町バスターミナルで乗り換え（特快）：</strong>阿蘇くまもと空港の欄の中に、桜町バスターミナル始発の空港特快（AP-1）のうち、10分後以降に発車する最も早い1便だけを表示します（時刻は桜町BT発、発車・到着とも定刻）。駅前からの直通便の待ちが長いとき、一般路線バスで桜町バスターミナルへ行って乗り換えるための案内で、駅前→桜町バスターミナルのバスは同じ欄の「桜町バスターミナル」行で確認してください。AP-2・AP-3は駅前にも停まるため含めません。</p>
+    </div>
+
+    <div class="legend-group">
+      <h4>停車バス停詳細の路線図</h4>
+      <div class="legend-item wide">
+        <div class="legend-sample">
+          <div class="dstop"><div class="rail"><span class="dot boarding"></span><span class="rail-line"></span></div><div class="dstop-body"><div class="dstop-name strong">桜町バスターミナル <span class="d-badge accent">乗車</span></div><div class="dstop-times"><strong class="tnum">13:00</strong><span>予測 13:07（7分遅れ）</span></div></div></div>
+          <div class="dstop"><div class="rail"><span class="dot current"></span><span class="rail-line"></span></div><div class="dstop-body"><div class="dstop-name">通町筋 <span class="d-badge accent">現在位置</span> <span class="d-badge nodrop">降車不可</span></div><div class="dstop-times"><strong class="tnum">13:06</strong><span>予測 13:13（7分遅れ）</span><span class="fare">¥200</span></div></div></div>
+          <div class="dstop"><div class="rail"><span class="dot"></span></div><div class="dstop-body"><div class="dstop-name">熊本駅前 <span class="d-badge">終点</span></div><div class="dstop-times"><strong class="tnum">13:20</strong><span>予測 13:27（7分遅れ）</span><span class="fare">¥260</span></div></div></div>
+        </div>
+        <div class="legend-desc">
+          <p><strong>停車バス停詳細：</strong>便をタップすると路線図形式で表示します。各停留所の定刻と、その停留所自身のリアルタイム情報がある場合のみ実績（通過済み）・予測（これから先）、運賃（データがある場合のみ）、現在位置を表示します。開いたまま15秒ごとに更新されます。</p>
+          <p><strong>降車不可：</strong>詳細で、乗車するバス停より後ろの降車できない停留所に表示します（乗車専用停留所など）。データに明記がある停留所のみです。</p>
+          <p><strong>運賃：</strong>詳細の運賃は乗車するバス停からの大人運賃です。GTFS便はGTFSの運賃データ、RTなし（時刻表（予定））の便は事業者の運賃表に基づき、確認できない区間は表示しません。サンライズ号は期間制運賃のため表示なしです。</p>
+        </div>
+      </div>
+    </div>
+
+    <div class="legend-group">
+      <h4>表示テーマとタブ</h4>
+      <div class="legend-item wide">
+        <div class="legend-sample legend-flex"><span class="theme-swatch dark">ダーク</span><span class="theme-swatch light">ライト</span></div>
+        <div class="legend-desc">
+          <p><strong>表示テーマ：</strong>ヘッダーの「ダーク／ライト」切替で、黒背景と白背景を選べます。選択はこの端末に保存され、次回もそのまま使われます。</p>
+          <p><strong>まとめタブ：</strong>のりばごとに、定刻順で次の1便を表示します。定刻が5分以内の便はすべて表示します（予測では追加・並び替えしません）。終了したのりばも消さず「本日分は終了しました」と表示します。</p>
+          <p><strong>すべて・のりば別タブ：</strong>1日分の全便を表示します。タブを開いたときは、定刻順で最初の未発車便の位置から表示します。全便発車後は、リストの末尾に最終便の案内を表示します。</p>
+          <p><strong>デバッグモード：</strong>フッターのトグルで、12時間前の状態を便ごとに固定の疑似ランダム遅れで再現します。実在の遅れではありません。保存されず、ページを開くたびOFFです。</p>
+        </div>
+      </div>
+    </div>
+
+    <div class="legend-group">
+      <h4>データについて</h4>
+      <p><strong>データ提供：</strong>本ボードは、バスきたくまさんで公開されているオープンデータ（GTFS / GTFS-RT）を利用しています。このデータはクリエイティブ・コモンズ 表示 4.0 国際ライセンス（CC BY 4.0）の下に提供されており、本ボードでは発車案内として表示するためにデータを加工しています。（<a href="https://km.bus-vision.jp/kumamoto/view/opendataKuma.html" target="_blank" rel="noopener">オープンデータ</a>／<a href="https://creativecommons.org/licenses/by/4.0/" target="_blank" rel="noopener">CC BY 4.0</a>）</p>
+      <p><strong>各事業者のホームページ：</strong><a href="https://www.kyusanko.co.jp/sankobus" target="_blank" rel="noopener">産交バス</a>／<a href="https://www.kumamotodentetsu.co.jp/bus" target="_blank" rel="noopener">熊本電鉄バス</a>／<a href="https://www.kuma-bus.co.jp" target="_blank" rel="noopener">熊本バス</a>／<a href="https://www.kumamoto-toshibus.co.jp" target="_blank" rel="noopener">熊本都市バス</a></p>
+      <p><strong>RTなしの便：</strong>西鉄バス運行のひのくに号、大分バス運行のやまびこ号、りんどう号、きりしま号、なんぷう号、サンライズ号。一覧では「RTなし」と表示します（路線図詳細のヘッダーでは「時刻表（予定）」）。公式時刻表の予定時刻のみで、リアルタイム情報はありません。詳細も公式時刻表の停留所・時刻です。</p>
+      <p id="legend-kirishima"><strong>きりしま号：</strong>14:30発・16:30発は鹿児島交通と南国交通の月替わり運行（14:30発は奇数月が鹿児島交通・偶数月が南国交通、16:30発はその逆）。ハイウェイバスドットコムで確認したパターンで表示します。</p>
+      <p><strong>サンライズ号：</strong>運行会社は産交バスと近鉄バスの隔日交代（発車オーライネットの掲載に基づく）。</p>
+    </div>
   </div>
 </footer>
 <div id="detail-overlay"><div class="detail-panel" id="detail-panel"></div></div>
