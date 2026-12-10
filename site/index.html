@@ -11,7 +11,8 @@
     --text: #f2f0e9; --dim: #9aa0a3; --border: #2b2f36; --separator: #4a515b;
     --accent: #d29a35; --on-accent: #000000; --accent-solid: #d29a35;
     --held-bg: #3a2f1a; --delay: #cf6152;
-    --delay-sm: #d9a13e; --delay-md: #d92323; --delay-lg: #9e2b25;
+    --delay-xs: #ecdc9a; --delay-sm: #d9a13e; --delay-md: #d92323; --delay-lg: #9e2b25;
+    --emph: #f5c518;
     --ontime: #7ca982; --alert: #d94835; --rt: #8ba3b8;
     --radius: 10px;
     --font-sans: "Zen Kaku Gothic New", "Hiragino Kaku Gothic ProN", "Noto Sans JP", system-ui, sans-serif;
@@ -64,7 +65,6 @@
   .row { display: flex; align-items: center; gap: 0.25rem; padding: 0.5rem 0.375rem; border-bottom: 1px solid var(--border); cursor: pointer; }
   @media (min-width: 640px) { .row { gap: 0.75rem; padding: 0.5rem 0.75rem; } }
   .row.departed { opacity: 0.5; }
-  .row.held { background: var(--held-bg); }
   .pole-badge { flex: 0 0 auto; width: 2.25rem; height: 2.5rem; background: var(--surface-raised); display: flex; flex-direction: column; align-items: center; justify-content: center; }
   @media (min-width: 640px) { .pole-badge { width: 2.75rem; height: 3rem; } }
   .pole-badge .num { font-size: 1.25rem; font-weight: 900; line-height: 1; color: var(--accent); }
@@ -83,10 +83,10 @@
   .tokkai { color: var(--accent); font-size: 0.75rem; font-weight: 900; white-space: nowrap; }
   .cont-badge { flex: 0 0 auto; border: 1px solid var(--accent); color: var(--accent); padding: 0 0.375rem; font-size: 0.625rem; font-weight: 900; white-space: nowrap; }
   .origin-badge { color: var(--accent); font-weight: 900; font-size: 0.75rem; white-space: nowrap; }
-  .pos-slot { flex: 0 0 auto; width: 3.75rem; text-align: right; font-size: 0.75rem; font-weight: 700; white-space: nowrap; overflow: hidden; }
-  @media (min-width: 640px) { .pos-slot { width: 4rem; } }
-  .delay-slot { flex: 0 0 auto; width: 3.75rem; text-align: right; white-space: nowrap; }
-  @media (min-width: 640px) { .delay-slot { width: 4.5rem; } }
+  .pos-slot { flex: 0 0 auto; width: 3.5rem; text-align: right; font-size: 0.75rem; font-weight: 700; white-space: nowrap; overflow: hidden; }
+  @media (min-width: 640px) { .pos-slot { width: 3.75rem; } }
+  .delay-slot { flex: 0 0 auto; width: 3.5rem; text-align: right; white-space: nowrap; }
+  @media (min-width: 640px) { .delay-slot { width: 4rem; } }
   .departed-badge { display: inline-block; background: var(--surface-raised); color: var(--dim); padding: 0.125rem 0.25rem; font-size: 0.75rem; font-weight: 700; }
   @media (min-width: 640px) { .departed-badge { padding: 0.125rem 0.375rem; } }
   .time-col { flex: 0 0 auto; width: 4.5rem; display: flex; flex-direction: column; gap: 0.125rem; }
@@ -114,7 +114,8 @@
   .delay-chip { display: inline-block; font-size: 0.75rem; font-weight: 700; padding: 0.125rem 0.25rem; white-space: nowrap; }
   @media (min-width: 640px) { .delay-chip { padding: 0.125rem 0.5rem; } }
   .delay-plain { font-size: 0.75rem; font-weight: 700; white-space: nowrap; }
-  .pred-time.tier-sm, .pred-time.tier-md, .pred-time.tier-lg { padding: 0 0.25rem; }
+  .pred-time.tier-xs, .pred-time.tier-sm, .pred-time.tier-md, .pred-time.tier-lg { padding: 0 0.25rem; }
+  .tier-xs { background: var(--delay-xs); color: #000; }
   .tier-sm { background: var(--delay-sm); color: #000; }
   .tier-md { background: var(--delay-md); color: #fff; }
   .tier-lg { background: var(--delay-lg); color: #fff; }
@@ -137,7 +138,6 @@
   .crow { display: flex; flex-wrap: nowrap; align-items: center; gap: 0.25rem; padding: 0.25rem 0.5rem; border-bottom: 1px solid var(--border); cursor: pointer; }
   @media (min-width: 640px) { .crow { gap: 0.375rem; padding: 0.25rem 0.75rem; } }
   .crow.departed { opacity: 0.5; }
-  .crow.held { background: var(--held-bg); }
   .seg-chip { flex: 0 0 auto; display: flex; align-items: stretch; background: var(--surface-raised); overflow: hidden; }
   .seg-chip .seg { padding: 0 0.25rem; font-size: 0.625rem; font-weight: 700; line-height: 1rem; color: var(--accent); white-space: nowrap; }
   .seg-chip .seg + .seg { border-left: 1px solid var(--border); }
@@ -145,10 +145,10 @@
   .crow .dest { font-size: 0.8125rem; line-height: 1.25rem; }
   @media (min-width: 640px) { .crow .dest { font-size: 0.875rem; } }
   @media (min-width: 1024px) { .crow .dest { font-size: 1rem; } }
-  .status-col { flex: 0 0 auto; width: 6.5rem; display: flex; flex-direction: column; gap: 0.125rem; text-align: right; }
-  @media (min-width: 640px) { .status-col { width: 7rem; } }
-  @media (min-width: 1024px) { .status-col { width: 8rem; } }
-  @media (min-width: 1280px) { .status-col { width: 9rem; } }
+  .status-col { flex: 0 0 auto; width: 5rem; display: flex; flex-direction: column; gap: 0.125rem; text-align: right; }
+  @media (min-width: 640px) { .status-col { width: 5.5rem; } }
+  @media (min-width: 1024px) { .status-col { width: 6.5rem; } }
+  @media (min-width: 1280px) { .status-col { width: 7rem; } }
   .status-line { height: 1.25rem; display: flex; align-items: center; justify-content: flex-end; gap: 0.25rem; }
   .rot-slot { display: inline-flex; align-items: center; justify-content: flex-end; min-height: 1rem; }
   .c-delay { font-size: 0.625rem; font-weight: 700; line-height: 1rem; padding: 0 0.25rem; white-space: nowrap; display: inline-block; }
@@ -178,19 +178,18 @@
   @media (min-width: 420px) { .feat-group h3 { font-size: 0.75rem; } }
   .chunk { display: flex; flex-wrap: nowrap; align-items: center; gap: 0.25rem; padding: 0.125rem 0; border-bottom: 1px solid var(--border); cursor: pointer; }
   .chunk:last-child { border-bottom: none; }
-  .chunk.held { background: var(--held-bg); }
   .chunk.departed { opacity: 0.5; }
   .mini-chip { flex: 0 0 auto; background: var(--surface-raised); color: var(--accent); padding: 0 0.125rem; font-size: 0.5625rem; font-weight: 900; line-height: 0.75rem; white-space: nowrap; }
   .mini-chip.route { font-weight: 700; }
-  .chunk .dest { font-size: 0.6875rem; line-height: 1rem; min-width: 3rem; }
+  .chunk .dest { font-size: 0.6875rem; line-height: 1rem; min-width: 2.5rem; }
   @media (min-width: 1024px) { .chunk .dest { font-size: 0.8125rem; line-height: 1.25rem; } }
-  .chunk-status { flex: 0 0 auto; width: 5.5rem; height: 2rem; display: flex; align-items: center; justify-content: flex-end; }
-  @media (min-width: 640px) { .chunk-status { width: 6rem; } }
+  .chunk-status { flex: 0 0 auto; width: 3rem; height: 2rem; display: flex; align-items: center; justify-content: flex-end; }
+  @media (min-width: 640px) { .chunk-status { width: 3.5rem; } }
   .chunk-time { flex: 0 0 auto; width: 4rem; display: flex; flex-direction: column; }
   .chunk-time .ctime-line { height: 1rem; }
   .chunk-time .ctime, .chunk-time .ctime-pred { font-size: 0.8125rem; line-height: 1rem; }
   @media (min-width: 1024px) { .chunk-time .ctime, .chunk-time .ctime-pred { font-size: 0.9375rem; } }
-  .arr-stack { flex: 0 0 auto; width: 3.75rem; display: flex; flex-direction: column; text-align: right; }
+  .arr-stack { flex: 0 0 auto; width: 3.5rem; display: flex; flex-direction: column; text-align: right; }
   .arr-line { height: 1rem; display: flex; align-items: center; justify-content: flex-end; gap: 0.125rem; font-size: 0.6875rem; color: var(--dim); }
   @media (min-width: 1024px) { .arr-line { font-size: 0.8125rem; } }
   .arr-line .alabel { font-size: 0.5625rem; }
@@ -256,15 +255,74 @@
   #legend.open { display: block; }
   #legend h4 { color: var(--text); margin: 0.75rem 0 0.25rem; font-size: 0.8125rem; }
   #legend p { margin: 0.25rem 0; }
-  #legend-toggle, #force-btn { background: var(--surface-raised); color: var(--text); border: 1px solid var(--border); border-radius: 0.375rem; padding: 0.25rem 0.625rem; font-size: 0.75rem; }
-  #force-btn.on { background: var(--accent-solid); color: var(--on-accent); font-weight: 700; }
+  #legend-toggle, #debug-btn { background: var(--surface-raised); color: var(--text); border: 1px solid var(--border); border-radius: 0.375rem; padding: 0.25rem 0.625rem; font-size: 0.75rem; }
+  #debug-btn.on { background: var(--accent-solid); color: var(--on-accent); font-weight: 700; }
   .mq { overflow: hidden; white-space: nowrap; }
   .mq-inner { display: inline-block; white-space: nowrap; will-change: transform; }
+
+  /* ===== 時刻2行スタック ===== */
+  .time-stack { flex: 0 0 auto; display: flex; flex-direction: column; gap: 0.125rem; }
+  .ts-line, .ts-line2 { display: flex; align-items: center; justify-content: flex-end; gap: 0.125rem; }
+  .ts-sched, .ts-pred { font-weight: 700; line-height: 1; }
+  .ts-pred { padding: 0 0.125rem; }
+  .row-time { width: 4.5rem; }
+  @media (min-width: 640px) { .row-time { width: 5.5rem; } }
+  @media (min-width: 1024px) { .row-time { width: 6rem; } }
+  @media (min-width: 1280px) { .row-time { width: 6.5rem; } }
+  .row-time .ts-line { height: 1.75rem; }
+  @media (min-width: 640px) { .row-time .ts-line { height: 2rem; } }
+  .row-time .ts-line2 { height: 1.25rem; }
+  @media (min-width: 640px) { .row-time .ts-line2 { height: 1.5rem; } }
+  .row-time .ts-sched { font-size: 1.25rem; }
+  @media (min-width: 640px) { .row-time .ts-sched { font-size: 1.5rem; } }
+  .row-time .ts-pred { font-size: 1rem; }
+  @media (min-width: 640px) { .row-time .ts-pred { font-size: 1.125rem; } }
+  .crow-time { width: 4.25rem; }
+  @media (min-width: 640px) { .crow-time { width: 4.75rem; } }
+  @media (min-width: 1024px) { .crow-time { width: 5.5rem; } }
+  .crow-time .ts-line, .crow-time .ts-line2 { height: 1.25rem; }
+  .crow-time .ts-sched, .crow-time .ts-pred { font-size: 1rem; }
+  @media (min-width: 640px) { .crow-time .ts-sched, .crow-time .ts-pred { font-size: 1.125rem; } }
+  .chunk-time { width: 3.75rem; }
+  .chunk-time .ts-line, .chunk-time .ts-line2 { height: 1rem; }
+  .chunk-time .ts-sched, .chunk-time .ts-pred { font-size: 0.8125rem; }
+  @media (min-width: 1024px) { .chunk-time .ts-sched, .chunk-time .ts-pred { font-size: 0.9375rem; } }
+  .tlabel { writing-mode: vertical-rl; font-size: 0.5625rem; font-weight: 900; line-height: 1; color: var(--dim); flex: 0 0 auto; }
+
+  /* ===== 次発・まもなく発車／発車済かも ===== */
+  .next-frame { outline: 3px solid var(--emph); outline-offset: -3px; }
+  .next-chip { flex: 0 0 auto; background: var(--emph); color: #000; font-size: 0.625rem; font-weight: 900; line-height: 1rem; padding: 0 0.25rem; white-space: nowrap; }
+  .emph-soon, .emph-maybe { outline: 3px solid var(--emph); outline-offset: -3px; }
+  html[data-blink="0"] .emph-soon, html[data-blink="0"] .emph-maybe { outline-color: transparent; }
+  html[data-blink="0"] .emph-maybe > * { visibility: hidden; }
+  @media (prefers-reduced-motion: reduce) {
+    .emph-soon { outline: 3px solid var(--emph) !important; }
+    .emph-maybe { outline: 3px dashed var(--emph) !important; }
+    .emph-maybe > * { visibility: visible !important; }
+  }
+  .final-notice { text-align: center; padding: 2rem 1rem; }
+  .final-msg { font-size: 1rem; font-weight: 900; }
+  .final-sub { color: var(--dim); font-size: 0.8125rem; margin-top: 0.375rem; }
+  .transfer-head { font-size: 0.6875rem; font-weight: 900; color: var(--accent); margin: 0.375rem 0 0.125rem; }
+
+  /* ===== 時刻表読み取り便ウォーターマーク ===== */
+  .ref-row { position: relative; overflow: hidden; }
+  .ref-wm { position: absolute; inset: 0; display: flex; align-items: center; justify-content: center; font-size: 1.5rem; font-weight: 900; letter-spacing: 0.2em; color: var(--text); opacity: 0.07; pointer-events: none; white-space: nowrap; }
+  .crow .ref-wm { font-size: 1.125rem; }
+
+  /* ===== タブバー・デバッグ ===== */
+  .tabs-wrap { display: flex; align-items: center; gap: 0.25rem; }
+  .tabs-wrap .chips { flex: 1 1 auto; min-width: 0; }
+  .tab-scroll { flex: 0 0 auto; width: 1.75rem; padding: 0; background: var(--surface-raised); color: var(--dim); border: 1px solid var(--border); border-radius: 0.375rem; font-size: 0.875rem; line-height: 1; }
+  .tab-scroll:disabled { opacity: 0.35; cursor: default; }
+  #debug-banner { display: flex; align-items: center; gap: 0.625rem; background: var(--accent-solid); color: var(--on-accent); font-size: 0.8125rem; font-weight: 700; padding: 0.375rem 0.625rem; border-radius: 0.375rem; margin-bottom: 0.375rem; }
+  #debug-exit { margin-left: auto; background: var(--bg); color: var(--text); border: 1px solid var(--border); border-radius: 0.375rem; padding: 0.25rem 0.625rem; font-size: 0.75rem; font-weight: 700; }
 </style>
 </head>
 <body>
 <header>
   <div class="wrap head-in">
+    <div id="debug-banner" style="display:none"><span>デバッグモード：12時間前の状態を再現しています（実在の遅れではありません）</span><button id="debug-exit" type="button">通常モードに戻す</button></div>
     <div class="head-row">
       <span id="clock" class="tnum">--:--</span>
       <span id="status">発車情報を読み込み中…</span>
@@ -272,7 +330,7 @@
       <button id="refresh" type="button">更新</button>
     </div>
     <div class="chips" id="stop-tabs"></div>
-    <div class="chips" id="tabs"></div>
+    <div class="tabs-wrap"><button id="tabs-prev" class="tab-scroll" type="button" aria-label="タブを左へスクロール" style="display:none">‹</button><div class="chips" id="tabs"></div><button id="tabs-next" class="tab-scroll" type="button" aria-label="タブを右へスクロール" style="display:none">›</button></div>
   </div>
 </header>
 <main class="wrap">
@@ -285,27 +343,31 @@
   <div class="credit">データ：バスきたくまさん オープンデータ（CC BY 4.0）</div>
   <div style="margin-top:0.5rem">
     <button id="legend-toggle" type="button">凡例とデータについて ▽ 開く</button>
-    <button id="force-btn" type="button">開発用表示 OFF</button>
-    <span id="force-desc">開発用：発車済みの便も含めて1日分を表示（「本日の運行は終了しました」画面も出ません）</span>
+    <button id="debug-btn" type="button">デバッグモード OFF</button>
+    <span>デバッグモード：12時間前の状態を、便ごとに固定の疑似ランダム遅れで再現します（保存されません。ページを開くたびOFFです）</span>
   </div>
   <div id="legend">
     <h4>表示の見方</h4>
-    <p>並び順は定刻順です。発車時刻には小さい縦書きの「定刻」ラベルが付き、遅れの状態は、全タブで発車時刻の近くに表示します。</p>
-    <p><strong>○分遅れ：</strong>直前に発車したバス停での実測の遅れ（実績発車時刻−定刻）。実測が定刻どおりなら「定刻」。遅れの大きさで色分け（1〜2分は軽微な遅れとして装飾なし、3〜4分＝黄、5〜9分＝明るい赤、10分以上＝暗い赤）。まだどのバス停も発車していない便には実測がないため表示しません。</p>
-    <p><strong>発車時刻の表示（定刻→予測）：</strong>遅れている便（このバス停での発車予測が定刻より遅い便）は、定刻の時刻に横線を引いて、発車予測時刻を表示します（まとめタブと主な行先では矢印「→」の後ろに、すべて・のりば別タブでは2行目に表示します）。予測時刻には小さい縦書きの「予測」ラベルが付き、色はそのバス停での予測の遅れ（予測−定刻）の大きさで色分けします（1〜2分は軽微な遅れとして装飾なし、3〜4分＝黄、5〜9分＝明るい赤、10分以上＝暗い赤。実測の遅れではなく予測の遅れで判定します）。予測がない便と、予測が定刻どおりの便は定刻の時刻のみを表示します。まとめタブと主な行先では、「○分遅れ」と現在位置を数秒ごとに交互に表示します。この切り替えのタイミングは、行先表示のスクロールとも全行で同期しています（切り替わる瞬間にスクロールは先頭に戻ります）。</p>
-    <p><strong>定刻：</strong>リアルタイム情報あり・遅れなし（実測・予測のどちらもない場合）。</p>
-    <p><strong>運行前：</strong>始発地の発車時刻前。</p>
-    <p><strong>位置不明：</strong>始発地の発車時刻を過ぎてもリアルタイム情報なし。運行中だが届いていない／車両が前便から回っていない／運休、の判別はできません。発車したかどうか分からないため、始発バス停の発車時刻から30分と、このバス停の発車時刻から15分の両方を過ぎるまでは「発車済み」にせず、この状態のまま一覧に残して表示します（まとめタブでは通常の次の2便に加えて表示します）。この保留中の便は、過ぎた便と分かるよう行全体の背景色を変えて表示します。</p>
+    <p><strong>まとめタブ：</strong>のりばごとに、定刻順で次の1便を表示します。定刻が5分以内の便はすべて表示します（予測では追加・並び替えしません）。終了したのりばも消さず「本日分は終了しました」と表示します。</p>
+    <p><strong>すべて・のりば別タブ：</strong>1日分の全便を表示します。発車済みの便も含まれるので、上にスクロールすると確認できます。タブを開いたときは、定刻順で最初の未発車便の位置から表示します。次に発車する便（予測時刻順）には黄色い四角枠と「次発」が付きます（同時刻は全便）。全便発車後は、リストの末尾に最終便の案内を表示します。発車済みの便は薄字で、2行目に発車実績「実績」（記録がある場合のみ）と「○停先」「終点到着」を表示します。</p>
+    <p><strong>まもなく発車／発車済かも：</strong>発車予測時刻（予測がない便は定刻）の1分前の分は、黄色い四角枠が点滅します。発車予測時刻の分そのものは、枠に加えて文字も点滅します（表示0.5秒・非表示0.5秒で、枠と文字は同時に切り替わります）。実績で発車済みと分かる便や運休・通過の便には表示しません。アニメーションを減らす設定（prefers-reduced-motion）の端末では点滅せず、まもなく発車は黄色い実線枠、発車済かもは黄色い破線枠で表示します。</p>
+    <p><strong>始発便の発車済み判定：</strong>このバス停が始発の便は、発車時刻の分に入っただけでは発車済みにしません。リアルタイム情報で実際に発車したことが確認できたとき、または表示時刻（予測がある便は予測、ない便は定刻）の次の分になった時点の早い方で発車済みになります。熊本駅前の連続運行便も同じです。途中停車便とRTなし便は従来どおりです。</p>
+    <p><strong>○分遅れ：</strong>直前に発車したバス停での実測の遅れ（実績発車時刻−定刻）。実測が定刻どおりなら「定刻」。色分けは、0分＝緑の文字、1〜2分＝装飾なし、3〜4分＝薄い黄色、5〜9分＝黄色、10〜14分＝明るい赤、15分以上＝暗い赤です。99分まで表示し、100分以上は「大幅遅れ」と表示します。実測がまだない間は、このバス停での発車予測に基づく遅れ（なければ「定刻」）を表示し、実測が取れたら切り替わります。</p>
+    <p><strong>発車時刻の表示（定刻／予測）：</strong>遅れている便は、定刻の時刻に横線を引いて、下段に発車予測時刻を表示します。時刻には小さい縦書きの「定刻」「予測」ラベルが付き、予測時刻の色はそのバス停での予測の遅れ（予測−定刻）の大きさで色分けします（実測の遅れではなく予測の遅れで判定します）。予測がない便と、予測が定刻どおりの便は定刻の時刻のみを表示します。まとめタブと主な行先では、「○分遅れ」と現在位置を数秒ごとに交互に表示します。この切り替えのタイミングは、行先表示のスクロールとも全行で同期しています。</p>
+    <p><strong>定刻：</strong>リアルタイム情報あり・遅れなし。</p>
+    <p><strong>運行前：</strong>始発地の発車時刻前（始発地の発車時刻から2分間は、リアルタイム情報がまだ届いていない可能性があるため運行前として扱います）。</p>
+    <p><strong>位置不明：</strong>始発地の発車時刻から2分を過ぎてもリアルタイム情報なし。運行中だが届いていない／車両が前便から回っていない／運休、の判別はできません。最後に確認できた発車予測時刻（確認できていない便は定刻）の表示分の次の分になった時点で発車済みとして扱います（例：17:19表示の便は17:20:00から発車済み）。それまでは、始発バス停の発車時刻から30分と、このバス停の発車時刻から15分の両方を過ぎるまで一覧に残し、過ぎた便と分かるよう行全体を薄字で表示します。</p>
     <p><strong>表示テーマ：</strong>ヘッダーの「ダーク／ライト」切替で、黒背景と白背景を選べます。選択はこの端末に保存され、次回もそのまま使われます。</p>
-    <p><strong>RTなし：</strong>時刻表（予定）。公式時刻表のみで運行する便で、遅れ・現在位置などのリアルタイム情報はありません（対象は下の「データについて」）。</p>
-    <p><strong>現在位置：</strong>「○停前」など、接近中のバスの位置（発車・停車中は区別しません）。まとめタブと主な行先では「○分遅れ」と交互に表示します。</p>
-    <p id="legend-continuation"><strong>連続運行：</strong>都市バスの循環系統（O系統）で、同じ車両が前の周回から続けて運行することが車両位置情報で確認できた便に表示します（始発表示はしません）。車両がまだ前の周回を運行中の間は、現在位置に「○停前／到着」と表示することがあり、その場合は前の周回の遅れ状態と車両番号も引き継いで表示します（担当車両は運行中のため「運行前」にはなりません）。確認できていない便は通常の始発表示のままです。停車バス停詳細では、確認できた便は前の周回の停留所から続けて1本の路線図として表示します（境目の熊本駅前は1回だけ表示し、前の周回の到着とこの便の発車を併記します。各停留所の時刻はその周回自身の情報によるもので、運賃はこの便の乗車分のみです）。</p>
+    <p><strong>RTなし／時刻表読み取り便：</strong>公式時刻表のみで運行する便で、遅れ・現在位置などのリアルタイム情報はありません（対象は下の「データについて」）。行全体に薄く「時刻表読み取り便」と重ねて表示します。リアルタイム情報が届いていないだけの通常便には付けません。</p>
+    <p><strong>現在位置：</strong>「○停前」など、接近中のバスの位置（発車・停車中は区別しません）。最大199停前まで表示します。まとめタブと主な行先では「○分遅れ」と交互に表示します。</p>
+    <p id="legend-continuation"><strong>連続運行：</strong>都市バスの第一環状線・中央環状線（O系統）で、公式時刻表の「止＝熊本駅止め」マークに基づき、前の周回から同じ車両が続けて運行する便に表示します（始発表示はしません）。「止」の便は熊本駅前で終了し、マークのない便は次の周回へ続くものとして、車両番号・遅れ・発車予測を引き継ぎます。次の周回に別の車両が確認された場合は引き継ぎを止めます。時刻表で判定できない便（年末年始の特別ダイヤなど）は、車両位置情報の観測で確認できた場合のみ連続運行として表示します。車両がまだ前の周回を運行中の間は、現在位置に「○停前／到着」と表示し、前の周回の遅れ状態と車両番号も引き継ぎます。発車予測は、折り返しの調整時間で遅れが吸収されるため、定刻発車か前の周回の到着予測の遅い方とします。停車バス停詳細では、前の周回の停留所から続けて1本の路線図として表示します（境目の熊本駅前は1回だけ表示し、前の周回の到着とこの便の発車を併記します。運賃はこの便の乗車分のみです）。前の周回を運行中の間は、周回を越えた途中停留所の予測時刻は表示しません。</p>
     <p><strong>種別・経由の強調表示：</strong>都市間バスと空港リムジンは経由地を表示せず、該当便のみ種別・経由（特快、スーパーノンストップ、植木IC経由、各停、ノンストップ、大野インター経由、リゾラテラス経由など）を強調表示します。他路線の経由地は、幅に収まらない場合に枠内でスクロール表示します。</p>
     <p><strong>停車バス停詳細：</strong>便をタップすると路線図形式で表示。各停留所の定刻と、その停留所自身のリアルタイム情報がある場合のみ実績（通過済み）・予測（これから先）、運賃（データがある場合のみ）、現在位置。開いたまま15秒ごとに更新されます。</p>
     <p id="legend-featured"></p>
-    <p id="legend-transfer"><strong>桜町バスターミナルで乗り換え（特快）：</strong>阿蘇くまもと空港の行の下に、桜町バスターミナル始発の空港特快（AP-1）の次の2便を表示します（時刻は桜町BT発）。駅前からの直通便の待ちが長いとき、一般路線バスで桜町バスターミナルへ行って乗り換えるための案内で、駅前→桜町バスターミナルのバスは同じ欄の「桜町バスターミナル」行で確認してください。AP-2・AP-3は駅前にも停まるため含めません。</p>
+    <p id="legend-transfer"><strong>桜町バスターミナルで乗り換え（特快）：</strong>阿蘇くまもと空港の欄の中に、桜町バスターミナル始発の空港特快（AP-1）のうち、10分後以降に発車する最も早い1便だけを表示します（時刻は桜町BT発）。駅前からの直通便の待ちが長いとき、一般路線バスで桜町バスターミナルへ行って乗り換えるための案内で、駅前→桜町バスターミナルのバスは同じ欄の「桜町バスターミナル」行で確認してください。AP-2・AP-3は駅前にも停まるため含めません。</p>
     <p><strong>降車不可：</strong>詳細で、乗車するバス停より後ろの降車できない停留所に表示します（乗車専用停留所など）。データに明記がある停留所のみ。</p>
     <p><strong>運賃：</strong>詳細の運賃は乗車するバス停からの大人運賃。GTFS便はGTFSの運賃データ、RTなし（時刻表（予定））の便は事業者の運賃表に基づき、確認できない区間は表示しません。サンライズ号は期間制運賃のため表示なし。</p>
+    <p><strong>デバッグモード：</strong>フッターのトグルで、12時間前の状態を便ごとに固定の疑似ランダム遅れで再現します。実在の遅れではありません。保存されず、ページを開くたびOFFです。</p>
     <h4>データについて</h4>
     <p><strong>データ提供：</strong>本ボードは、バスきたくまさんで公開されているオープンデータ（GTFS / GTFS-RT）を利用しています。このデータはクリエイティブ・コモンズ 表示 4.0 国際ライセンス（CC BY 4.0）の下に提供されており、本ボードでは発車案内として表示するためにデータを加工しています。（<a href="https://km.bus-vision.jp/kumamoto/view/opendataKuma.html" target="_blank" rel="noopener">オープンデータ</a>／<a href="https://creativecommons.org/licenses/by/4.0/" target="_blank" rel="noopener">CC BY 4.0</a>）</p>
     <p><strong>各事業者のホームページ：</strong><a href="https://www.kyusanko.co.jp/sankobus" target="_blank" rel="noopener">産交バス</a>／<a href="https://www.kumamotodentetsu.co.jp/bus" target="_blank" rel="noopener">熊本電鉄バス</a>／<a href="https://www.kuma-bus.co.jp" target="_blank" rel="noopener">熊本バス</a>／<a href="https://www.kumamoto-toshibus.co.jp" target="_blank" rel="noopener">熊本都市バス</a></p>
