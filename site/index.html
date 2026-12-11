@@ -171,14 +171,18 @@
   .crow .dest { font-size: 0.8125rem; line-height: 1.25rem; }
   @media (min-width: 640px) { .crow .dest { font-size: 0.875rem; } }
   @media (min-width: 1024px) { .crow .dest { font-size: 1rem; } }
+  /* 遅れ・位置表示は系統番号と同じ --route-fs。列幅は最長表示
+     「99分遅れ」(4.2em)+左右パディング0.5remが収まる幅にする */
   .status-col { flex: 0 0 auto; width: 3.375rem; display: flex; flex-direction: column; text-align: right; }
+  @media (min-width: 640px) { .status-col { width: 3.5rem; } }
+  @media (min-width: 1024px) { .status-col { width: 3.75rem; } }
   .status-line { height: 1.25rem; display: flex; align-items: center; justify-content: flex-end; gap: 0.25rem; }
   .rot-slot { display: inline-flex; align-items: center; justify-content: flex-end; min-height: 1rem; }
-  .c-delay { font-size: 0.625rem; font-weight: 700; line-height: 1rem; padding: 0 0.25rem; white-space: nowrap; display: inline-block; }
-  .c-pos { font-size: 0.625rem; font-weight: 700; line-height: 1rem; white-space: nowrap; }
-  .c-alert { display: inline-block; background: var(--alert); color: #fff; font-size: 0.625rem; font-weight: 900; line-height: 1rem; padding: 0 0.25rem; white-space: nowrap; }
-  .c-rt { display: inline-block; border: 1px solid var(--rt); color: var(--rt); font-size: 0.5625rem; font-weight: 700; line-height: 1rem; padding: 0 0.125rem; white-space: nowrap; }
-  @media (min-width: 640px) { .c-rt { font-size: 0.625rem; padding: 0 0.25rem; } }
+  .c-delay { font-size: var(--route-fs); font-weight: 700; line-height: 1rem; padding: 0 0.25rem; white-space: nowrap; display: inline-block; }
+  .c-pos { font-size: var(--route-fs); font-weight: 700; line-height: 1rem; white-space: nowrap; }
+  .c-alert { display: inline-block; background: var(--alert); color: #fff; font-size: var(--route-fs); font-weight: 900; line-height: 1rem; padding: 0 0.25rem; white-space: nowrap; }
+  .c-rt { display: inline-block; border: 1px solid var(--rt); color: var(--rt); font-size: var(--route-fs); font-weight: 700; line-height: 1rem; padding: 0 0.125rem; white-space: nowrap; }
+  @media (min-width: 640px) { .c-rt { padding: 0 0.25rem; } }
   .ctime-col { flex: 0 0 auto; width: 5rem; display: flex; flex-direction: column; gap: 0.125rem; }
   @media (min-width: 640px) { .ctime-col { width: 5.25rem; } }
   @media (min-width: 1024px) { .ctime-col { width: 6rem; } }
@@ -226,12 +230,12 @@
   @media (min-width: 420px) { .chunk-pf .num { font-size: 1.25rem; } }
   .chunk-pf .cap { font-size: 0.5rem; font-weight: 700; color: var(--dim); line-height: 1; margin-top: 0.125rem; }
   @media (min-width: 420px) { .chunk-pf .cap { font-size: 0.5625rem; } }
-  /* 遅れ・位置表示はまとめタブ(.status-col)と同じ文字サイズ・列幅 */
+  /* 遅れ・位置表示は系統番号と同じ --route-fs（まとめタブと共通）。
+     列幅は最長表示「99分遅れ」(4.2em)+左右パディング0.25remが収まる幅 */
   .chunk-status { flex: 0 0 auto; width: 3.25rem; height: 2.5rem; display: flex; align-items: center; justify-content: flex-end; }
   @media (min-width: 420px) { .chunk-status { width: 3.375rem; } }
-  .chunk-status .c-delay, .chunk-status .c-pos, .chunk-status .c-alert { font-size: 0.625rem; padding: 0 0.125rem; }
-  .chunk-status .c-rt { font-size: 0.5625rem; padding: 0 0.125rem; }
-  @media (min-width: 640px) { .chunk-status .c-rt { font-size: 0.625rem; } }
+  @media (min-width: 1024px) { .chunk-status { width: 3.5rem; } }
+  .chunk-status .c-delay, .chunk-status .c-pos, .chunk-status .c-alert, .chunk-status .c-rt { padding: 0 0.125rem; }
   .arr-stack { flex: 0 0 auto; width: 3rem; display: flex; flex-direction: column; text-align: right; }
   @media (min-width: 420px) { .arr-stack { width: 3.25rem; } }
   @media (min-width: 640px) { .arr-stack { width: 3.5rem; } }
