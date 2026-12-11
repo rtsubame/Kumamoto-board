@@ -103,12 +103,15 @@
   @media (min-width: 640px) { .time-line { height: 2rem; } }
   .time-line2 { height: 1.25rem; display: flex; align-items: center; justify-content: flex-end; gap: 0.125rem; }
   @media (min-width: 640px) { .time-line2 { height: 1.5rem; } }
-  .sched-time { font-size: 1.25rem; font-weight: 700; }
+  .sched-time { font-size: 1.25rem; font-weight: 700; line-height: 1; }
   @media (min-width: 640px) { .sched-time { font-size: 1.5rem; } }
-  .pred-time { font-size: 1rem; font-weight: 700; }
+  .pred-time { font-size: 1rem; font-weight: 700; line-height: 1; }
   @media (min-width: 640px) { .pred-time { font-size: 1.125rem; } }
-  .vlabel { writing-mode: vertical-rl; font-size: 0.5rem; font-weight: 700; line-height: 1; color: var(--dim); flex: 0 0 auto; }
-  @media (min-width: 1024px) { .vlabel { font-size: 0.625rem; } }
+  /* 縦ラベルは段の高さ(1.25rem)の箱に固定し、2文字の中心を段の中心(=時刻の中心)に合わせる。
+     PC幅で段ぴったりの0.625rem(2文字=1.25rem)にすると字面が段の上下端に張り付き、
+     定刻・予測のラベルが時刻とずれて見えるため、一段小さい0.5625remで上下に余白を持たせる */
+  .vlabel { writing-mode: vertical-rl; display: flex; align-items: center; justify-content: center; height: 1.25rem; font-size: 0.5rem; font-weight: 700; line-height: 1; color: var(--dim); flex: 0 0 auto; }
+  @media (min-width: 1024px) { .vlabel { font-size: 0.5625rem; } }
   .thin-strike { text-decoration-line: line-through; text-decoration-thickness: 1px; text-decoration-color: color-mix(in srgb, currentColor 45%, transparent); }
   .op-col { flex: 0 0 auto; width: 2rem; display: flex; flex-direction: column; gap: 0.125rem; align-items: flex-end; }
   @media (min-width: 640px) { .op-col { width: 2.25rem; } }
@@ -141,8 +144,8 @@
   @media (min-width: 420px) { .pf-rail .cap { font-size: 0.5625rem; } }
   .pf-rail .rest1 { font-size: 0.5625rem; color: var(--accent); font-weight: 700; margin-top: 0.25rem; }
   .pf-rows { flex: 1 1 auto; min-width: 0; }
-  .crow { display: flex; flex-wrap: nowrap; min-width: 0; align-items: center; gap: 0.25rem; padding: 0.25rem 0.5rem; border-bottom: 1px solid var(--border); cursor: pointer; }
-  @media (min-width: 640px) { .crow { gap: 0.375rem; padding: 0.25rem 0.75rem; } }
+  .crow { display: flex; flex-wrap: nowrap; min-width: 0; align-items: center; gap: 0.25rem; padding: 0.3125rem 0.5rem; border-bottom: 1px solid var(--border); cursor: pointer; }
+  @media (min-width: 640px) { .crow { gap: 0.375rem; padding: 0.3125rem 0.75rem; } }
   .crow.departed { opacity: 0.5; }
   .seg-chip { flex: 0 0 auto; display: flex; align-items: stretch; background: var(--surface-raised); }
   .seg-chip .seg { flex: 0 0 auto; padding: 0 0.25rem; font-size: 0.625rem; font-weight: 700; line-height: 1rem; color: var(--accent); white-space: nowrap; }
@@ -164,15 +167,15 @@
   @media (min-width: 1024px) { .ctime-col { width: 6rem; } }
   @media (min-width: 1280px) { .ctime-col { width: 6.5rem; } }
   .ctime-line { height: 1.25rem; display: flex; align-items: center; justify-content: flex-end; gap: 0.125rem; }
-  .ctime { font-size: 1rem; font-weight: 700; line-height: 1.25rem; }
+  .ctime { font-size: 1rem; font-weight: 700; line-height: 1; }
   @media (min-width: 640px) { .ctime { font-size: 1.125rem; } }
-  .ctime-pred { font-size: 1rem; font-weight: 700; line-height: 1.25rem; padding: 0 0.125rem; }
+  .ctime-pred { font-size: 1rem; font-weight: 700; line-height: 1; padding: 0 0.125rem; }
   @media (min-width: 640px) { .ctime-pred { font-size: 1.125rem; } }
   .summary-grid { display: flex; align-items: flex-start; gap: 2rem; }
   .summary-col { flex: 1 1 0; min-width: 0; }
   .group-end { color: var(--dim); font-size: 0.75rem; padding: 0.375rem 0.5rem; }
   @media (max-width: 419px) {
-    .crow { gap: 0.125rem; padding: 0.25rem; }
+    .crow { gap: 0.125rem; padding: 0.3125rem 0.25rem; }
     .status-col { width: 3.25rem; }
     .crow-time { width: 3.25rem; }
     .ctime, .ctime-pred { font-size: 0.9375rem; }
@@ -185,7 +188,8 @@
   @media (min-width: 640px) { .feat-group { padding: 0.1875rem 0.75rem; } }
   .feat-group h3 { font-size: 0.8125rem; font-weight: 900; line-height: 1.25rem; margin: 0.125rem 0; }
   @media (min-width: 420px) { .feat-group h3 { font-size: 0.875rem; } }
-  .chunk { display: flex; flex-wrap: nowrap; min-width: 0; align-items: center; gap: 0.1875rem; padding: 0.125rem 0; border-bottom: 1px solid var(--border); cursor: pointer; }
+  .chunk { display: flex; flex-wrap: nowrap; min-width: 0; align-items: center; gap: 0.1875rem; padding: 0.25rem 0.375rem; border-bottom: 1px solid var(--border); cursor: pointer; }
+  @media (min-width: 640px) { .chunk { padding: 0.3125rem 0.4375rem; } }
   .chunk:last-child { border-bottom: none; }
   .chunk.departed { opacity: 0.5; }
   /* のりば・系統チップは行先と同サイズ。チャンク全体はまとめ行より一回り小さくし、行先マーキーの幅を確保する */
@@ -212,7 +216,8 @@
   .arr-line.tall { height: 2.5rem; }
 
   /* ===== 転送チャンク ===== */
-  .tchunk { display: flex; flex-wrap: nowrap; min-width: 0; align-items: center; gap: 0.1875rem; padding: 0.125rem 0; border-bottom: 1px solid var(--border); cursor: pointer; }
+  .tchunk { display: flex; flex-wrap: nowrap; min-width: 0; align-items: center; gap: 0.1875rem; padding: 0.25rem 0.375rem; border-bottom: 1px solid var(--border); cursor: pointer; }
+  @media (min-width: 640px) { .tchunk { padding: 0.3125rem 0.4375rem; } }
   .tchunk .dest { font-size: 0.6875rem; line-height: 1.25rem; min-width: 0; }
   @media (min-width: 420px) { .tchunk .dest { font-size: 0.75rem; } }
   @media (min-width: 640px) { .tchunk .dest { font-size: 0.8125rem; } }
@@ -344,21 +349,27 @@
   .crow-time.single .ts-line, .chunk-time.single .ts-line { height: 2.5rem; }
   .row-time.single .ts-line { height: 3.125rem; }
   @media (min-width: 640px) { .row-time.single .ts-line { height: 3.625rem; } }
-  .tlabel { writing-mode: vertical-rl; font-size: 0.625rem; font-weight: 900; line-height: 1; color: var(--dim); flex: 0 0 auto; }
+  .tlabel { writing-mode: vertical-rl; display: flex; align-items: center; justify-content: center; height: 2.5rem; font-size: 0.625rem; font-weight: 900; line-height: 1; color: var(--dim); flex: 0 0 auto; }
   /* 発車時刻の数値と「到着」ラベルの間に隙間を確保する */
   .chunk .tlabel, .tchunk .tlabel { margin-left: 0.25rem; }
   @media (min-width: 640px) { .chunk .tlabel, .tchunk .tlabel { margin-left: 0.375rem; } }
   @media (max-width: 419px) {
-    .chunk { gap: 0.125rem; }
+    .feat-group { padding-left: 0.375rem; padding-right: 0.375rem; }
+    .chunk, .tchunk { gap: 0.125rem; padding: 0.25rem 0.3125rem; }
     .mini-chip { padding: 0 0.125rem; }
     .tlabel { font-size: 0.5625rem; }
     .chunk .tlabel, .tchunk .tlabel { margin-left: 0.1875rem; }
   }
   @media (max-width: 359px) {
     .mini-chip, .chunk .dest, .tchunk .dest, .tchunk .tokkai, .bt-chip { font-size: 0.625rem; }
+    .chunk, .tchunk { padding: 0.25rem; }
   }
 
-  /* ===== 次発・まもなく発車／発車済かも ===== */
+  /* ===== 次発・まもなく発車／発車済かも =====
+     黄枠は行の内側に描く(outline-offset:-3px)。枠が文字に重ならないよう、
+     枠が出る行(まとめ・全日・チャンク・乗り換え・詳細ヘッダー・凡例見本)は
+     すべて上下左右に枠幅(3px)以上のパディングを持たせてある。
+     パディングは常時固定なので、枠の有無・点滅で行の高さや文字位置は動かない */
   .next-frame { outline: 3px solid var(--emph); outline-offset: -3px; }
   .next-chip { flex: 0 0 auto; background: var(--emph); color: #000; font-size: 0.625rem; font-weight: 900; line-height: 1rem; padding: 0 0.25rem; white-space: nowrap; }
   .emph-soon, .emph-maybe { outline: 3px solid var(--emph); outline-offset: -3px; }
