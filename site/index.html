@@ -15,6 +15,11 @@
     --emph: #f5c518;
     --ontime: #7ca982; --alert: #d94835; --rt: #8ba3b8;
     --radius: 10px;
+    /* 系統番号・種別バッジの文字サイズ（全表面共通）。
+       チャンク系統チップの旧サイズ0.5625remと、行先同サイズ化後の
+       0.6875/0.75/0.8125/0.9375remの中間を幅段階ごとに採用。
+       バッジは系統番号より一段(0.0625rem)小さい */
+    --route-fs: 0.625rem; --badge-fs: 0.5625rem;
     --font-sans: "Zen Kaku Gothic New", "Hiragino Kaku Gothic ProN", "Noto Sans JP", system-ui, sans-serif;
   }
   html[data-theme="light"] {
@@ -30,6 +35,10 @@
   @media (min-width: 1024px) { html { font-size: 17px; } }
   @media (min-width: 1440px) { html { font-size: 18px; } }
   @media (min-width: 1920px) { html { font-size: 19px; } }
+  @media (min-width: 420px) { :root { --route-fs: 0.65625rem; --badge-fs: 0.59375rem; } }
+  @media (min-width: 640px) { :root { --route-fs: 0.6875rem; --badge-fs: 0.625rem; } }
+  @media (min-width: 1024px) { :root { --route-fs: 0.75rem; --badge-fs: 0.6875rem; } }
+  @media (max-width: 359px) { :root { --route-fs: 0.59375rem; --badge-fs: 0.5625rem; } }
   body { margin: 0; font-family: var(--font-sans); background: var(--bg); color: var(--text); }
   .tnum { font-variant-numeric: tabular-nums; }
   button { min-height: 2rem; font-family: inherit; cursor: pointer; }
@@ -76,17 +85,16 @@
   @media (min-width: 640px) { .line1 { height: 2rem; } }
   .line2 { height: 1.25rem; display: flex; align-items: center; gap: 0.25rem; }
   @media (min-width: 640px) { .line2 { height: 1.5rem; gap: 0.75rem; } }
-  .route-chip { flex: 0 0 auto; background: var(--surface-raised); color: var(--accent); padding: 0.125rem 0.375rem; font-size: 0.75rem; font-weight: 700; white-space: nowrap; }
+  .route-chip { flex: 0 0 auto; background: var(--surface-raised); color: var(--accent); padding: 0.125rem 0.375rem; font-size: var(--route-fs); font-weight: 700; white-space: nowrap; }
   .dest { font-weight: 700; flex: 1 1 0; min-width: 0; }
   .via { color: var(--dim); font-size: 0.75rem; flex: 1 1 0; min-width: 0; }
-  .badge-outline { flex: 0 0 auto; border: 1px solid var(--accent); color: var(--accent); padding: 0.125rem 0.5rem; font-size: 0.75rem; font-weight: 900; white-space: nowrap; }
-  .tokkai { flex: 0 0 auto; color: var(--accent); font-size: 0.75rem; font-weight: 900; white-space: nowrap; }
-  .cont-badge { flex: 0 0 auto; border: 1px solid var(--accent); color: var(--accent); padding: 0 0.375rem; font-size: 0.625rem; font-weight: 900; white-space: nowrap; }
+  .badge-outline { flex: 0 0 auto; border: 1px solid var(--accent); color: var(--accent); padding: 0.125rem 0.5rem; font-size: var(--badge-fs); font-weight: 900; white-space: nowrap; }
+  .tokkai { flex: 0 0 auto; color: var(--accent); font-size: var(--badge-fs); font-weight: 900; white-space: nowrap; }
+  .cont-badge { flex: 0 0 auto; border: 1px solid var(--accent); color: var(--accent); padding: 0 0.375rem; font-size: var(--badge-fs); font-weight: 900; white-space: nowrap; }
   /* 運賃2倍の深夜バス：通常の種別バッジより目立つ塗りつぶし */
-  .late-badge { flex: 0 0 auto; background: var(--emph); color: #000; border: 1px solid var(--emph); padding: 0.125rem 0.375rem; font-size: 0.625rem; font-weight: 900; line-height: 1rem; white-space: nowrap; }
-  .detail-head .late-badge { font-size: 0.75rem; }
+  .late-badge { flex: 0 0 auto; background: var(--emph); color: #000; border: 1px solid var(--emph); padding: 0.125rem 0.375rem; font-size: var(--badge-fs); font-weight: 900; line-height: 1rem; white-space: nowrap; }
   .seg-chip .seg.late { background: var(--emph); color: #000; }
-  .mini-chip.late { background: var(--emph); color: #000; }
+  .mini-chip.late { background: var(--emph); color: #000; font-size: var(--badge-fs); }
   .fare-late { color: var(--alert); font-weight: 900; }
   .origin-badge { color: var(--accent); font-weight: 900; font-size: 0.75rem; white-space: nowrap; }
   .pos-slot { flex: 0 0 auto; width: 3.25rem; text-align: right; font-size: 0.75rem; font-weight: 700; white-space: nowrap; overflow: hidden; }
@@ -149,9 +157,9 @@
   @media (min-width: 640px) { .crow { gap: 0.375rem; padding: 0.3125rem 0.75rem; } }
   .crow.departed { opacity: 0.5; }
   .seg-chip { flex: 0 0 auto; display: flex; align-items: stretch; background: var(--surface-raised); }
-  .seg-chip .seg { flex: 0 0 auto; padding: 0 0.25rem; font-size: 0.625rem; font-weight: 700; line-height: 1rem; color: var(--accent); white-space: nowrap; }
+  .seg-chip .seg { flex: 0 0 auto; padding: 0 0.25rem; font-size: var(--route-fs); font-weight: 700; line-height: 1rem; color: var(--accent); white-space: nowrap; }
   .seg-chip .seg + .seg { border-left: 1px solid var(--border); }
-  .seg-chip .seg.b { font-size: 0.5625rem; font-weight: 900; }
+  .seg-chip .seg.b { font-size: var(--badge-fs); font-weight: 900; }
   .crow .dest { font-size: 0.8125rem; line-height: 1.25rem; }
   @media (min-width: 640px) { .crow .dest { font-size: 0.875rem; } }
   @media (min-width: 1024px) { .crow .dest { font-size: 1rem; } }
@@ -193,12 +201,10 @@
   @media (min-width: 640px) { .chunk { padding: 0.3125rem 0.4375rem; } }
   .chunk:last-child { border-bottom: none; }
   .chunk.departed { opacity: 0.5; }
-  /* のりば・系統チップは行先と同サイズ。チャンク全体はまとめ行より一回り小さくし、行先マーキーの幅を確保する */
-  .mini-chip { flex: 0 0 auto; background: var(--surface-raised); color: var(--accent); padding: 0 0.1875rem; font-size: 0.6875rem; font-weight: 900; line-height: 1.25rem; white-space: nowrap; }
+  /* 系統チップは全表面共通の --route-fs（行先より小さめ）。
+     チャンク全体はまとめ行より一回り小さくし、行先マーキーの幅を確保する */
+  .mini-chip { flex: 0 0 auto; background: var(--surface-raised); color: var(--accent); padding: 0 0.1875rem; font-size: var(--route-fs); font-weight: 900; line-height: 1.25rem; white-space: nowrap; }
   .mini-chip.route { font-weight: 700; }
-  @media (min-width: 420px) { .mini-chip { font-size: 0.75rem; } }
-  @media (min-width: 640px) { .mini-chip { font-size: 0.8125rem; } }
-  @media (min-width: 1024px) { .mini-chip { font-size: 0.9375rem; } }
   .chunk .dest { font-size: 0.6875rem; line-height: 1.25rem; min-width: 0; }
   @media (min-width: 420px) { .chunk .dest { font-size: 0.75rem; } }
   @media (min-width: 640px) { .chunk .dest { font-size: 0.8125rem; } }
@@ -234,18 +240,11 @@
   @media (min-width: 420px) { .tchunk .dest { font-size: 0.75rem; } }
   @media (min-width: 640px) { .tchunk .dest { font-size: 0.8125rem; } }
   @media (min-width: 1024px) { .tchunk .dest { font-size: 0.9375rem; } }
-  .tchunk .tokkai { font-size: 0.6875rem; }
-  @media (min-width: 420px) { .tchunk .tokkai { font-size: 0.75rem; } }
-  @media (min-width: 640px) { .tchunk .tokkai { font-size: 0.8125rem; } }
-  @media (min-width: 1024px) { .tchunk .tokkai { font-size: 0.9375rem; } }
   @media (max-width: 419px) {
     .tchunk { gap: 0.125rem; }
     .tchunk .bt-chip { padding: 0 0.125rem; }
   }
-  .bt-chip { flex: 0 0 auto; border: 1px solid var(--accent); color: var(--accent); padding: 0 0.1875rem; font-size: 0.6875rem; font-weight: 900; line-height: 1.25rem; white-space: nowrap; }
-  @media (min-width: 420px) { .bt-chip { font-size: 0.75rem; } }
-  @media (min-width: 640px) { .bt-chip { font-size: 0.8125rem; } }
-  @media (min-width: 1024px) { .bt-chip { font-size: 0.9375rem; } }
+  .bt-chip { flex: 0 0 auto; border: 1px solid var(--accent); color: var(--accent); padding: 0 0.1875rem; font-size: var(--badge-fs); font-weight: 900; line-height: 1.25rem; white-space: nowrap; }
 
   /* ===== 運行情報 ===== */
   #alerts { margin-top: 1.125rem; }
@@ -372,7 +371,7 @@
     .chunk .tlabel, .tchunk .tlabel { margin-left: 0.1875rem; }
   }
   @media (max-width: 359px) {
-    .mini-chip, .chunk .dest, .tchunk .dest, .tchunk .tokkai, .bt-chip { font-size: 0.625rem; }
+    .chunk .dest, .tchunk .dest { font-size: 0.625rem; }
     .chunk, .tchunk { padding: 0.25rem 0.1875rem; gap: 0.0625rem; }
     .chunk-pf { width: 2rem; }
     .chunk-status { width: 3rem; }
