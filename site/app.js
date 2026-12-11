@@ -274,6 +274,7 @@ function enrichDeparture(dep, ctx) {
     schedUnix, schedTime: fmtTime(dep.depSec),
     originUnix: dayStart + trip.origin,
     badge: (trip.badge && trip.badge[dep.stopId]) || null,
+    lateNight: !!trip.lateNight, // 運賃2倍の深夜バス
     via: (trip.via && trip.via[dep.stopId]) || [],
     reference: !!trip.ref,
     tokkai: trip.raw === "AP-1",
@@ -1460,6 +1461,8 @@ if (typeof document !== "undefined") {
     if (dep.tokhai) segs.push(`<span class="seg b">特快</span>`);
     const cb = compactBadge(dep.badge);
     if (cb) segs.push(`<span class="seg b">${escapeHtml(cb)}</span>`);
+    // 運賃2倍の深夜バス（狭幅表面では短縮表記、凡例で「運賃2倍」と明記）
+    if (dep.lateNight) segs.push(`<span class="seg b late">深夜2倍</span>`);
     return segs.length ? `<span class="seg-chip">${segs.join("")}</span>` : "";
   }
 
@@ -1501,7 +1504,7 @@ if (typeof document !== "undefined") {
       watermarkHtml(dep) +
       (showPole ? `<span class="pole-badge"><span class="num tnum">${escapeHtml(dep.platform)}</span><span class="cap">番のりば</span></span>` : "") +
       `<div class="main-col">` +
-        `<div class="line1">${dep.route ? `<span class="route-chip">${escapeHtml(dep.route)}</span>` : ""}${dep.tokhai ? `<span class="tokkai">特快</span>` : ""}${marquee(dep.dest, "dest")}${options.isNext ? `<span class="next-chip">次発</span>` : ""}</div>` +
+        `<div class="line1">${dep.route ? `<span class="route-chip">${escapeHtml(dep.route)}</span>` : ""}${dep.tokhai ? `<span class="tokkai">特快</span>` : ""}${dep.lateNight ? `<span class="late-badge">深夜・運賃2倍</span>` : ""}${marquee(dep.dest, "dest")}${options.isNext ? `<span class="next-chip">次発</span>` : ""}</div>` +
         `<div class="line2">${line2Left}${line2Marquee ? "" : `<span style="flex:1 1 auto"></span>`}<span class="pos-slot">${posSlot}</span><span class="delay-slot">${delaySlot}</span></div>` +
       `</div>` +
       timeStackHtml(dep, dayStart, "row-time") +
@@ -1554,6 +1557,7 @@ if (typeof document !== "undefined") {
     return `<div class="${cls}" data-dep="${escapeHtml(depKeyOf(dep))}">` +
       `<span class="mini-chip">${escapeHtml(dep.platform)}番</span>` +
       (dep.route ? `<span class="mini-chip route">${escapeHtml(dep.route)}</span>` : "") +
+      (dep.lateNight ? `<span class="mini-chip late">深夜2倍</span>` : "") +
       (dep.continuation && !posSaysPrevLoop ? `<span class="cont-badge">連続運行</span>` : "") +
       marquee(dep.dest, "dest") +
       `<span class="chunk-status">${rotSlotHtml(dep)}</span>` +
@@ -1884,7 +1888,7 @@ if (typeof document !== "undefined") {
       (det.tokhai ? `<span class="tokkai">特快</span>` : "") +
       `<span class="dest">${escapeHtml(det.headsign)}</span>` + opChip(dep.op, false) +
       `<button id="detail-close" type="button">閉じる</button></div>` +
-      `<div class="l2"><span>${escapeHtml(det.stopName)}</span>` +
+      `<div class="l2">${dep.lateNight ? `<span class="late-badge">深夜・運賃2倍</span>` : ""}<span>${escapeHtml(det.stopName)}</span>` +
       `<span style="display:inline-flex;align-items:center;gap:0.125rem">${mainTimeInline(dep, dayStart)}</span><span>発</span>` +
       (det.reference ? `<span class="rt-badge" style="padding:0.125rem 0.5rem">時刻表（予定）</span>` : delayBadgeHtml(dep, nowUnix, dayStart)) +
       (det.vehicleLabel ? `<span>車両 ${escapeHtml(det.vehicleLabel)}</span>` : "") +
@@ -1922,7 +1926,7 @@ if (typeof document !== "undefined") {
       const schedTxt = row.schedSec === null || row.schedSec === undefined ? "時刻なし" : fmtTime(row.schedSec);
       const depLabel = row.arrivalSchedSec !== undefined && row.arrivalSchedSec !== null ? "発 " : "";
       times += `<div class="dstop-times"><strong class="tnum">${depLabel}${schedTxt}</strong>${predText(row, dayStart)}` +
-        (row.fare !== null && row.fare !== undefined ? `<span class="fare">¥${Number(row.fare).toLocaleString("ja-JP")}</span>` : "") +
+        (row.fare !== null && row.fare !== undefined ? `<span class="fare">¥${Number(row.fare).toLocaleString("ja-JP")}${dep.lateNight ? `<span class="fare-late">（深夜2倍）</span>` : ""}</span>` : "") +
         `</div>`;
       html += `<div class="dstop${row.passed && !row.isBoarding ? " passed" : ""}"><div class="rail"><span class="${dotCls}"></span><span class="rail-line"></span></div>` +
         `<div class="dstop-body"><div class="dstop-name${row.isBoarding || row.isTerminus ? " strong" : ""}">${escapeHtml(row.name)}${badges.join("")}</div>${times}</div></div>`;
