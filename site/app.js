@@ -1268,6 +1268,17 @@ if (typeof document !== "undefined") {
   }
 
   const $ = (id) => document.getElementById(id);
+  // 取得時刻の表示は端末のタイムゾーンによらず常にJSTで出す
+  // （ヘッダーの時計と揃える。ローカルTZ任せだとUTC環境で9時間ずれる）。
+  function fmtJstMonthDayTime(ms) {
+    const parts = new Intl.DateTimeFormat("ja-JP", {
+      timeZone: "Asia/Tokyo", month: "numeric", day: "numeric",
+      hour: "2-digit", minute: "2-digit", hour12: false,
+    }).formatToParts(new Date(ms));
+    const p = {};
+    for (const part of parts) p[part.type] = part.value;
+    return `${p.month}/${p.day} ${p.hour}:${p.minute}`;
+  }
   function escapeHtml(s) {
     return String(s).replace(/[&<>\"']/g, (c) => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;" }[c]));
   }
@@ -1685,14 +1696,13 @@ if (typeof document !== "undefined") {
 
     $("clock").textContent = new Date(nowUnix * 1000).toLocaleTimeString("ja-JP",
       { hour: "2-digit", minute: "2-digit", timeZone: "Asia/Tokyo" });
-    const fetched = rtFetchedAtMs ? new Date(rtFetchedAtMs) : null;
     $("status").textContent = debugMode
       ? "デバッグモード（12時間前を再現中）"
-      : fetched
-        ? `${fetched.getMonth() + 1}/${fetched.getDate()} ${fetched.toLocaleTimeString("ja-JP", { hour: "2-digit", minute: "2-digit" })}時点・${anyRt ? "RTあり" : "時刻表のみ"}`
+      : rtFetchedAtMs
+        ? `${fmtJstMonthDayTime(rtFetchedAtMs)}時点・${anyRt ? "RTあり" : "時刻表のみ"}`
         : "時刻表のみ";
     $("stale").innerHTML = !debugMode && rtFetchedAtMs && Date.now() - rtFetchedAtMs > 10 * 60 * 1000
-      ? `<div class="stale">情報が古くなっています（最終取得 ${new Date(rtFetchedAtMs).toLocaleString("ja-JP")}）。「更新」で最新情報を取得できます。</div>`
+      ? `<div class="stale">情報が古くなっています（最終取得 ${new Date(rtFetchedAtMs).toLocaleString("ja-JP", { timeZone: "Asia/Tokyo" })}）。「更新」で最新情報を取得できます。</div>`
       : "";
     $("caution").innerHTML = DATA.referenceCaution
       ? `<div class="caution">${escapeHtml(DATA.referenceCaution)}</div>` : "";
@@ -1865,7 +1875,7 @@ if (typeof document !== "undefined") {
     const fetchedTxt = debugMode
       ? "デバッグモード（12時間前を再現）"
       : rtFetchedAtMs
-        ? `${new Date(rtFetchedAtMs).getMonth() + 1}/${new Date(rtFetchedAtMs).getDate()} ${new Date(rtFetchedAtMs).toLocaleTimeString("ja-JP", { hour: "2-digit", minute: "2-digit" })}時点の情報`
+        ? `${fmtJstMonthDayTime(rtFetchedAtMs)}時点の情報`
         : "";
     let html = `<div class="detail-head${emphClass(dep, nowUnix)}${dep.reference ? " ref-row" : ""}">` +
       watermarkHtml(dep) +
