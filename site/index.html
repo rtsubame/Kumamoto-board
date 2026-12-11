@@ -36,7 +36,7 @@
   .wrap { max-width: 48rem; margin: 0 auto; }
   @media (min-width: 1024px) { .wrap { max-width: 72rem; } }
   @media (min-width: 1280px) { .wrap { max-width: 80rem; } }
-  @media (min-width: 1700px) { .wrap { max-width: 100rem; } }
+  @media (min-width: 1700px) { .wrap { max-width: 96rem; } }
 
   header { position: sticky; top: 0; background: var(--bg); border-bottom: 1px solid var(--border); z-index: 20; }
   .head-in { padding: 0.375rem 0.75rem 0.5rem; }
@@ -83,10 +83,10 @@
   .tokkai { flex: 0 0 auto; color: var(--accent); font-size: 0.75rem; font-weight: 900; white-space: nowrap; }
   .cont-badge { flex: 0 0 auto; border: 1px solid var(--accent); color: var(--accent); padding: 0 0.375rem; font-size: 0.625rem; font-weight: 900; white-space: nowrap; }
   /* 運賃2倍の深夜バス：通常の種別バッジより目立つ塗りつぶし */
-  .late-badge { flex: 0 0 auto; background: var(--alert); color: #fff; border: 1px solid var(--alert); padding: 0.125rem 0.375rem; font-size: 0.625rem; font-weight: 900; line-height: 1rem; white-space: nowrap; }
+  .late-badge { flex: 0 0 auto; background: var(--emph); color: #000; border: 1px solid var(--emph); padding: 0.125rem 0.375rem; font-size: 0.625rem; font-weight: 900; line-height: 1rem; white-space: nowrap; }
   .detail-head .late-badge { font-size: 0.75rem; }
-  .seg-chip .seg.late { background: var(--alert); color: #fff; }
-  .mini-chip.late { background: var(--alert); color: #fff; }
+  .seg-chip .seg.late { background: var(--emph); color: #000; }
+  .mini-chip.late { background: var(--emph); color: #000; }
   .fare-late { color: var(--alert); font-weight: 900; }
   .origin-badge { color: var(--accent); font-weight: 900; font-size: 0.75rem; white-space: nowrap; }
   .pos-slot { flex: 0 0 auto; width: 3.25rem; text-align: right; font-size: 0.75rem; font-weight: 700; white-space: nowrap; overflow: hidden; }
@@ -169,7 +169,6 @@
   .ctime-pred { font-size: 1rem; font-weight: 700; line-height: 1.25rem; padding: 0 0.125rem; }
   @media (min-width: 640px) { .ctime-pred { font-size: 1.125rem; } }
   .summary-grid { display: flex; align-items: flex-start; gap: 2rem; }
-  @media (min-width: 1800px) { .summary-grid { gap: 1.5rem; } }
   .summary-col { flex: 1 1 0; min-width: 0; }
   .group-end { color: var(--dim); font-size: 0.75rem; padding: 0.375rem 0.5rem; }
   @media (max-width: 419px) {
@@ -224,8 +223,8 @@
   #detail-overlay.open { display: block; }
   .detail-panel { background: var(--bg); max-width: 48rem; margin: 0 auto; min-height: 100%; }
   @media (min-width: 640px) { .detail-panel { margin: 1rem auto; border: 1px solid var(--border); min-height: 0; } }
-  @media (min-width: 1024px) { .detail-panel { max-width: 64rem; } }
-  @media (min-width: 1280px) { .detail-panel { max-width: 80rem; } }
+  @media (min-width: 1024px) { .detail-panel { max-width: 56rem; } }
+  @media (min-width: 1280px) { .detail-panel { max-width: 64rem; } }
   .detail-head { padding: 0.625rem 0.75rem; border-bottom: 1px solid var(--border); }
   .detail-head .l1 { display: flex; align-items: center; gap: 0.5rem; }
   .detail-head .dest { font-size: 1rem; font-weight: 900; }
@@ -517,7 +516,7 @@
         <div class="legend-desc">
           <p>左から、のりば、系統、種別・経由の強調表示、主な行先でののりば・系統、特快、連続運行、運行会社です。</p>
           <p><strong>種別・経由の強調表示：</strong>都市間バスと空港リムジンは経由地を表示せず、該当便のみ種別・経由（特快、スーパーノンストップ、植木IC経由、各停、ノンストップ、大野インター経由、リゾラテラス経由など）を強調表示します。他路線の経由地は、幅に収まらない場合に枠内でスクロール表示します。</p>
-          <p><strong>深夜バス：</strong>赤いバッジが付いた便は深夜バスで、運賃が通常の2倍です。停車バス停詳細では各停留所の運賃にも「（運賃2倍）」と付けます。</p>
+          <p><strong>深夜バス：</strong>黄色いバッジが付いた便は深夜バスで、運賃が通常の2倍です。停車バス停詳細では各停留所の運賃にも「（運賃2倍）」と付けます。</p>
         </div>
       </div>
       <details class="legend-details" id="legend-continuation-wrap">
