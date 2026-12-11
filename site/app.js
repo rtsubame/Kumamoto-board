@@ -1774,8 +1774,8 @@ if (typeof document !== "undefined") {
   }
 
   function summaryColumnCount() {
-    if (window.matchMedia("(min-width: 1800px)").matches) return 3;
-    if (window.matchMedia("(min-width: 1152px)").matches) return 2;
+    if (window.matchMedia("(min-width: 1700px)").matches) return 3;
+    if (window.matchMedia("(min-width: 1024px)").matches) return 2;
     return 1;
   }
   let lastSummaryColumns = null;
