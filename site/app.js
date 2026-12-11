@@ -41,7 +41,7 @@ const FEATURED_DESTINATIONS = {
   ],
 };
 const INTERCITY_OR_LIMO = new Set([
-  "ひのくに号", "やまびこ号", "九州横断特急", "たかちほ号",
+  "ひのくに号", "やまびこ号", "九州横断バス", "たかちほ号",
   "あまくさ号", "たかもり号", "空港リムジン",
 ]);
 
@@ -1404,6 +1404,7 @@ if (typeof document !== "undefined") {
     const schedCls = dep.cancelled || showActual || (pred && pred.delay > 0) ? "thin-strike" : "";
     const schedStyle = dep.cancelled ? ' style="color:var(--dim)"' : "";
     let line2;
+    const hasLine2 = showActual || !!pred;
     if (showActual) {
       line2 = `<div class="ts-line2"><span class="vlabel">実績</span><span class="ts-pred tnum">${fmtDayTime(dep.actualUnix, dayStart)}</span></div>`;
     } else if (pred) {
@@ -1411,7 +1412,7 @@ if (typeof document !== "undefined") {
     } else {
       line2 = `<div class="ts-line2"></div>`;
     }
-    return `<div class="time-stack ${variant}"><div class="ts-line"><span class="vlabel">定刻</span><span class="ts-sched tnum ${schedCls}"${schedStyle}>${dep.schedTime}</span></div>${line2}</div>`;
+    return `<div class="time-stack ${variant}${hasLine2 ? "" : " single"}"><div class="ts-line"><span class="vlabel">定刻</span><span class="ts-sched tnum ${schedCls}"${schedStyle}>${dep.schedTime}</span></div>${line2}</div>`;
   }
   // 1行表示（乗り換え・詳細ヘッダー。矢印あり）
   function mainTimeInline(dep, dayStart) {
@@ -1536,8 +1537,6 @@ if (typeof document !== "undefined") {
     let dim = isDimmedDeparture(dep, nowUnix);
     if (emph) dim = false;
     const cls = "chunk" + (dim ? " departed" : "") + emph;
-    const disp = delayDisplay(dep, nowUnix, dayStart);
-    const notStarted = disp && disp.kind === "notStarted";
     const arrSched = fmtDayTime(entry.arrUnix, dayStart);
     const hasArrPred = entry.arrPredUnix !== null && entry.arrPredUnix !== undefined;
     const arrPred = hasArrPred ? fmtDayTime(entry.arrPredUnix, dayStart) : null;
@@ -1545,7 +1544,7 @@ if (typeof document !== "undefined") {
       ? displayedDiffMin(entry.arrPredUnix, entry.arrUnix, dayStart) : null;
     const arrSchedCls = arrDelay !== null && arrDelay > 0 ? "tnum thin-strike" : "tnum";
     const arrPredCls = arrDelay === 0 ? "tnum pred-ontime" : "tnum";
-    const arrStack = notStarted && !hasArrPred
+    const arrStack = !hasArrPred
       ? `<div class="arr-stack"><div class="arr-line tall"><span class="vlabel">定刻</span><span class="tnum">${arrSched}</span></div></div>`
       : `<div class="arr-stack"><div class="arr-line"><span class="vlabel">定刻</span><span class="${arrSchedCls}">${arrSched}</span></div>` +
         (hasArrPred
@@ -1570,12 +1569,11 @@ if (typeof document !== "undefined") {
     const arrSched = fmtDayTime(entry.arrUnix, dayStart);
     // 桜町BT始発の未来便なので発車・到着とも定刻のみ表示。
     // 他の主な行先チャンクと同一の固定列・縦ラベル・文字サイズで揃える。
-    const depStack = `<div class="time-stack chunk-time">` +
+    const depStack = `<div class="time-stack chunk-time single">` +
       `<div class="ts-line"><span class="vlabel">定刻</span><span class="ts-sched tnum">${dep.schedTime}</span></div>` +
       `<div class="ts-line2"></div></div>`;
     const arrStack = `<div class="arr-stack">` +
-      `<div class="arr-line"><span class="vlabel">定刻</span><span class="tnum">${arrSched}</span></div>` +
-      `<div class="arr-line"></div></div>`;
+      `<div class="arr-line tall"><span class="vlabel">定刻</span><span class="tnum">${arrSched}</span></div></div>`;
     return `<div class="tchunk${emphClass(dep, nowUnix)}" data-dep="${escapeHtml(depKeyOf(dep))}">` +
       `<span class="bt-chip">桜町BT発</span>` +
       (dep.route ? `<span class="mini-chip route">${escapeHtml(dep.route)}</span>` : "") +
