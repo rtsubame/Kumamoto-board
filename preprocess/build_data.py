@@ -53,6 +53,7 @@
       "nd": [stop_sequence, ...]   # 降車不可（drop_off_type=1）のseq。無ければ省略
       "via": {"<乗車ポールstop_id>": ["経由地", ...]}  # 乗車停留所〜行先間に絞った経由地。無ければ省略
       "badge": {"<乗車ポールstop_id>": "種別バッジ"}    # 無ければ省略
+      "lateNight": true   # 運賃2倍の深夜バス（route_long_nameに「深夜」を含む便のみ）
     },
     {  # 参考行（都市間高速バス）。seq は乗車ポールの1件のみで、詳細は ref に持つ
       "id": "ref-<idKey>-<YYYYMMDD>-<HHMM>", "op": "<解決済み事業者キー>",
@@ -395,6 +396,15 @@ def compute_via(route_long, headsign, stop_names_seq, boarding_idx, anchor):
             seen.add(p)
             out.append(p)
     return out
+
+
+def is_late_night_route(route_long):
+    """運賃2倍の深夜バス判定。GTFSのroute_long_nameに「深夜」を含む路線
+    （例:「L6-3：桜町バスターミナル→健軍～深夜→木山」
+    「C1-2：深夜バス　桜町バスターミナル→…」「M2-1：◆深夜◆桜町…」）。
+    fare_rulesの運賃が通常便の2倍であることを実データで確認済み
+    （2026-12-11、産交5・電鉄3・熊本バス1ルート、全区間ほぼ全て比率2.0）。"""
+    return "深夜" in (route_long or "")
 
 
 def service_badge_gtfs(route_long, headsign, stop_names_after, operator_name):
@@ -838,6 +848,8 @@ def main():
                 "origin": built[0][2],
                 "seq": built,
             }
+            if is_late_night_route(route_long.get(trow["route_id"], "")):
+                trip_obj["lateNight"] = True
             if arr_diff:
                 trip_obj["arr"] = arr_diff
             if no_pickup:
