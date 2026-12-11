@@ -837,6 +837,15 @@ function isHeldUnknown(dep, nowUnix) {
   if (!st || st.kind !== "unknown") return false;
   return nowUnix <= unknownHoldDeadline(dep);
 }
+// 行全体の薄字（departedクラス）判定。全表面共通。
+// 位置不明便は乗車停留所の定刻を過ぎてから薄字にする（定刻前は通常表示。
+// 始発地を過ぎて位置不明になっただけでは暗くしない）。
+// 発車済み便は従来どおり薄字（運休・通過を除く）。
+function isDimmedDeparture(dep, nowUnix) {
+  if (dep.cancelled || dep.skipped) return false;
+  if (dep.departed) return true;
+  return isHeldUnknown(dep, nowUnix) && nowUnix > dep.schedUnix;
+}
 function stripPrevLoopPrefix(position) {
   if (position === "前の周回が到着") return "到着";
   return position.replace(/^前の周回\s+/, "");
@@ -1216,7 +1225,7 @@ if (typeof module !== "undefined" && module.exports) {
     buildDepartures, buildBoard, buildFeatured, buildTransfers, buildDetail,
     enrichDeparture, accumulateObservations, loadObservations,
     delayState, delayDisplay, departurePredicted, delayTier, delayLabel,
-    measuredLabel, isHeldUnknown, isDepartedAt, emphasisState,
+    measuredLabel, isHeldUnknown, isDimmedDeparture, isDepartedAt, emphasisState,
     pickSummary, pickFeatured, featuredEligible,
     measuredDelayMinutes, positionFor, compactPositionLabel,
     compactPositionText, debugDelayMinutes, nextMinuteBoundary, splitIntoColumns,
@@ -1446,9 +1455,8 @@ if (typeof document !== "undefined") {
   // --- 全日行 ---
   function rowHtml(dep, showPole, nowUnix, dayStart, opts) {
     const options = opts || {};
-    const held = isHeldUnknown(dep, nowUnix);
     const emph = emphClass(dep, nowUnix);
-    let dim = held || (dep.departed && !dep.cancelled && !dep.skipped);
+    let dim = isDimmedDeparture(dep, nowUnix);
     if (emph) dim = false;
     const cls = "row" + (dim ? " departed" : "") + emph +
       (options.isNext && !emph ? " next-frame" : "") +
@@ -1492,9 +1500,8 @@ if (typeof document !== "undefined") {
 
   // --- まとめ行 ---
   function compactRowHtml(dep, nowUnix, dayStart) {
-    const held = isHeldUnknown(dep, nowUnix);
     const emph = emphClass(dep, nowUnix);
-    let dim = held || (dep.departed && !dep.cancelled && !dep.skipped);
+    let dim = isDimmedDeparture(dep, nowUnix);
     if (emph) dim = false;
     const cls = "crow" + (dim ? " departed" : "") + emph + (dep.reference ? " ref-row" : "");
     return `<div class="${cls}" data-dep="${escapeHtml(depKeyOf(dep))}">` +
@@ -1511,9 +1518,8 @@ if (typeof document !== "undefined") {
   // --- 主な行先チャンク ---
   function chunkHtml(entry, nowUnix, dayStart) {
     const dep = entry.dep;
-    const held = isHeldUnknown(dep, nowUnix);
     const emph = emphClass(dep, nowUnix);
-    let dim = held || (dep.departed && !dep.cancelled && !dep.skipped);
+    let dim = isDimmedDeparture(dep, nowUnix);
     if (emph) dim = false;
     const cls = "chunk" + (dim ? " departed" : "") + emph;
     const disp = delayDisplay(dep, nowUnix, dayStart);
