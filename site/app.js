@@ -1772,8 +1772,11 @@ if (typeof document !== "undefined") {
   }
 
   function summaryColumnCount() {
-    if (window.matchMedia("(min-width: 1700px)").matches) return 3;
-    if (window.matchMedia("(min-width: 1024px)").matches) return 2;
+    // 2列化は1280pxから、3列化は1920pxから。それ未満で複数列にすると
+    // 主な行先チャンクの行先マーキーが狭くなりすぎるため1列表示にする
+    // （1列の幅帯はCSS側でフォント大きめ版＋最大幅52rem）
+    if (window.matchMedia("(min-width: 1920px)").matches) return 3;
+    if (window.matchMedia("(min-width: 1280px)").matches) return 2;
     return 1;
   }
   let lastSummaryColumns = null;
