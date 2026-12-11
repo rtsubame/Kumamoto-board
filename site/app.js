@@ -1554,7 +1554,7 @@ if (typeof document !== "undefined") {
     const posSaysPrevLoop = dep.position &&
       (dep.position.startsWith("前の周回") || dep.position === "到着");
     return `<div class="${cls}" data-dep="${escapeHtml(depKeyOf(dep))}">` +
-      `<span class="mini-chip">${escapeHtml(dep.platform)}番</span>` +
+      `<span class="chunk-pf"><span class="num tnum">${escapeHtml(dep.platform)}</span><span class="cap">番のりば</span></span>` +
       (dep.route ? `<span class="mini-chip route">${escapeHtml(dep.route)}</span>` : "") +
       (dep.lateNight ? `<span class="mini-chip late">深夜バス</span>` : "") +
       (dep.continuation && !posSaysPrevLoop ? `<span class="cont-badge">連続運行</span>` : "") +
