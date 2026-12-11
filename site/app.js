@@ -1361,7 +1361,7 @@ if (typeof document !== "undefined") {
   function positionHtml(dep) {
     const t = compactPositionText(dep);
     if (!t) return null;
-    if (t === "始発") return `<span class="origin-badge" style="font-size:0.625rem;line-height:1rem">始発</span>`;
+    if (t === "始発") return `<span class="origin-badge" style="font-size:var(--route-fs);line-height:1rem">始発</span>`;
     return `<span class="c-pos">${escapeHtml(t)}</span>`;
   }
   function rotSlotHtml(dep) {
