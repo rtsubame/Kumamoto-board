@@ -262,7 +262,7 @@ def display_route(raw_code, long_name, dest_name, boarding_parent):
     if "延岡" in (long_name or "") and ("高千穂" in (long_name or "") or "高森" in (long_name or "")):
         return "たかちほ号"
     if "別府" in (long_name or "") or "由布院" in (long_name or ""):
-        return "九州横断特急"
+        return "九州横断バス"
     if (code == "特急" or "特急" in (long_name or "")) and ("大分" in (long_name or "") or "大分" in dest):
         return "やまびこ号"
     # コードを持たない路線（route_long_nameが経路文字列そのもの）は無表示
