@@ -813,7 +813,7 @@ def main():
             arr_diff = {}
             no_pickup = []
             no_dropoff = []
-            for r in entries:
+            for ei, r in enumerate(entries):
                 sid = r["stop_id"]
                 stop_names[sid] = stops.get(sid, stop_names.get(sid, ""))
                 sq = int(r["stop_sequence"])
@@ -829,8 +829,11 @@ def main():
                 parent = sid.split("_")[0]
                 if parent in TARGET_PARENTS:
                     anchor_stop_ids.add(sid)
+                    # のりば一覧は乗車可能な発車便のあるのりばのみ
+                    # （最終停車・乗車不可のみの降車専用のりばは載せない）
                     pc = sid.rsplit("_", 1)[-1]
-                    if pc.isdigit():
+                    if (pc.isdigit() and ei < len(entries) - 1
+                            and r.get("pickup_type") != "1"):
                         platforms[parent].add(pc)
             dest_name = stops.get(entries[-1]["stop_id"], "") or trow.get("trip_headsign", "")
             raw = route_code.get(trow["route_id"], "")
@@ -913,6 +916,13 @@ def main():
     # --- 参考行（都市間高速バス） ---
     ref_trips, caution = build_reference_trips(target)
     all_trips.extend(ref_trips)
+    # 参考行のみで使われる乗車可能なのりばが一覧から消えないようにする
+    for t in ref_trips:
+        for e in t["seq"]:
+            parent = e[0].split("_")[0]
+            pc = e[0].rsplit("_", 1)[-1]
+            if parent in TARGET_PARENTS and pc.isdigit():
+                platforms[parent].add(pc)
     stats["reference"] = {"trips": len(ref_trips), "caution": bool(caution)}
     print(f"reference: trips={len(ref_trips)} caution={bool(caution)}", file=sys.stderr)
 
