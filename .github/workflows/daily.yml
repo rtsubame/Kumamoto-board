@@ -35,6 +35,13 @@ jobs:
       - name: 静的データを前処理する
         run: python preprocess/build_data.py --out site/data.json --download
 
+      - name: 実績蓄積 Worker をデプロイ
+        uses: cloudflare/wrangler-action@v3
+        with:
+          apiToken: ${{ secrets.CLOUDFLARE_API_TOKEN }}
+          accountId: ${{ secrets.CLOUDFLARE_ACCOUNT_ID }}
+          command: deploy --config actuals-worker/wrangler.toml
+
       # 4. site/ 一式を Cloudflare Pages（プロジェクト名: kumamoto-board）へ
       #    デプロイする。
       #
