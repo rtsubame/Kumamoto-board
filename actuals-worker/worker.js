@@ -748,8 +748,11 @@ function shouldStopObserving(obs, state, nowUnix) {
 // キャッシュ無効化が必須: 2026-12-13、キャッシュ制御なしの fetch が
 // Cloudflare 側のサブリクエストキャッシュに残った古い .bin 応答に
 // 固定され、蓄積が約06:24のスナップショットを観測し続けた。
-// cf.cacheTtl=0 でエッジキャッシュを使わず、毎回上流へ取りに行く
-// （観測は1分間隔・8フィードなので上流負担は小さい）。
+// cf.cacheTtl=0 だけでは DO 所在コロのキャッシュを回避できず、
+// 凍結が続いた（2026-12-13 07:33 実測: 全8フィードが06:25固定）。
+// そのため URL に観測時刻のクエリを付けてキャッシュキーを毎回変える
+// （上流 Apache はクエリを無視する。観測は1分間隔・8フィードなので
+// 上流負担は小さい）。
 // あわせて FeedHeader.timestamp で鮮度を判定し、古い応答は
 // tuStale/vpStale として蓄積から外す（feedHealthOf で可視化）。
 async function fetchFeeds(nowUnix) {
@@ -760,7 +763,7 @@ async function fetchFeeds(nowUnix) {
       tuHeaderTs: null, vpHeaderTs: null };
     for (const kind of ["trip_update", "vpos_update"]) {
       try {
-        const res = await fetch(`${UPSTREAM_BASE}/${op}_${kind}.bin`, {
+        const res = await fetch(`${UPSTREAM_BASE}/${op}_${kind}.bin?t=${nowUnix}`, {
           cf: { cacheTtl: 0, cacheEverything: false },
           headers: { "Cache-Control": "no-cache" },
         });
@@ -884,7 +887,7 @@ export class ActualsStore {
     const stored = this.loadStoredRankingMeta(serviceDate);
     if (stored) return stored;
     try {
-      const res = await fetch(RANKING_META_URL, {
+      const res = await fetch(`${RANKING_META_URL}?t=${Math.floor(Date.now() / 1000)}`, {
         cf: { cacheTtl: 0, cacheEverything: false },
         headers: { "Cache-Control": "no-cache" },
       });
