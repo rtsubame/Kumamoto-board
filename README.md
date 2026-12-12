@@ -128,9 +128,11 @@ pages deploy が同梱しなかったため、この方式に切り替え済み�
   （最初100件＋「もっと表示」）、運行中便は「運行中」バッジ付きの
   途中経過。表示項目は順位・系統番号・始発地・始発時刻・行先・
   終着時刻・最大遅れ時のバス停名・その定刻時刻・遅れ分数・事業者
-  チップで、最大増加区間「最大増加：○○→△△ +○分」と、始発発車
-  時点で既に遅れていた便の「始発○○発車時点で+○分（定刻比）」も
-  併記する。系統別（事業者が違えば別系統）・事業者別集計
+  チップ（系統表示名は愛称変換済み。ひのくに号・空港リムジン等）で、
+  最大増加は始発発車遅れ（定刻比）も候補として競わせた最大の1件だけを
+  「最大増加：○○→△△ +○分」または「最大増加：始発○○発車時点で
+  +○分（定刻比）」と表示する。系統別（事業者が違えば別系統、表示は
+  生コード）・事業者別集計
   （便数・平均最大遅れ・5分以上の遅延便率・ワースト、平均最大遅れ
   降順）は定刻便を含む観測できた全便が母数。日付と「○○時点」は
   常時表示し、対象範囲・最大遅れ／最大増加の定義・観測できた範囲
@@ -138,11 +140,18 @@ pages deploy が同梱しなかったため、この方式に切り替え済み�
   注記などの説明書きは初期状態で折りたたみ、「ランキングの見方」を
   タップした時だけ表示する（当日分・前日分とも同じ。凡例の開閉挙動
   と同形式）。データは蓄積側が `GET /api/ranking` で
-  `{today: RankingDay|null, prev: RankingDay|null}` を配信する契約
-  （RankingDay = {serviceDate, startedAt, generatedAt, totalTrips,
-  entries}、Entry = {id, op, route, origin, originTime, dest,
-  destTime, maxDelayMin, maxStop, maxStopSched, maxKind, running,
-  incFrom, incTo, incMin, originDelayMin}。時刻は運行日開始からの秒）。
+  `{today: RankingDay|null, prev: RankingDay|null, feedHealth}` を
+  配信する契約（RankingDay = {serviceDate, startedAt, generatedAt,
+  totalTrips, entries}、Entry = {id, op, route, routeRaw, origin,
+  originTime, dest, destTime, maxDelayMin, maxStop, maxStopSched,
+  maxKind, running, incFrom, incTo, incMin, incOrigin}。時刻は
+  運行日開始からの秒。feedHealth.stale が非空ならフィード鮮度異常
+  として画面に注意表示する）。実績は毎回の観測で再評価して最大だけを
+  単調更新し（スペース版と同方式）、運行中判定は終点到着の直接観測・
+  消失推定・運休による。フィード取得はキャッシュ無効化
+  （`cf.cacheTtl=0`）＋ヘッダータイムスタンプ鮮度判定付きで、古い
+  応答に固定された場合は蓄積から外す（2026-12-13 フィード凍結障害の
+  再発防止）
   取得はランキング表示を開いた時と表示中の定期更新（60秒スロットル）
   のみで、15秒ポーリングには相乗りさせない。404等の失敗時は
   「ランキングデータを取得できませんでした」の空表示で継続し、

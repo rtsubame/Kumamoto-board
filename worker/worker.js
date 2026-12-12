@@ -61,7 +61,13 @@ function arrayBufferToBase64(buffer) {
 async function fetchFeedAsBase64(op, kind) {
   const url = `${UPSTREAM_BASE}/${op}_${kind}.bin`;
   try {
-    const res = await fetch(url);
+    // cf.cacheTtl=0: 古い .bin 応答がサブリクエストキャッシュに
+    // 固定されるのを防ぐ（2026-12-13 フィード凍結障害）。
+    // 上流アクセスは共有キャッシュ（13秒）で一本化されたまま。
+    const res = await fetch(url, {
+      cf: { cacheTtl: 0, cacheEverything: false },
+      headers: { "Cache-Control": "no-cache" },
+    });
     if (!res.ok) {
       return null;
     }

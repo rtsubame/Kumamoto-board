@@ -21,13 +21,25 @@
 4事業者フィードの全便（桜町BT・熊本駅前を通らない便も含む）について、
 便単位の要約だけを蓄積します（各停の実績時刻は保存しません）。
 
-- 便ごとの最大遅れ（始発発車〜終点到着の到着・発車実績の最大）と
-  その停留所・定刻・種別（到着/発車）、代表遅れ（発車、終点は到着）の
-  隣接差の最大である最大増加区間、始発発車遅れ、運行中かどうかを保持
+- 便ごとの最大遅れ（始発発車〜終点到着の到着・発車実績の最大。
+  始発到着・終点発車は除外、同停留所同点は発車ラベル）と
+  その停留所・定刻・種別（到着/発車）、最大増加（代表遅れ＝発車、
+  終点は到着、の隣接差と始発発車遅れ＝定刻比を候補として競わせた
+  最大の1件）、運行中かどうか（終点到着の直接観測・消失推定・運休で
+  終了。車両位置が残っていても運行中にしない）を保持
 - 遅れ（分）は表示時刻同士の差 `floor((定刻+遅れ秒)/60)-floor(定刻/60)`
 - 運休便・通過停留所は実績にせず、`start_date` が運行日と違う便は対象外。
-  実績は既存 actuals と同じく最初に過去として観測した値を採用し、
-  フィードが後から過去停の時刻を修正しても書き換えません
+  実績はスペース版と同方式で、毎回の観測でフィード内の過去実績を
+  再評価して最大遅れ・最大増加だけを単調更新します（フィードの上方
+  修正に追随。`delay` の無いイベントは数えず、始発発車は車両位置か
+  表示分の終了で確定するまで数えません）。実績ブロブ側も最新値で
+  上書きします
+- フィード取得は `cf.cacheTtl=0` でキャッシュを無効化し、
+  FeedHeader.timestamp が180秒より古い応答は鮮度切れとして蓄積から
+  外します（2026-12-13、古い .bin 応答への固定で蓄積が凍結した障害の
+  再発防止）。異常はログと `state.feedHealth`、`/api/ranking` の
+  `feedHealth` で可視化します。`/api/rt` 中継側も同じくキャッシュ
+  無効化しています
 - 静的メタ情報（系統名・始発/行先・各停の定刻と名前）は前処理が出力する
   `https://kumamoto-board.pages.dev/ranking.json` を運行日ごとに1回取得し、
   DO 内（kv の `rankingMeta`）に保持します。取得失敗・運行日不一致
@@ -42,11 +54,13 @@
   ランキング分でヘッダ＋チャンク2〜3行程度）
 - 配信は Pages 側 `site/_worker.js` の `/api/ranking`（90秒共有キャッシュ、
   バインディング未設定時は404）。応答は
-  `{ "today": RankingDay|null, "prev": RankingDay|null }` で、
+  `{ "today": RankingDay|null, "prev": RankingDay|null, "feedHealth" }` で、
   `RankingDay = { serviceDate, startedAt, generatedAt, totalTrips, entries }`、
-  `Entry = { id, op, route, origin, originTime, dest, destTime,
+  `Entry = { id, op, route, routeRaw, origin, originTime, dest, destTime,
   maxDelayMin, maxStop, maxStopSched, maxKind, running,
-  incFrom, incTo, incMin, originDelayMin }` です。
+  incFrom, incTo, incMin, incOrigin }` です（route は愛称変換済み
+  表示名、routeRaw は系統別集計用の生コード、incOrigin は最大増加が
+  始発区間かどうか）。
   entries は実績を1停留所でも観測できた全便（定刻・早着便も含む。
   最大遅れ降順）で、表示フィルタと系統別・事業者別集計はフロント側で
   行います。`incMin` は増加区間が特定できない場合 null、増加が無い場合は

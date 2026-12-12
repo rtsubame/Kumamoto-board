@@ -1498,10 +1498,12 @@ function buildDetail(data, dep, rtByOp, dayStart, nowUnix, opts) {
 // {today: RankingDay|null, prev: RankingDay|null}
 // RankingDay = {serviceDate, startedAt(unix秒|null), generatedAt(unix秒),
 //   totalTrips(数|null), entries:[Entry]}
-// Entry = {id, op, route, origin, originTime(運行日開始からの秒), dest,
-//   destTime(秒), maxDelayMin(整数、0以下含む), maxStop,
-//   maxStopSched(秒), maxKind:"arr"|"dep", running:bool,
-//   incFrom, incTo, incMin, originDelayMin}
+// Entry = {id, op, route(愛称変換済み表示名), routeRaw(生コード),
+//   origin, originTime(運行日開始からの秒), dest, destTime(秒),
+//   maxDelayMin(整数、0以下含む), maxStop, maxStopSched(秒),
+//   maxKind:"arr"|"dep", running:bool,
+//   incFrom, incTo, incMin, incOrigin(始発区間か)}
+// 応答には feedHealth（フィード鮮度。stale が非空なら異常表示）も付く。
 // entries は実績を観測できた全便（定刻便含む）。便別一覧は
 // maxDelayMin>=1 のみ、集計は全 entries が母数。
 const RANKING_PAGE_SIZE = 100;
@@ -1518,6 +1520,7 @@ function sortRankingEntries(entries) {
     .sort((a, b) => b.maxDelayMin - a.maxDelayMin ||
       a.originTime - b.originTime ||
       String(a.route || "").localeCompare(String(b.route || ""), "ja") ||
+      String(a.dest || "").localeCompare(String(b.dest || ""), "ja") ||
       String(a.id || "").localeCompare(String(b.id || "")));
 }
 function aggregateRanking(entries, keyOf) {
@@ -1530,10 +1533,11 @@ function aggregateRanking(entries, keyOf) {
         count: 0, sumMax: 0, delay5Count: 0, worst: null };
       groups.set(key, g);
     }
+    const max = Math.max(0, e.maxDelayMin); // 定刻・早着は0として集計
     g.count += 1;
-    g.sumMax += e.maxDelayMin;
-    if (e.maxDelayMin >= 5) g.delay5Count += 1;
-    if (g.worst === null || e.maxDelayMin > g.worst) g.worst = e.maxDelayMin;
+    g.sumMax += max;
+    if (max >= 5) g.delay5Count += 1;
+    if (g.worst === null || max > g.worst) g.worst = max;
   }
   return [...groups.values()]
     .map((g) => ({
@@ -1564,8 +1568,11 @@ function buildRankingView(day) {
     unobservedCount: totalTrips === null
       ? null : Math.max(0, totalTrips - entries.length),
     entries: delayed,
-    // 系統別は事業者が違えば別系統として集計する
-    byRoute: aggregateRanking(entries, (e) => (e.op || "") + "|" + (e.route || "")),
+    // 系統別は事業者が違えば別系統として集計し、表示は生コード
+    // （愛称は便行のみ。スペース版と同方式）
+    byRoute: aggregateRanking(
+      entries.map((e) => ({ ...e, route: e.routeRaw ?? e.route })),
+      (e) => (e.op || "") + "|" + (e.route || "")),
     byOperator: aggregateRanking(entries, (e) => e.op || ""),
   };
 }
@@ -1640,6 +1647,7 @@ if (typeof document !== "undefined") {
   let rankingDay = "today"; // today | prev
   let rankingShowCount = { today: RANKING_PAGE_SIZE, prev: RANKING_PAGE_SIZE };
   let rankingExplainOpen = false; // 説明書きは初期折りたたみ、タップで開く
+  let rankingFeedHealth = null; // 蓄積側のフィード鮮度（異常時のみ表示）
   async function loadRanking(force) {
     if (debugMode || rankingLoading) return;
     if (!force && Date.now() - rankingFetchedAtMs < 60 * 1000) return;
@@ -1657,6 +1665,7 @@ if (typeof document !== "undefined") {
         today: buildRankingView(json.today),
         prev: buildRankingView(json.prev),
       };
+      rankingFeedHealth = json.feedHealth || null;
       rankingError = false;
     } catch (e) {
       // 404等は空表示で継続（既に取得済みのデータがあればそれを残す）
@@ -2157,11 +2166,13 @@ if (typeof document !== "undefined") {
     if (e.running) sub.push(`<span class="rank-running">運行中</span>`);
     const kindLabel = e.maxKind === "arr" ? "到着" : "発車";
     sub.push(`<span>最大遅れ：${escapeHtml(e.maxStop || "")} 定刻<span class="tnum">${fmtTime(e.maxStopSched)}</span>（${kindLabel}）</span>`);
-    if (e.incFrom && e.incTo && Number.isFinite(e.incMin) && e.incMin > 0) {
-      sub.push(`<span>最大増加：${escapeHtml(e.incFrom)}→${escapeHtml(e.incTo)} <span class="tnum">+${e.incMin}分</span></span>`);
-    }
-    if (Number.isFinite(e.originDelayMin) && e.originDelayMin > 0) {
-      sub.push(`<span>始発${escapeHtml(e.origin || "")}発車時点で<span class="tnum">+${e.originDelayMin}分</span>（定刻比）</span>`);
+    // 最大増加は最大の1件だけ（始発発車遅れも候補として競わせ済み）
+    if (Number.isFinite(e.incMin) && e.incMin > 0 && e.incTo) {
+      if (e.incOrigin) {
+        sub.push(`<span>最大増加：始発${escapeHtml(e.incTo)}発車時点で<span class="tnum">+${e.incMin}分</span>（定刻比）</span>`);
+      } else if (e.incFrom) {
+        sub.push(`<span>最大増加：${escapeHtml(e.incFrom)}→${escapeHtml(e.incTo)} <span class="tnum">+${e.incMin}分</span></span>`);
+      }
     }
     const tc = tierClass(e.maxDelayMin);
     return `<div class="rank-row">` +
@@ -2200,7 +2211,7 @@ if (typeof document !== "undefined") {
     const notes = [];
     notes.push("対象は4事業者（産交バス・熊本電鉄バス・熊本バス・熊本都市バス）のフィード全便で、桜町バスターミナル・熊本駅前を通らない便も含みます。実績を観測できた便だけが対象です。");
     notes.push("最大遅れは、各バス停の到着・発車実績と定刻の差のうち最大のものです。観測できた範囲での最大であり、通信が途切れた区間や未観測のバス停の遅れは含みません。運行中の便は途中経過で、今後さらに増えることがあります。");
-    notes.push("最大増加は、遅れが最も増えた区間とその増加分です。始発地の発車時点で既に遅れていた便には、その遅れも表示します。");
+    notes.push("最大増加は、遅れが最も増えた区間とその増加分です。始発地の発車時点で既に遅れていた場合は、その遅れ（定刻比）も候補として比べ、最大の1件だけを表示します。");
     notes.push("便別一覧は最大遅れ1分以上の全便を、最大遅れの大きい順（同点は始発時刻順）に表示します。系統別・事業者別集計の平均最大遅れ・5分以上の遅延便率・ワーストは、定刻便を含む観測できた全便が母数です。");
     if (view) {
       let counts = `観測できた便は${view.observedCount.toLocaleString("ja-JP")}便（うち最大遅れ1分以上が${view.delayedCount.toLocaleString("ja-JP")}便、定刻便が${view.onTimeCount.toLocaleString("ja-JP")}便`;
@@ -2267,8 +2278,14 @@ if (typeof document !== "undefined") {
           rankingAggHtml("事業者別集計", view.byOperator, false) +
         `</div>`;
     }
+    // フィード鮮度異常（古い応答に固定されている疑い）は常時表示する
+    const staleFeeds = rankingFeedHealth && Array.isArray(rankingFeedHealth.stale)
+      ? rankingFeedHealth.stale : [];
+    const healthLine = staleFeeds.length
+      ? `<div class="rank-date">注意：運行情報フィードの更新が止まっている可能性があります（${staleFeeds.length}件）。表示は古い情報に基づく場合があります。</div>`
+      : "";
     return `<div class="rank-head"><h2>遅延ランキング</h2>${dayButtons}</div>` +
-      dateLine + rankingExplainHtml(view) + body;
+      dateLine + healthLine + rankingExplainHtml(view) + body;
   }
 
   function render() {

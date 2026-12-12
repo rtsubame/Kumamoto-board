@@ -112,10 +112,16 @@ function parseStopTimeEvent(fields) {
   };
 }
 
-// FeedMessage(bytes) -> { tripUpdates: Map<tripId, {...}>, vehicles: Map<tripId, {...}>, alerts: [...] }
+// FeedMessage(bytes) -> { tripUpdates: Map<tripId, {...}>, vehicles: Map<tripId, {...}>,
+//   alerts: [...], headerTimestamp: <unix秒|null> }
+// headerTimestamp は FeedHeader.timestamp（フィールド3）。取得した
+// フィードが古い応答に固定されていないか（鮮度）の判定に使う。
 function parseFeed(bytes) {
   const root = parseMessage(bytes);
-  const result = { tripUpdates: new Map(), vehicles: new Map(), alerts: [] };
+  const header = getSubOne(root, 1);
+  const headerTs = header ? getVar(header, 3) : null;
+  const result = { tripUpdates: new Map(), vehicles: new Map(), alerts: [],
+    headerTimestamp: headerTs !== null ? Number(headerTs) : null };
   for (const entity of getSub(root, 2)) {
     // FeedEntity: 3=trip_update, 4=vehicle, 5=alert
     const tu = getSubOne(entity, 3);

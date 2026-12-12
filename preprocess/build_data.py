@@ -303,6 +303,39 @@ def display_route(raw_code, long_name, dest_name, boarding_parent):
     return code
 
 
+def ranking_route_label(raw_code, long_name, dest_name):
+    """遅延ランキング便行の系統表示名（スペース版 displayRouteCode 相当）。
+
+    愛称変換のみを行い、スラッシュ併記は解決せず併記のまま返す
+    （ランキングは乗車停留所に紐付かないため）。判定には
+    route_long_name 全文を使う。系統別集計用の生コードは別に保持する。
+    """
+    code = (raw_code or "").strip()
+    route = long_name or ""
+    head = dest_name or ""
+    if code == "AM":
+        return "あまくさ号"
+    if code == "TM":
+        return "たかもり号"
+    if code in ("AP-1", "AP-2", "AP-3"):
+        return "空港リムジン"
+    if code == "SS":
+        return "しろめぐりん"
+    if code == "産交":
+        if "西鉄天神" in route or "福岡空港" in route:
+            return "ひのくに号"
+        return code
+    if code == "なんぷう号（各停）":
+        return "なんぷう号"
+    if "延岡" in route and ("高千穂" in route or "高森" in route):
+        return "たかちほ号"
+    if "別府" in route or "由布院" in route:
+        return "九州横断バス"
+    if (code == "特急" or "特急" in route) and ("大分" in route or "大分" in head):
+        return "やまびこ号"
+    return code
+
+
 # ---------------------------------------------------------------------------
 # 経由地（スペース版 computeViaPoints の移植）
 
@@ -841,9 +874,9 @@ def main():
                 continue
             entries.sort(key=lambda r: int(r["stop_sequence"]))
             # --- ランキング用メタ（全便。対象停留所の有無で絞らない） ---
-            # 系統表示名はフィード表記そのまま（route_code。スラッシュ併記の
-            # 解決も愛称変換もしない: ランキングは便単位の集計であり、
-            # 乗車停留所による解決が定義できないため）。
+            # 系統表示名 r は愛称変換済み（ひのくに号・空港リムジン等。
+            # スラッシュ併記は解決せず併記のまま）、系統別集計用の生コード
+            # rr はフィード表記そのまま（スペース版と同方式）。
             r_stops = []
             for r in entries:
                 arr = parse_hms(r.get("arrival_time"))
@@ -854,8 +887,12 @@ def main():
                     arr if arr is not None else dep,
                     dep if dep is not None else arr,
                 ])
+            ranking_dest = stops.get(entries[-1]["stop_id"], "") or trow.get("trip_headsign", "")
             ranking_trips[f"{op}:{tid}"] = {
-                "r": route_code.get(trow["route_id"], ""),
+                "r": ranking_route_label(route_code.get(trow["route_id"], ""),
+                                         route_long.get(trow["route_id"], ""),
+                                         ranking_dest),
+                "rr": route_code.get(trow["route_id"], ""),
                 "o": stops.get(entries[0]["stop_id"], ""),
                 "ot": r_stops[0][3],
                 "d": stops.get(entries[-1]["stop_id"], "") or trow.get("trip_headsign", ""),

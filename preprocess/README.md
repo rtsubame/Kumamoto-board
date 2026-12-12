@@ -45,8 +45,8 @@ python3 build_data.py --download --out ../site/data.json
   1回取得して使います。`data.json` 自体は増やさず、`--out` と同じ
   ディレクトリへ書くため `daily.yml` の変更なしで `site/` ごと
   デプロイされます。実測（2026-12-12土曜）: 3,362便・約2.95MB
-  （gzip約683KB）。平日（2026-12-14月曜）は4,315便・約3.74MB
-  （gzip約859KB）でした
+  （gzip約683KB）。平日（2026-12-14月曜）は4,315便・約3.84MB
+  （gzip約864KB。rr 追加分を含む）でした
 - 環状線（第一環状線O1-0/O2-0・中央環状線O3-0/O4-0）の連続運行ペアを
   `loop_timetable.json`（公式時刻表の「止＝熊本駅止め」マーク、2026-12-01改正）から
   事前計算し、`loopPairs`（次便ID→前便ID）と `loopTerminates`（止便ID一覧）として
