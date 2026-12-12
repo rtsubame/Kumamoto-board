@@ -173,25 +173,36 @@ async function handleRtRelay(request, ctx) {
 }
 
 const ACTUALS_CACHE_KEY_URL = "https://rt-cache.local/api/actuals";
+const RANKING_CACHE_KEY_URL = "https://rt-cache.local/api/ranking";
 const ACTUALS_CACHE_TTL_SECONDS = 90;
 
 // GET /api/actuals: 実績蓄積 Durable Object（actuals-worker/）の
 // その運行日分の実績ブロブを返す。90秒共有キャッシュで、訪問者数に
 // かかわらず DO への読み取りを抑える。バインディング未設定（デプロイ
 // 前など）の場合は 404 を返し、フロントは実績なしで表示継続する。
+// GET /api/ranking: 同じ DO の遅延ランキング（当日分・前日分）を返す。
+// キャッシュ・未設定時の扱いは /api/actuals と同じ。
 async function handleActuals(request, env, ctx) {
+  return handleDoJson(env, ctx, "/actuals", ACTUALS_CACHE_KEY_URL,
+    "actuals not configured");
+}
+async function handleRanking(request, env, ctx) {
+  return handleDoJson(env, ctx, "/ranking", RANKING_CACHE_KEY_URL,
+    "ranking not configured");
+}
+async function handleDoJson(env, ctx, path, cacheKeyUrl, notConfiguredError) {
   if (!env.ACTUALS) {
-    return new Response(JSON.stringify({ error: "actuals not configured" }), {
+    return new Response(JSON.stringify({ error: notConfiguredError }), {
       status: 404,
       headers: { "Content-Type": "application/json" },
     });
   }
   const cache = caches.default;
-  const cacheKey = new Request(ACTUALS_CACHE_KEY_URL, { method: "GET" });
+  const cacheKey = new Request(cacheKeyUrl, { method: "GET" });
   const cached = await cache.match(cacheKey);
   if (cached) return cached;
   const stub = env.ACTUALS.get(env.ACTUALS.idFromName("kumamoto-board-actuals"));
-  const upstream = await stub.fetch("https://actuals.local/actuals");
+  const upstream = await stub.fetch(`https://actuals.local${path}`);
   const body = await upstream.text();
   const response = new Response(body, {
     status: upstream.status,
@@ -216,6 +227,16 @@ export default {
         });
       }
       return handleActuals(request, env, ctx);
+    }
+
+    if (url.pathname === "/api/ranking") {
+      if (request.method !== "GET") {
+        return new Response("Not Found", {
+          status: 404,
+          headers: { "Content-Type": "text/plain; charset=utf-8" },
+        });
+      }
+      return handleRanking(request, env, ctx);
     }
 
     // /api/rt だけ中継処理を行う。
