@@ -462,6 +462,7 @@
   .rank-delay { flex: 0 0 auto; }
   .rank-sub { display: flex; flex-wrap: wrap; gap: 0.125rem 0.75rem; margin: 0.125rem 0 0 2.125rem; color: var(--dim); font-size: 0.75rem; line-height: 1.4; }
   .rank-running { flex: 0 0 auto; border: 1px solid var(--accent); color: var(--accent); padding: 0 0.375rem; font-size: var(--badge-fs); font-weight: 900; line-height: 1rem; white-space: nowrap; }
+  .rank-ref-badge { flex: 0 0 auto; border: 1px solid var(--dim); color: var(--dim); padding: 0 0.375rem; font-size: var(--badge-fs); font-weight: 900; line-height: 1rem; white-space: nowrap; }
   .rank-more { display: block; width: 100%; margin: 0.625rem 0; background: var(--surface-raised); color: var(--text); border: 1px solid var(--border); border-radius: 0.375rem; padding: 0.5rem; font-size: 0.875rem; font-weight: 700; }
   .rank-aggs { display: grid; grid-template-columns: minmax(0, 1fr); gap: 1rem 2rem; margin-top: 1rem; }
   @media (min-width: 1280px) { .rank-aggs { grid-template-columns: minmax(0, 1fr) minmax(0, 1fr); } }
@@ -706,7 +707,7 @@
         <div class="legend-desc">
           <p>ヘッダーの「桜町バスターミナル／熊本駅前／遅延ランキング」の3択で切り替えます（選択は端末に保存され、元のバス停へ戻ると見ていたタブのまま表示します）。当日分・前日分を切り替えられ、日付と集計時点は常時表示します。対象範囲や定義などの説明書きは、ランキング画面の「ランキングの見方」をタップした時だけ表示します。</p>
           <p>4事業者のフィード全便（桜町バスターミナル・熊本駅前を通らない便も含む）について、便ごとの最大遅れ（各バス停の到着・発車実績と定刻の差の最大）が1分以上の全便を、最大遅れの大きい順（同点は始発時刻順）に表示します。運行中の便は「運行中」と付けた途中経過です。最大遅れは観測できた範囲での最大で、未観測の区間の遅れは含みません。</p>
-          <p>各便には、順位・系統・始発地と始発時刻・行先と終着時刻・最大遅れ時のバス停とその定刻時刻・遅れ分数・運行会社を表示し、遅れが最も増えた区間（最大増加）と、始発地の発車時点で既に遅れていた便のその遅れも併記します。系統別・事業者別集計（便数・平均最大遅れ・5分以上の遅延便率・ワースト）は、定刻便を含む観測できた全便が母数です。デバッグモードではランキングに疑似データを表示しません。</p>
+          <p>各便には、順位・系統・始発地と始発時刻・行先と終着時刻・最大遅れ時のバス停とその定刻時刻・遅れ分数・運行会社を表示し、遅れが最も増えた区間（最大増加）と、始発地の発車時点で既に遅れていた便のその遅れも併記します。系統別・事業者別集計（便数・平均最大遅れ・5分以上の遅延便率・ワースト）は、定刻便を含む観測できた全便が母数です。連続する3停留所以上の通過実績時刻が同一で定刻所要時間が合計3分以上ある区間は実績異常区間とみなし、その区間とそれ以前の実績を除外して、後の正常な実績のみで計算します（便行に「実績異常区間を除外」と注記します）。デバッグモードではランキングに疑似データを表示しません。</p>
         </div>
       </div>
     </div>

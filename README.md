@@ -144,11 +144,19 @@ pages deploy が同梱しなかったため、この方式に切り替え済み�
   配信する契約（RankingDay = {serviceDate, startedAt, generatedAt,
   totalTrips, entries}、Entry = {id, op, route, routeRaw, origin,
   originTime, dest, destTime, maxDelayMin, maxStop, maxStopSched,
-  maxKind, running, incFrom, incTo, incMin, incOrigin}。時刻は
+  maxKind, running, incFrom, incTo, incMin, incOrigin, anomaly}。時刻は
   運行日開始からの秒。feedHealth.stale が非空ならフィード鮮度異常
   として画面に注意表示する）。実績は毎回の観測で再評価して最大だけを
   単調更新し（スペース版と同方式）、運行中判定は終点到着の直接観測・
-  消失推定・運休による。フィード取得はキャッシュ無効化
+  消失推定・運休による。連続する3停留所以上の通過実績時刻が同一の
+  表示分に収まり定刻所要時間が表示分で合計3分以上ある区間は
+  実績異常区間（車両側機器等の誤動作）とみなし、その区間とそれ以前の
+  実績を最大遅れ・最大増加の計算から除外して、後の正常な実績のみで
+  計算する（通常どおり順位付け・集計に含め、便行に「実績異常区間を
+  除外」と注記。異常区間より後に正常な実績が無い便は順位付け対象外。
+  判定は観測のたびに再評価し、除外境界は後退しない。2026-12-13
+  AP-3 空港リムジンの同一時刻実績事例への対応で、スペース版と同仕様）。
+  フィード取得はキャッシュ無効化
   （`cf.cacheTtl=0`）＋ヘッダータイムスタンプ鮮度判定付きで、古い
   応答に固定された場合は蓄積から外す（2026-12-13 フィード凍結障害の
   再発防止）
