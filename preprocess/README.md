@@ -1,7 +1,9 @@
 # 前処理（preprocess/）
 
 4事業者の静的GTFSから「その運行日分」の発車データを抽出し、
-`site/data.json` を作るスクリプトです。
+`site/data.json` を作るスクリプトです。あわせて遅延ランキング用の
+全便メタ情報 `site/ranking.json` も同じディレクトリへ書き出します
+（下記）。
 
 ## 実行
 
@@ -31,6 +33,20 @@ python3 build_data.py --download --out ../site/data.json
   当日分だけ生成して混ぜる。平日／土日祝パターン（祝日含む）、年末年始の
   ひのくに号抑制＋注意文、きりしま号の月替わり・サンライズ号の隔日交代の
   事業者解決、種別バッジ、公式運賃表の運賃もここで付ける
+- `ranking.json` は遅延ランキング用の全便メタ情報で、対象停留所を
+  通らない便も含め、その運行日に運行する4事業者の全便（参考行は除く）が
+  対象です。形式は `{serviceDate, generatedAt, names:[停留所名...],
+  trips:{"<op>:<trip_id>":{r:系統表示名, o:始発地名, ot:始発発車秒,
+  d:行先名, dt:終着到着秒, s:[[stop_sequence, namesのindex, 到着秒,
+  発車秒],...]}}}`。系統表示名はフィード表記そのまま（route_code。
+  スラッシュ併記の解決も愛称変換もしない）、到着秒は arrival_time
+  （無ければ departure_time）、発車秒は departure_time（無ければ
+  arrival_time）です。実績蓄積 Worker（`actuals-worker/`）が運行日ごとに
+  1回取得して使います。`data.json` 自体は増やさず、`--out` と同じ
+  ディレクトリへ書くため `daily.yml` の変更なしで `site/` ごと
+  デプロイされます。実測（2026-12-12土曜）: 3,362便・約2.95MB
+  （gzip約683KB）。平日（2026-12-14月曜）は4,315便・約3.74MB
+  （gzip約859KB）でした
 - 環状線（第一環状線O1-0/O2-0・中央環状線O3-0/O4-0）の連続運行ペアを
   `loop_timetable.json`（公式時刻表の「止＝熊本駅止め」マーク、2026-12-01改正）から
   事前計算し、`loopPairs`（次便ID→前便ID）と `loopTerminates`（止便ID一覧）として
