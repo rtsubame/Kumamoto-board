@@ -189,15 +189,31 @@ const ACTUALS_CACHE_TTL_SECONDS = 90;
 // 前など）の場合は 404 を返し、フロントは実績なしで表示継続する。
 // GET /api/ranking: 同じ DO の遅延ランキング（当日分・前日分）を返す。
 // キャッシュ・未設定時の扱いは /api/actuals と同じ。
+// GET /api/ranking?date=YYYY-MM-DD: 保持範囲内（2026-12-13以降・
+// 当日まで、90日保持）の指定日1日分を返す。確定済み日付は不変なので
+// 日付ごとのキャッシュキーで長期キャッシュ（s-maxage=86400）し、
+// 当日分・未確定分は90秒キャッシュに留める。
+const RANKING_FINAL_CACHE_TTL_SECONDS = 86400;
 async function handleActuals(request, env, ctx) {
   return handleDoJson(env, ctx, "/actuals", ACTUALS_CACHE_KEY_URL,
     "actuals not configured");
 }
 async function handleRanking(request, env, ctx) {
-  return handleDoJson(env, ctx, "/ranking", RANKING_CACHE_KEY_URL,
-    "ranking not configured");
+  const date = new URL(request.url).searchParams.get("date");
+  if (date === null) {
+    return handleDoJson(env, ctx, "/ranking", RANKING_CACHE_KEY_URL,
+      "ranking not configured");
+  }
+  if (!/^\d{4}-\d{2}-\d{2}$/.test(date)) {
+    return new Response(JSON.stringify({ day: null, error: "invalid date" }), {
+      status: 400, headers: { "Content-Type": "application/json" },
+    });
+  }
+  return handleDoJson(env, ctx, `/ranking?date=${date}`,
+    `${RANKING_CACHE_KEY_URL}?date=${date}`,
+    "ranking not configured", { longCacheIfFinalized: true });
 }
-async function handleDoJson(env, ctx, path, cacheKeyUrl, notConfiguredError) {
+async function handleDoJson(env, ctx, path, cacheKeyUrl, notConfiguredError, opts = {}) {
   if (!env.ACTUALS) {
     return new Response(JSON.stringify({ error: notConfiguredError }), {
       status: 404,
@@ -211,11 +227,20 @@ async function handleDoJson(env, ctx, path, cacheKeyUrl, notConfiguredError) {
   const stub = env.ACTUALS.get(env.ACTUALS.idFromName("kumamoto-board-actuals"));
   const upstream = await stub.fetch(`https://actuals.local${path}`);
   const body = await upstream.text();
+  let ttl = ACTUALS_CACHE_TTL_SECONDS;
+  if (opts.longCacheIfFinalized && upstream.ok) {
+    try {
+      const json = JSON.parse(body);
+      if (json && json.day && json.day.finalized) {
+        ttl = RANKING_FINAL_CACHE_TTL_SECONDS;
+      }
+    } catch (_e) { /* 短期キャッシュのまま */ }
+  }
   const response = new Response(body, {
     status: upstream.status,
     headers: {
       "Content-Type": "application/json",
-      "Cache-Control": `public, s-maxage=${ACTUALS_CACHE_TTL_SECONDS}`,
+      "Cache-Control": `public, s-maxage=${ttl}`,
     },
   });
   if (upstream.ok) ctx.waitUntil(cache.put(cacheKey, response.clone()));

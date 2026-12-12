@@ -54,10 +54,15 @@
 //   再評価して最大遅れ・最大増加だけを単調更新する（フィードの上方
 //   修正に追随する）。系統表示名は愛称変換済み（r）、系統別集計用の
 //   生コードは rr に分けて保持する。
-//   保存キー: "ranking"（当日分）、"rankingPrev"（前日確定分）、
-//   "rankingFinal"（運行終了確認時の確定スナップショット）、
+//   保存キー: "ranking"（当日分の作業コピー）、
+//   "rankingDay:<運行日>"（確定済み過去日付のアーカイブ。1日1コピー）、
 //   "rankingMeta"（ranking.json の保持コピー）。いずれも大きな JSON の
 //   ためチャンク分割して kv に保存する（putJsonChunked 参照）。
+//   アーカイブは 2026-12-13 分から90日分保持し、それより古いものと
+//   2026-12-12 の部分データは削除する（90日保持・日付指定表示）。
+//   アーカイブ時は作業用フィールド（p/vs/eta 等）とメタ未補完・
+//   実績未観測の便を落とし、startedAt とフィード鮮度異常の要約
+//   （health）を日単位で残す。
 
 import { parseFeed } from "./gtfsrt.js";
 
@@ -79,6 +84,10 @@ const KV_CHUNK_CHARS = 1000000;
 // フィード凍結障害。実測では通常ヘッダーは約20秒前）。異常は
 // state.feedHealth とログ、/api/ranking の feedHealth で可視化する。
 const STALE_FEED_SEC = 180;
+// 遅延ランキングの保持: 2026-12-13 分から90日分（当日含む）。
+// 2026-12-12 の部分データは保持・表示対象にしない。
+const RANKING_EARLIEST_DATE = "2026-12-13";
+const RANKING_RETENTION_DAYS = 90;
 
 // ---------- 時刻ユーティリティ（JST固定・閲覧環境TZ非依存） ----------
 // 運行日: JST 04:00 で切り替わる（ボード本体と同じ）。
@@ -94,11 +103,22 @@ function dayStartUnix(serviceDate) {
 }
 // 運行日の前日（"YYYY-MM-DD"）。
 function prevDateStr(serviceDate) {
-  const d = new Date((dayStartUnix(serviceDate) - 24 * 3600 + JST_OFFSET_SEC) * 1000);
+  return addDaysStr(serviceDate, -1);
+}
+// 運行日に日数を加減した日付（"YYYY-MM-DD"）。
+function addDaysStr(serviceDate, days) {
+  const d = new Date((dayStartUnix(serviceDate) + days * 24 * 3600 + JST_OFFSET_SEC) * 1000);
   const y = d.getUTCFullYear();
   const m = String(d.getUTCMonth() + 1).padStart(2, "0");
   const dd = String(d.getUTCDate()).padStart(2, "0");
   return `${y}-${m}-${dd}`;
+}
+// 保持範囲内か（2026-12-13 以降、かつ当日から90日分以内）。
+function rankingDateRetained(dateStr, todayStr) {
+  return typeof dateStr === "string" &&
+    dateStr >= RANKING_EARLIEST_DATE &&
+    dateStr <= todayStr &&
+    dateStr >= addDaysStr(todayStr, -(RANKING_RETENTION_DAYS - 1));
 }
 // 次の観測再開時刻（翌運行日 04:25 JST）の unix 秒。
 // 現在が再開時刻前（深夜〜早朝）なら当日の再開時刻を返す。
@@ -295,7 +315,48 @@ function ensureTrip(blob, id) {
 //   1件だけを保持する（同点は早い区間優先）。隣接でない seq 同士は
 //   区間を作らない
 function emptyRanking(serviceDate) {
-  return { serviceDate, startedAt: null, updatedAt: null, totalTrips: null, entries: {} };
+  return { serviceDate, startedAt: null, updatedAt: null, totalTrips: null,
+    entries: {}, health: null, finalized: false, finalizedAt: null };
+}
+// フィード鮮度異常の日単位要約を更新する（欠測があった日の注記用）。
+// health: { staleObservations, maxStaleFeeds, firstStaleAt, lastStaleAt }
+function noteRankingHealth(state, feedHealth, nowUnix) {
+  if (!feedHealth || !Array.isArray(feedHealth.stale) || !feedHealth.stale.length) return;
+  if (!state.health) {
+    state.health = { staleObservations: 0, maxStaleFeeds: 0,
+      firstStaleAt: null, lastStaleAt: null };
+  }
+  state.health.staleObservations += 1;
+  state.health.maxStaleFeeds = Math.max(state.health.maxStaleFeeds, feedHealth.stale.length);
+  if (state.health.firstStaleAt === null) state.health.firstStaleAt = nowUnix;
+  state.health.lastStaleAt = nowUnix;
+}
+// 確定アーカイブ用に作業用フィールドを落としたコピーを作る。
+// メタ補完済みで実績を観測できた便だけを残す（API に出ない便は落とす）。
+// 前提: アーカイブ前に collapsePendingRanking でメタ補完を済ませること。
+function archiveRankingState(state, nowUnix) {
+  const entries = {};
+  for (const [id, e] of Object.entries(state.entries)) {
+    normalizeRankingEntry(e);
+    if (e.md === null || e.r === null) continue;
+    entries[id] = {
+      op: e.op, r: e.r, rr: e.rr, o: e.o, ot: e.ot, d: e.d, dt: e.dt,
+      md: e.md, ms: e.ms, mn: e.mn, msc: e.msc, mk: e.mk,
+      iF: e.iF, iT: e.iT, iM: e.iM, iO: !!e.iO, iOrd: e.iOrd,
+      fin: true, canc: !!e.canc, termObs: !!e.termObs,
+      run: false, an: e.an || null, ab: e.ab ?? null, mv: e.mv ?? null,
+    };
+  }
+  return {
+    serviceDate: state.serviceDate,
+    startedAt: state.startedAt ?? null,
+    updatedAt: state.updatedAt ?? null,
+    totalTrips: state.totalTrips ?? null,
+    entries,
+    health: state.health || null,
+    finalized: true,
+    finalizedAt: nowUnix,
+  };
 }
 function emptyRankingEntry(op) {
   return { op, r: null, rr: null, o: null, ot: null, d: null, dt: null,
@@ -743,19 +804,30 @@ function rankingDayToApi(state) {
     startedAt: state.startedAt !== null && state.startedAt !== undefined ? state.startedAt : null,
     generatedAt: state.updatedAt || state.startedAt || 0,
     totalTrips: state.totalTrips !== null && state.totalTrips !== undefined ? state.totalTrips : null,
+    finalized: !!state.finalized,
+    finalizedAt: state.finalizedAt ?? null,
+    health: state.health || null,
     entries,
   };
 }
 
-// 保存スロット（当日分・前日確定分・運行終了時スナップショット）から、
-// 現在の運行日に対する today / prev を選ぶ。運行日切替直後（再開観測前）
-// でも、前日分が prev として返り、当日分は null になる。
+// 当日分の作業コピーと過去日付アーカイブから、現在の運行日に対する
+// today / prev を選ぶ。運行日切替直後（再開観測前）でも、前日分が
+// prev として返り、当日分は null になる。保持範囲外（2026-12-12 以前
+// や90日より古い日）は返さない。
+// slots: { ranking（作業コピー）, archiveOf(dateStr) -> state|null }
 function selectRankingDays(slots, serviceDate) {
   const yesterday = prevDateStr(serviceDate);
-  const todayState = [slots.ranking, slots.rankingFinal]
-    .find((s) => s && s.serviceDate === serviceDate) || null;
-  const prevState = [slots.rankingPrev, slots.rankingFinal, slots.ranking]
-    .find((s) => s && s.serviceDate === yesterday) || null;
+  const work = slots.ranking && slots.ranking.serviceDate === serviceDate
+    ? slots.ranking : null;
+  const todayState = work ||
+    (rankingDateRetained(serviceDate, serviceDate) ? slots.archiveOf(serviceDate) : null);
+  let prevState = rankingDateRetained(yesterday, serviceDate)
+    ? slots.archiveOf(yesterday) : null;
+  if (!prevState && slots.ranking && slots.ranking.serviceDate === yesterday &&
+      rankingDateRetained(yesterday, serviceDate)) {
+    prevState = slots.ranking; // 切替直後でアーカイブ前
+  }
   return { today: rankingDayToApi(todayState), prev: rankingDayToApi(prevState) };
 }
 
@@ -936,6 +1008,65 @@ export class ActualsStore {
       return null;
     }
   }
+  // --- 遅延ランキング90日アーカイブ ---
+  archiveKey(dateStr) { return `rankingDay:${dateStr}`; }
+  loadArchive(dateStr) {
+    if (!/^\d{4}-\d{2}-\d{2}$/.test(dateStr || "")) return null;
+    const st = this.getJsonChunked(this.archiveKey(dateStr), null);
+    return st && st.serviceDate === dateStr ? st : null;
+  }
+  // アーカイブ済み日付一覧（ヘッダ行のみ読む）。
+  listArchiveDates() {
+    const rows = this.sql.exec(
+      "SELECT k FROM kv WHERE k LIKE 'rankingDay:%'").toArray();
+    const dates = [];
+    for (const r of rows) {
+      const m = /^rankingDay:(\d{4}-\d{2}-\d{2})$/.exec(r.k);
+      if (m) dates.push(m[1]);
+    }
+    return dates.sort();
+  }
+  deleteChunked(key) {
+    this.sql.exec("DELETE FROM kv WHERE k = ? OR k LIKE ?", key, key + "#%");
+  }
+  // 確定アーカイブを保存する（保持範囲外の日は保存せず既存も消す）。
+  // アーカイブ前に保持中メタで最後の補完を行う。
+  archiveRanking(state, nowUnix, todayStr) {
+    if (!state || !state.serviceDate) return false;
+    if (!rankingDateRetained(state.serviceDate, todayStr)) {
+      this.deleteChunked(this.archiveKey(state.serviceDate));
+      return false;
+    }
+    const meta = this.loadStoredRankingMeta(state.serviceDate);
+    if (meta) collapsePendingRanking(state, meta, nowUnix);
+    const archived = archiveRankingState(state, nowUnix);
+    this.putJsonChunked(this.archiveKey(state.serviceDate), archived,
+      { serviceDate: state.serviceDate, finalized: true });
+    return true;
+  }
+  // 保持範囲外のアーカイブ削除と、旧スロット（rankingPrev/rankingFinal）
+  // の移行。旧スロットは保持範囲内ならアーカイブへ移し、2026-12-12 等
+  // 範囲外は削除する。1運行日に1回で十分（state.lastPurgeDate）。
+  purgeAndMigrateRanking(nowUnix, todayStr, force = false) {
+    const state = this.loadState();
+    if (!force && state.lastPurgeDate === todayStr) return;
+    for (const key of ["rankingPrev", "rankingFinal"]) {
+      const old = this.getJsonChunked(key, null);
+      if (old && old.serviceDate && old.serviceDate < todayStr &&
+          rankingDateRetained(old.serviceDate, todayStr) &&
+          !this.loadArchive(old.serviceDate)) {
+        this.archiveRanking(old, nowUnix, todayStr);
+      }
+      this.deleteChunked(key);
+    }
+    for (const dateStr of this.listArchiveDates()) {
+      if (!rankingDateRetained(dateStr, todayStr)) {
+        this.deleteChunked(this.archiveKey(dateStr));
+      }
+    }
+    state.lastPurgeDate = todayStr;
+    this.saveState(state);
+  }
   // state: { mode: "observing"|"stopped", emptyStreak, lastEtaSeen, resumeAt }
   loadState() {
     return this.getJson("state", { mode: "observing", emptyStreak: 0, lastEtaSeen: null, resumeAt: null });
@@ -958,13 +1089,40 @@ export class ActualsStore {
     if (url.pathname === "/ranking") {
       const nowUnix = Math.floor(Date.now() / 1000);
       const sd = serviceDateOf(nowUnix);
+      this.purgeAndMigrateRanking(nowUnix, sd);
+      const work = this.getJsonChunked("ranking", null);
+      const dateParam = url.searchParams.get("date");
+      if (dateParam !== null) {
+        // 日付指定表示: 保持範囲内（2026-12-13以降・当日まで）の1日分。
+        if (!/^\d{4}-\d{2}-\d{2}$/.test(dateParam) ||
+            !rankingDateRetained(dateParam, sd)) {
+          return new Response(JSON.stringify({ day: null, error: "date out of range" }), {
+            status: 400, headers: { "Content-Type": "application/json" },
+          });
+        }
+        let dayState = null;
+        if (dateParam === sd && work && work.serviceDate === sd) {
+          dayState = work;
+        } else {
+          dayState = this.loadArchive(dateParam);
+          if (!dayState && work && work.serviceDate === dateParam) dayState = work;
+        }
+        await this.ensureAlarm(nowUnix);
+        return new Response(JSON.stringify({
+          day: rankingDayToApi(dayState),
+          feedHealth: this.loadState().feedHealth || null,
+        }), { headers: { "Content-Type": "application/json" } });
+      }
       const days = selectRankingDays({
-        ranking: this.getJsonChunked("ranking", null),
-        rankingPrev: this.getJsonChunked("rankingPrev", null),
-        rankingFinal: this.getJsonChunked("rankingFinal", null),
+        ranking: work,
+        archiveOf: (d) => this.loadArchive(d),
       }, sd);
       await this.ensureAlarm(nowUnix);
       days.feedHealth = this.loadState().feedHealth || null;
+      days.earliestDate = RANKING_EARLIEST_DATE;
+      days.retentionDays = RANKING_RETENTION_DAYS;
+      days.dates = this.listArchiveDates()
+        .filter((d) => rankingDateRetained(d, sd));
       return new Response(JSON.stringify(days), {
         headers: { "Content-Type": "application/json" },
       });
@@ -1038,29 +1196,19 @@ export class ActualsStore {
     if (!blob || blob.serviceDate !== sd) blob = emptyBlob(sd); // 運行日リセット
 
     // 遅延ランキング当日分。運行日が切り替わっていたら、前日分を
-    // ここで確定保存してから当日分を新規に始める（運行終了確認時の
-    // rankingFinal と合わせて、どちらでも前日分が漏れないようにする）。
+    // ここで確定アーカイブ（90日保持）してから当日分を新規に始める
+    // （運行終了確認時にもアーカイブするので、どちらでも漏れない）。
+    this.purgeAndMigrateRanking(nowUnix, sd);
     let ranking = this.getJsonChunked("ranking", null);
     if (!ranking || ranking.serviceDate !== sd) {
       if (ranking && ranking.serviceDate < sd) {
         // メタ未取得のまま残った分は、保持中の前日メタで最後に補完する
         // （ranking.json は既に当日分へ切り替わっている可能性があるため
-        // ネットワーク取得はしない）。
-        const oldMeta = this.loadStoredRankingMeta(ranking.serviceDate);
-        if (oldMeta) collapsePendingRanking(ranking, oldMeta, nowUnix);
-        if (ranking.serviceDate === prevDateStr(sd)) {
-          this.putJsonChunked("rankingPrev", ranking,
-            { serviceDate: ranking.serviceDate });
-        }
+        // ネットワーク取得はしない）。保持範囲外（2026-12-12等）は
+        // archiveRanking 側で保存せず削除する。
+        this.archiveRanking(ranking, nowUnix, sd);
       }
       if (!ranking || ranking.serviceDate < sd) {
-        // 当日分スロットが無い／古い場合、運行終了時の確定
-        // スナップショットが前日分ならそれも前日確定分へ移す。
-        const fin = this.getJsonChunked("rankingFinal", null);
-        if (fin && fin.serviceDate === prevDateStr(sd) &&
-            (!ranking || ranking.serviceDate !== prevDateStr(sd))) {
-          this.putJsonChunked("rankingPrev", fin, { serviceDate: fin.serviceDate });
-        }
         ranking = emptyRanking(sd);
       }
       // ranking.serviceDate > sd（時計ずれ等）の場合は既存データを
@@ -1081,6 +1229,8 @@ export class ActualsStore {
     blob.feedHealth = feedHealth;
     this.putJson("blob", blob);
     if (rankingActive) {
+      if (ranking.finalized) { ranking.finalized = false; ranking.finalizedAt = null; }
+      noteRankingHealth(ranking, feedHealth, nowUnix);
       accumulateRanking(ranking, feeds, nowUnix, rankingMeta);
       this.putJsonChunked("ranking", ranking, { serviceDate: sd });
     }
@@ -1094,11 +1244,13 @@ export class ActualsStore {
     // 取得失敗時は emptyStreak を増やしも減らしもしない
 
     if (shouldStopObserving(obs, state, nowUnix)) {
-      // 運行終了確認時点でランキング当日分を確定保存する。運行日切替時に
-      // rankingPrev へ移るまでの間も、また切替時の移行が何らかの理由で
-      // 行われなかった場合でも、この確定分から前日分を返せる。
+      // 運行終了確認時点でランキング当日分を確定アーカイブする
+      // （90日保持。切替時のアーカイブと合わせてどちらでも漏れない）。
       if (rankingActive) {
-        this.putJsonChunked("rankingFinal", ranking, { serviceDate: sd });
+        this.archiveRanking(ranking, nowUnix, sd);
+        ranking.finalized = true;
+        ranking.finalizedAt = nowUnix;
+        this.putJsonChunked("ranking", ranking, { serviceDate: sd });
       }
       const resumeAt = nextResumeUnix(nowUnix);
       state.mode = "stopped";
@@ -1145,4 +1297,6 @@ export const __test = {
   rankingDayToApi, selectRankingDays, delayMinutes, prevDateStr,
   feedHealthOf, normalizeRankingEntry, processRankingEvents,
   detectRankingAnomaly, emptyRankingEntry,
+  archiveRankingState, noteRankingHealth, rankingDateRetained, addDaysStr,
+  RANKING_EARLIEST_DATE, RANKING_RETENTION_DAYS,
 };

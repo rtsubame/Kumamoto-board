@@ -63,16 +63,32 @@
   （デプロイ前で前日分が返る等）の間は seq と遅れ（秒）だけを記録し、
   次回観測で再試行して、取得後に表示用フィールドを補完します
   （補完できるまではその便を API に出しません）
-- 保存キー: `ranking`（当日分）／`rankingPrev`（前日確定分）／
-  `rankingFinal`（運行終了確認時の確定スナップショット）。前日分は
-  運行終了確認時（`rankingFinal`）と運行日切替時（`rankingPrev` へ移行）の
-  両方で確定保存し、どちらでも漏れないようにしています。大きな JSON の
-  ためチャンク分割して kv に保存します（観測ごとの書き込みは
-  ランキング分でヘッダ＋チャンク2〜3行程度）
+- 保存キー: `ranking`（当日分の作業コピー）／
+  `rankingDay:<運行日>`（確定済み過去日付のアーカイブ、1日1コピー）。
+  運行終了確認時と運行日切替時の両方で確定アーカイブし、どちらでも
+  漏れないようにしています。**2026-12-13分から90日分保持**し、
+  90日より古いアーカイブと2026-12-12の部分データは削除します
+  （旧スロット `rankingPrev`／`rankingFinal` は初回に移行・削除）。
+  アーカイブ前に保持中メタで最後の補完を行い、作業用フィールド
+  （`p`／`vs`／`eta` 等）とメタ未補完・実績未観測の便を落として
+  保存します（1日分約1.6MB以下、90日で約150MB。DO保存5GBに対して
+  余裕あり）。`startedAt` とフィード鮮度異常の要約（`health`:
+  異常観測回数・最大件数・最初／最後の時刻）は日単位で残し、
+  表示時に注記します。大きな JSON のためチャンク分割して kv に
+  保存します（観測ごとの書き込みはランキング分でヘッダ＋チャンク
+  2〜3行程度。アーカイブ書き込みは1日2回程度、保持範囲外の削除は
+  1日1回）
 - 配信は Pages 側 `site/_worker.js` の `/api/ranking`（90秒共有キャッシュ、
   バインディング未設定時は404）。応答は
-  `{ "today": RankingDay|null, "prev": RankingDay|null, "feedHealth" }` で、
-  `RankingDay = { serviceDate, startedAt, generatedAt, totalTrips, entries }`、
+  `{ "today": RankingDay|null, "prev": RankingDay|null, "feedHealth",
+  "earliestDate", "retentionDays", "dates" }` で、
+  `GET /api/ranking?date=YYYY-MM-DD` は保持範囲内（2026-12-13以降・
+  当日まで）の指定日1日分 `{ "day": RankingDay|null, "feedHealth" }`
+  を返します（範囲外は400）。確定済み日付は不変なので、日付ごとの
+  キャッシュキーで長期キャッシュ（`s-maxage=86400`）し、当日分・
+  未確定分は90秒キャッシュに留めます。要求された1日分だけを読みます。
+  `RankingDay = { serviceDate, startedAt, generatedAt, totalTrips,
+  finalized, finalizedAt, health, entries }`、
   `Entry = { id, op, route, routeRaw, origin, originTime, dest, destTime,
   maxDelayMin, maxStop, maxStopSched, maxKind, running,
   incFrom, incTo, incMin, incOrigin, anomaly }` です（route は愛称変換済み

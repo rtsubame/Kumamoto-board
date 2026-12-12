@@ -122,7 +122,13 @@ pages deploy が同梱しなかったため、この方式に切り替え済み�
   （停留所切替と同階層、選択は端末保存、ランキングから元のバス停へ
   戻ると見ていたタブのまま。表示中はのりばタブ群・まとめ／チャンク・
   運行情報を出さない専用表示）。4事業者フィード全便が対象で、
-  当日分／前日分を切り替えられる。便ごとの最大遅れ（各バス停の
+  当日分／前日分の切り替えに加え、2026-12-13以降の過去日付を
+  指定して表示できる（90日分保持し、それより古い分と2026-12-12の
+  部分データは削除。確定済みの日は「確定」表示、表示内容は
+  当日分・前日分と同じ）。系統フィルター（検索できる系統メニューで
+  選んだ系統の便のみを便別一覧に表示、解除で全系統。単位は系統別
+  集計と揃え表示名は愛称優先。適用中は対象系統と件数を表示し
+  50件ずつの段階表示と整合。集計は全便のまま）付き。便ごとの最大遅れ（各バス停の
   発車実績−定刻の最大、降車専用バス停と終点は到着実績で数える。
   最大増加の代表遅れも同基準。観測できた範囲での最大）が1分以上の
   全便を最大遅れ降順（同点は始発時刻順）に段階表示し
@@ -142,11 +148,14 @@ pages deploy が同梱しなかったため、この方式に切り替え済み�
   常時表示し、対象範囲・最大遅れ／最大増加の定義・観測できた範囲
   での最大である旨・定刻便／未観測便の件数注記・集計開始時刻の
   注記などの説明書きは初期状態で折りたたみ、「ランキングの見方」を
-  タップした時だけ表示する（当日分・前日分とも同じ。凡例の開閉挙動
-  と同形式）。データは蓄積側が `GET /api/ranking` で
-  `{today: RankingDay|null, prev: RankingDay|null, feedHealth}` を
+  タップした時だけ表示する（当日分・前日分・指定日とも同じ。凡例の
+  開閉挙動と同形式）。データは蓄積側が `GET /api/ranking` で
+  `{today: RankingDay|null, prev: RankingDay|null, feedHealth,
+  earliestDate, retentionDays, dates}` を、`GET /api/ranking?date=
+  YYYY-MM-DD` で指定日1日分 `{day: RankingDay|null, feedHealth}` を
   配信する契約（RankingDay = {serviceDate, startedAt, generatedAt,
-  totalTrips, entries}、Entry = {id, op, route, routeRaw, origin,
+  totalTrips, finalized, finalizedAt, health, entries}、Entry =
+  {id, op, route, routeRaw, origin,
   originTime, dest, destTime, maxDelayMin, maxStop, maxStopSched,
   maxKind, running, incFrom, incTo, incMin, incOrigin, anomaly}。時刻は
   運行日開始からの秒。feedHealth.stale が非空ならフィード鮮度異常

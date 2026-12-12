@@ -1563,6 +1563,41 @@ function aggregateRanking(entries, keyOf) {
     .sort((a, b) => b.avgMax - a.avgMax || b.worst - a.worst ||
       b.count - a.count || String(a.key).localeCompare(String(b.key), "ja"));
 }
+// 系統フィルターの単位は系統別集計と揃える（事業者＋生コード）。
+// 表示名は愛称（route）を優先し、生コードと違う場合は併記する。
+function rankingRouteKey(e) {
+  return (e.op || "") + "|" + (e.routeRaw ?? e.route ?? "");
+}
+function rankingRouteLabel(e) {
+  const raw = e.routeRaw ?? e.route ?? "";
+  const label = e.route || raw;
+  return label && raw && label !== raw ? `${label}（${raw}）` : label;
+}
+// 便別一覧（最大遅れ1分以上）に出る系統の一覧（件数付き、表示名順）。
+function rankingRouteOptions(delayedEntries) {
+  const map = new Map();
+  for (const e of delayedEntries) {
+    const key = rankingRouteKey(e);
+    let o = map.get(key);
+    if (!o) {
+      o = { key, op: e.op || "", label: rankingRouteLabel(e),
+        raw: e.routeRaw ?? e.route ?? "", count: 0 };
+      map.set(key, o);
+    }
+    // 表示名は愛称を優先（生コードのままの便が先に来ても置き換える）
+    if (o.label === o.raw && e.route && e.route !== o.raw) {
+      o.label = rankingRouteLabel(e);
+    }
+    o.count += 1;
+  }
+  return [...map.values()].sort((a, b) =>
+    String(a.label).localeCompare(String(b.label), "ja") ||
+    String(a.op).localeCompare(String(b.op)));
+}
+function filterRankingEntries(entries, routeKey) {
+  if (!routeKey) return entries;
+  return entries.filter((e) => rankingRouteKey(e) === routeKey);
+}
 // 1日分のランキング表示モデル。day が null なら null。
 function buildRankingView(day) {
   if (!day || typeof day !== "object") return null;
@@ -1583,7 +1618,11 @@ function buildRankingView(day) {
     // 未観測便数（totalTrips が無ければ注記を出さない）
     unobservedCount: totalTrips === null
       ? null : Math.max(0, totalTrips - entries.length),
+    finalized: !!day.finalized,
+    finalizedAt: Number.isFinite(day.finalizedAt) ? day.finalizedAt : null,
+    health: day.health && typeof day.health === "object" ? day.health : null,
     entries: delayed,
+    routes: rankingRouteOptions(delayed),
     // 系統別は事業者が違えば別系統として集計し、表示は生コード
     // （愛称は便行のみ。スペース版と同方式）
     byRoute: aggregateRanking(
@@ -1605,6 +1644,7 @@ if (typeof module !== "undefined" && module.exports) {
     furthestProgress, positionLabelFromFurthest, progressLabelFromFurthest,
     progressLabelFor, observedProgressFor,
     buildRankingView, sortRankingEntries, aggregateRanking, RANKING_PAGE_SIZE,
+    rankingRouteKey, rankingRouteLabel, rankingRouteOptions, filterRankingEntries,
     dayStartUnix, operatingDayStartUnix, isBeforeOperatingDay,
     fmtTime, fmtDayTime, FEATURED_DESTINATIONS,
   };
@@ -1661,10 +1701,21 @@ if (typeof document !== "undefined") {
   let rankingError = false;
   let rankingLoading = false;
   let rankingFetchedAtMs = 0;
-  let rankingDay = "today"; // today | prev
-  let rankingShowCount = { today: RANKING_PAGE_SIZE, prev: RANKING_PAGE_SIZE };
+  let rankingDay = "today"; // today | prev | date（日付指定）
+  let rankingShowCount = {}; // 表示キー（today/prev/日付）ごとの段階表示件数
   let rankingExplainOpen = false; // 説明書きは初期折りたたみ、タップで開く
   let rankingFeedHealth = null; // 蓄積側のフィード鮮度（異常時のみ表示）
+  // 日付指定表示（90日保持。2026-12-13以降・当日まで）
+  const RANKING_EARLIEST_DATE = "2026-12-13";
+  let rankingDateStr = ""; // 指定日 "YYYY-MM-DD"
+  let rankingCustom = null; // {date, view}（buildRankingView 済み、view null はデータなし）
+  let rankingCustomLoading = false;
+  let rankingCustomError = false;
+  let rankingAvailableDates = []; // アーカイブ済み日付（/api/ranking の dates）
+  // 系統フィルター（便別一覧のみ。集計は全便のまま）
+  let rankingRouteFilter = null; // {key, label, op}
+  let rankingFilterOpen = false;
+  let rankingFilterQuery = "";
   async function loadRanking(force) {
     if (debugMode || rankingLoading) return;
     if (!force && Date.now() - rankingFetchedAtMs < 60 * 1000) return;
@@ -1683,6 +1734,7 @@ if (typeof document !== "undefined") {
         prev: buildRankingView(json.prev),
       };
       rankingFeedHealth = json.feedHealth || null;
+      if (Array.isArray(json.dates)) rankingAvailableDates = json.dates;
       rankingError = false;
     } catch (e) {
       // 404等は空表示で継続（既に取得済みのデータがあればそれを残す）
@@ -1691,6 +1743,36 @@ if (typeof document !== "undefined") {
       rankingLoading = false;
       if (viewMode === "ranking") render();
     }
+  }
+  // 指定日のランキングを取得する（確定済み日付は長期キャッシュが効く）。
+  async function loadRankingDate(dateStr) {
+    if (debugMode || !dateStr) return;
+    rankingCustomLoading = true;
+    rankingCustomError = false;
+    try {
+      const sep = RANKING_URL.includes("?") ? "&" : "?";
+      const res = await fetch(`${RANKING_URL}${sep}date=${encodeURIComponent(dateStr)}`);
+      if (!res.ok) throw new Error("ranking date " + res.status);
+      const json = await res.json();
+      rankingCustom = { date: dateStr, view: buildRankingView(json.day) };
+      if (json.feedHealth) rankingFeedHealth = json.feedHealth;
+    } catch (e) {
+      rankingCustomError = true;
+      if (!rankingCustom || rankingCustom.date !== dateStr) {
+        rankingCustom = { date: dateStr, view: null };
+      }
+    } finally {
+      rankingCustomLoading = false;
+      if (viewMode === "ranking") render();
+    }
+  }
+  // 現在の運行日（JST 04:00境界）。日付入力の上限に使う。
+  function currentServiceDateStr() {
+    const jst = new Date(Date.now() + 9 * 3600 * 1000 - 4 * 3600 * 1000);
+    const y = jst.getUTCFullYear();
+    const m = String(jst.getUTCMonth() + 1).padStart(2, "0");
+    const d = String(jst.getUTCDate()).padStart(2, "0");
+    return `${y}-${m}-${d}`;
   }
   let depCache = new Map();
   let detailKey = null;
@@ -2246,7 +2328,11 @@ if (typeof document !== "undefined") {
     notes.push("最大増加は、遅れが最も増えた区間とその増加分です。各バス停の遅れは発車実績で数え、降車専用バス停と終点では到着実績で数えます。始発地の発車時点で既に遅れていた場合は、その遅れ（定刻比）も候補として比べ、最大の1件だけを表示します。");
     notes.push("便別一覧は最大遅れ1分以上の全便を、最大遅れの大きい順（同点は始発時刻順）に表示します。系統別・事業者別集計の平均最大遅れ・5分以上の遅延便率・ワーストは、定刻便を含む観測できた全便が母数です。");
     notes.push("連続する3停留所以上の通過実績時刻が同一で、その区間の定刻所要時間が合計3分以上ある区間は、車両側機器等の誤動作による実績異常区間とみなし、その区間とそれ以前の実績を最大遅れ・最大増加の計算から除外します。異常区間より後の正常な実績のみで計算し、通常どおり順位付けと集計に含めます（便行に「実績異常区間を除外」と注記します）。異常区間より後に正常な実績が無い便は、順位付けの対象になりません。");
+    notes.push("当日分・前日分のほか、2026年12月13日以降の過去日付を指定して表示できます（90日分保持し、それより古い分は削除します）。確定済みの日は「確定」と表示します。系統フィルターでは、選んだ系統の便だけを便別一覧に表示できます（系統別・事業者別集計は全便のままです）。");
     if (view) {
+      if (view.health && view.health.staleObservations > 0) {
+        notes.push(`この日は運行情報フィードの更新が止まっていた可能性がある時間帯がありました（鮮度異常の観測${view.health.staleObservations.toLocaleString("ja-JP")}回、最大${view.health.maxStaleFeeds}件）。その時間帯の実績は観測できていない場合があります。`);
+      }
       let counts = `観測できた便は${view.observedCount.toLocaleString("ja-JP")}便（うち最大遅れ1分以上が${view.delayedCount.toLocaleString("ja-JP")}便、定刻便が${view.onTimeCount.toLocaleString("ja-JP")}便`;
       if (view.anomalyCount > 0) counts += `、実績異常区間を除外した便が${view.anomalyCount.toLocaleString("ja-JP")}便`;
       if (view.runningCount > 0) counts += `、運行中が${view.runningCount.toLocaleString("ja-JP")}便`;
@@ -2264,49 +2350,95 @@ if (typeof document !== "undefined") {
         ? `<div class="rank-explain">${notes.map((n) => `<p>${escapeHtml(n)}</p>`).join("")}</div>`
         : "");
   }
+  function rankingFilterHtml(view) {
+    const active = rankingRouteFilter;
+    const toggle = `<button class="chip${active ? " active" : ""}" data-rank-filter-toggle="1" type="button">系統フィルター${active ? "：適用中" : ""} ${rankingFilterOpen ? "△" : "▽"}</button>`;
+    if (!rankingFilterOpen) return `<div class="rank-filter">${toggle}</div>`;
+    const options = view ? view.routes : [];
+    const q = rankingFilterQuery.trim().toLowerCase();
+    const rows = options.map((o) => {
+      const search = `${o.label} ${o.raw} ${opName(o.op)}`.toLowerCase();
+      const hidden = q && !search.includes(q) ? ` style="display:none"` : "";
+      const sel = active && active.key === o.key ? " active" : "";
+      return `<button class="rank-filter-option${sel}" data-rank-route="${escapeHtml(o.key)}" data-rank-route-label="${escapeHtml(o.label)}" data-rank-route-op="${escapeHtml(o.op)}" data-search="${escapeHtml(search)}" type="button"${hidden}>` +
+        `<span class="route-chip rank-route">${escapeHtml(o.label)}</span>` +
+        `<span class="rank-op-mini">${escapeHtml(opShort(o.op))}</span>` +
+        `<span class="tnum">${o.count.toLocaleString("ja-JP")}件</span></button>`;
+    }).join("");
+    return `<div class="rank-filter">${toggle}` +
+      `<div class="rank-filter-panel">` +
+      `<input id="rank-filter-search" class="rank-filter-search" type="search" placeholder="系統名で検索（例：ひのくに号、AP-3）" value="${escapeHtml(rankingFilterQuery)}" autocomplete="off">` +
+      (active
+        ? `<button class="rank-filter-option" data-rank-route-clear="1" type="button">フィルターを解除して全系統を表示</button>`
+        : "") +
+      `<div class="rank-filter-list">${rows || `<div class="empty">表示できる系統がありません。</div>`}</div>` +
+      `</div></div>`;
+  }
   function renderRanking() {
     // 表示を開いた時・表示中の定期更新で取得（60秒スロットル。
     // デバッグモードでは取得しない）
     loadRanking(false);
+    const todayStr = currentServiceDateStr();
     const dayButtons =
       `<div class="rank-days">` +
       `<button class="chip${rankingDay === "today" ? " active" : ""}" data-rank-day="today" type="button">当日分</button>` +
       `<button class="chip${rankingDay === "prev" ? " active" : ""}" data-rank-day="prev" type="button">前日分</button>` +
+      `<label class="rank-date-label">日付指定 <input id="rank-date-input" class="rank-date-input" type="date" min="${RANKING_EARLIEST_DATE}" max="${todayStr}" value="${escapeHtml(rankingDateStr)}"></label>` +
       `</div>`;
     if (debugMode) {
       return `<div class="rank-head"><h2>遅延ランキング</h2>${dayButtons}</div>` +
         `<div class="empty">デバッグモードではランキングを表示しません（疑似データは出しません）。通常モードに戻すと表示されます。</div>` +
         rankingExplainHtml(null);
     }
-    const view = rankingData ? rankingData[rankingDay] : null;
-    // 日付と「○○時点」は常時表示
+    const isCustom = rankingDay === "date";
+    const view = isCustom
+      ? (rankingCustom && rankingCustom.date === rankingDateStr ? rankingCustom.view : null)
+      : (rankingData ? rankingData[rankingDay] : null);
+    const showKey = isCustom ? rankingDateStr : rankingDay;
+    // 日付と「○○時点」は常時表示。確定済みの日は確定扱いと分かる表示
     const dateLine = view
       ? `<div class="rank-date">${escapeHtml(fmtServiceDate(view.serviceDate))}分` +
+        (view.finalized ? `（確定）` : "") +
         (view.generatedAt !== null
           ? `・${fmtJstMonthDayTime(view.generatedAt * 1000)}時点` : "") +
         `</div>`
       : "";
     let body = "";
-    if (!rankingData && rankingError) {
+    if (isCustom && rankingCustomLoading && !view) {
+      body = `<div class="loading">ランキングを読み込み中…</div>`;
+    } else if (isCustom && rankingCustomError && !view) {
+      body = `<div class="empty">指定日のランキングデータを取得できませんでした。しばらくしてから「更新」を押してください。</div>`;
+    } else if (!isCustom && !rankingData && rankingError) {
       body = `<div class="empty">ランキングデータを取得できませんでした。しばらくしてから「更新」を押してください。</div>`;
-    } else if (!rankingData) {
+    } else if (!isCustom && !rankingData) {
       body = `<div class="loading">ランキングを読み込み中…</div>`;
     } else if (!view) {
-      body = `<div class="empty">${rankingDay === "today" ? "当日分" : "前日分"}のランキングデータはまだありません。</div>`;
+      body = `<div class="empty">${isCustom
+        ? `${escapeHtml(fmtServiceDate(rankingDateStr))}分のランキングデータはありません（保持範囲は2026年12月13日以降の90日分です）。`
+        : `${rankingDay === "today" ? "当日分" : "前日分"}のランキングデータはまだありません。`}</div>`;
     } else if (view.observedCount === 0) {
       body = `<div class="empty">まだ実績を観測できた便がありません。</div>`;
     } else {
-      const show = Math.min(rankingShowCount[rankingDay], view.entries.length);
-      const rows = view.entries.slice(0, show)
+      const filtered = filterRankingEntries(view.entries,
+        rankingRouteFilter ? rankingRouteFilter.key : null);
+      const showCount = rankingShowCount[showKey] || RANKING_PAGE_SIZE;
+      const show = Math.min(showCount, filtered.length);
+      const rows = filtered.slice(0, show)
         .map((e, i) => rankingEntryHtml(e, i + 1)).join("");
-      const more = show < view.entries.length
-        ? `<button class="rank-more" data-rank-more="1" type="button">もっと表示（残り${(view.entries.length - show).toLocaleString("ja-JP")}件）</button>`
+      const more = show < filtered.length
+        ? `<button class="rank-more" data-rank-more="1" type="button">もっと表示（残り${(filtered.length - show).toLocaleString("ja-JP")}件）</button>`
+        : "";
+      const filterLine = rankingRouteFilter
+        ? `<div class="rank-count">系統フィルター適用中：${escapeHtml(rankingRouteFilter.label)}（${escapeHtml(opShort(rankingRouteFilter.op))}） ${filtered.length.toLocaleString("ja-JP")}件／全${view.delayedCount.toLocaleString("ja-JP")}件 <button class="chip" data-rank-route-clear="1" type="button">解除</button></div>`
         : "";
       body =
-        `<div class="rank-count">最大遅れ1分以上 ${view.delayedCount.toLocaleString("ja-JP")}件中 ${show.toLocaleString("ja-JP")}件を表示</div>` +
-        (view.entries.length
+        filterLine +
+        `<div class="rank-count">最大遅れ1分以上 ${filtered.length.toLocaleString("ja-JP")}件中 ${show.toLocaleString("ja-JP")}件を表示</div>` +
+        (filtered.length
           ? `<div class="rank-list">${rows}</div>${more}`
-          : `<div class="empty">最大遅れ1分以上の便はありませんでした。</div>`) +
+          : `<div class="empty">${rankingRouteFilter
+              ? "この系統で最大遅れ1分以上の便はありませんでした。"
+              : "最大遅れ1分以上の便はありませんでした。"}</div>`) +
         `<div class="rank-aggs">` +
           rankingAggHtml("系統別集計", view.byRoute, true) +
           rankingAggHtml("事業者別集計", view.byOperator, false) +
@@ -2315,13 +2447,22 @@ if (typeof document !== "undefined") {
     // フィード鮮度異常（古い応答に固定されている疑い）は常時表示する
     const staleFeeds = rankingFeedHealth && Array.isArray(rankingFeedHealth.stale)
       ? rankingFeedHealth.stale : [];
-    const healthLine = staleFeeds.length
+    const healthLine = staleFeeds.length && !isCustom
       ? `<div class="rank-date">注意：運行情報フィードの更新が止まっている可能性があります（${staleFeeds.length}件）。表示は古い情報に基づく場合があります。</div>`
       : "";
+    const pastHealthLine = view && view.health && view.health.staleObservations > 0
+      ? `<div class="rank-date">この日はフィード鮮度異常の観測がありました（${view.health.staleObservations.toLocaleString("ja-JP")}回）。欠測区間の遅れは含みません。</div>`
+      : "";
     return `<div class="rank-head"><h2>遅延ランキング</h2>${dayButtons}</div>` +
-      dateLine + healthLine + rankingExplainHtml(view) + body;
+      dateLine + healthLine + pastHealthLine +
+      rankingFilterHtml(view) + rankingExplainHtml(view) + body;
   }
 
+  // 系統検索・日付入力中は分境界再描画で入力を消さない
+  function rankingInputFocused() {
+    const a = document.activeElement;
+    return !!a && (a.id === "rank-filter-search" || a.id === "rank-date-input");
+  }
   function render() {
     const nowUnix = effectiveNowUnix();
     if (!DATA) {
@@ -2332,7 +2473,7 @@ if (typeof document !== "undefined") {
       const ranking = viewMode === "ranking";
       $("tabs-wrap").style.display = ranking ? "none" : "";
       $("alerts").style.display = ranking ? "none" : "";
-      if (ranking) {
+      if (ranking && !rankingInputFocused()) {
         $("content").innerHTML = renderRanking();
         setupMarquees();
       }
@@ -2380,7 +2521,7 @@ if (typeof document !== "undefined") {
 
     const content = $("content");
     if (ranking) {
-      content.innerHTML = renderRanking();
+      if (!rankingInputFocused()) content.innerHTML = renderRanking();
     } else if (!debugMode && isBeforeOperatingDay(DATA.serviceDate, nowUnix)) {
       // 翌運行日分が04:00前に先行デプロイされている間は終了画面を維持。
       // 分境界の再描画で04:00に自動で通常表示へ切り替わる。
@@ -2676,7 +2817,10 @@ if (typeof document !== "undefined") {
     };
     $("refresh").onclick = () => {
       loadRt();
-      if (viewMode === "ranking") loadRanking(true);
+      if (viewMode === "ranking") {
+        loadRanking(true);
+        if (rankingDay === "date" && rankingDateStr) loadRankingDate(rankingDateStr);
+      }
     };
     $("content").addEventListener("click", (ev) => {
       const dayBtn = ev.target.closest("[data-rank-day]");
@@ -2685,8 +2829,32 @@ if (typeof document !== "undefined") {
         render();
         return;
       }
+      if (ev.target.closest("[data-rank-filter-toggle]")) {
+        rankingFilterOpen = !rankingFilterOpen;
+        render();
+        return;
+      }
+      if (ev.target.closest("[data-rank-route-clear]")) {
+        rankingRouteFilter = null;
+        rankingShowCount = {};
+        render();
+        return;
+      }
+      const routeBtn = ev.target.closest("[data-rank-route]");
+      if (routeBtn) {
+        rankingRouteFilter = {
+          key: routeBtn.getAttribute("data-rank-route"),
+          label: routeBtn.getAttribute("data-rank-route-label") || "",
+          op: routeBtn.getAttribute("data-rank-route-op") || "",
+        };
+        rankingFilterOpen = false;
+        rankingShowCount = {};
+        render();
+        return;
+      }
       if (ev.target.closest("[data-rank-more]")) {
-        rankingShowCount[rankingDay] += RANKING_PAGE_SIZE;
+        const key = rankingDay === "date" ? rankingDateStr : rankingDay;
+        rankingShowCount[key] = (rankingShowCount[key] || RANKING_PAGE_SIZE) + RANKING_PAGE_SIZE;
         render();
         return;
       }
@@ -2697,6 +2865,28 @@ if (typeof document !== "undefined") {
       }
       const el = ev.target.closest("[data-dep]");
       if (el) openDetail(el.getAttribute("data-dep"));
+    });
+    $("content").addEventListener("change", (ev) => {
+      if (ev.target.id === "rank-date-input") {
+        const v = ev.target.value;
+        if (v && v >= RANKING_EARLIEST_DATE && v <= currentServiceDateStr()) {
+          rankingDateStr = v;
+          rankingDay = "date";
+          rankingShowCount = {};
+          loadRankingDate(v);
+          render();
+        }
+      }
+    });
+    $("content").addEventListener("input", (ev) => {
+      if (ev.target.id === "rank-filter-search") {
+        // 再描画せず候補だけ絞る（入力フォーカスを保つ）
+        rankingFilterQuery = ev.target.value;
+        const q = rankingFilterQuery.trim().toLowerCase();
+        document.querySelectorAll(".rank-filter-option[data-search]").forEach((el) => {
+          el.style.display = !q || el.getAttribute("data-search").includes(q) ? "" : "none";
+        });
+      }
     });
     $("detail-overlay").addEventListener("click", (ev) => {
       if (ev.target === $("detail-overlay")) closeDetail();

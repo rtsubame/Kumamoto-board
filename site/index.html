@@ -446,7 +446,16 @@
   /* ===== 遅延実績ランキング ===== */
   .rank-head { display: flex; align-items: center; gap: 0.75rem; flex-wrap: wrap; margin: 0.25rem 0 0.375rem; }
   .rank-head h2 { font-size: 1.125rem; font-weight: 900; margin: 0; }
-  .rank-days { display: flex; gap: 0.375rem; margin-left: auto; }
+  .rank-days { display: flex; gap: 0.375rem; margin-left: auto; flex-wrap: wrap; align-items: center; }
+  .rank-date-label { display: inline-flex; align-items: center; gap: 0.375rem; font-size: 0.8125rem; font-weight: 700; color: var(--dim); }
+  .rank-date-input { background: var(--surface-raised); color: var(--text); border: 1px solid var(--border); border-radius: 0.375rem; padding: 0.25rem 0.375rem; font-size: 0.8125rem; color-scheme: inherit; }
+  .rank-filter { margin-bottom: 0.5rem; }
+  .rank-filter-panel { border: 1px solid var(--border); border-radius: var(--radius); padding: 0.5rem; margin-top: 0.375rem; }
+  .rank-filter-search { width: 100%; box-sizing: border-box; background: var(--surface-raised); color: var(--text); border: 1px solid var(--border); border-radius: 0.375rem; padding: 0.375rem 0.5rem; font-size: 0.875rem; margin-bottom: 0.375rem; }
+  .rank-filter-list { max-height: 16rem; overflow-y: auto; display: flex; flex-direction: column; }
+  .rank-filter-option { display: flex; align-items: center; gap: 0.5rem; width: 100%; box-sizing: border-box; background: none; color: var(--text); border: none; border-bottom: 1px solid var(--border); padding: 0.375rem 0.25rem; font-size: 0.8125rem; text-align: left; cursor: pointer; }
+  .rank-filter-option.active { background: var(--surface-raised); font-weight: 700; }
+  .rank-filter-option .tnum { margin-left: auto; color: var(--dim); }
   .rank-date { color: var(--dim); font-size: 0.8125rem; font-weight: 700; margin-bottom: 0.375rem; }
   /* 説明書きは初期折りたたみ（凡例の開閉と同形式）。日付・時点は常時表示 */
   .rank-explain-toggle { background: var(--surface-raised); color: var(--text); border: 1px solid var(--border); border-radius: 0.375rem; padding: 0.25rem 0.625rem; font-size: 0.75rem; margin-bottom: 0.5rem; }
@@ -710,7 +719,7 @@
           </div>
         </div>
         <div class="legend-desc">
-          <p>ヘッダーの「桜町バスターミナル／熊本駅前／遅延ランキング」の3択で切り替えます（選択は端末に保存され、元のバス停へ戻ると見ていたタブのまま表示します）。当日分・前日分を切り替えられ、日付と集計時点は常時表示します。対象範囲や定義などの説明書きは、ランキング画面の「ランキングの見方」をタップした時だけ表示します。</p>
+          <p>ヘッダーの「桜町バスターミナル／熊本駅前／遅延ランキング」の3択で切り替えます（選択は端末に保存され、元のバス停へ戻ると見ていたタブのまま表示します）。当日分・前日分のほか、2026年12月13日以降の過去日付を指定して表示できます（90日分保持し、それより古い分は削除します。確定済みの日は「確定」と表示します）。系統フィルターでは検索して選んだ系統の便だけを便別一覧に表示でき、解除で全系統に戻ります。日付と集計時点は常時表示します。対象範囲や定義などの説明書きは、ランキング画面の「ランキングの見方」をタップした時だけ表示します。</p>
           <p>4事業者のフィード全便（桜町バスターミナル・熊本駅前を通らない便も含む）について、便ごとの最大遅れ（各バス停の発車実績と定刻の差の最大。降車専用バス停と終点では到着実績で数えます）が1分以上の全便を、最大遅れの大きい順（同点は始発時刻順）に表示します。運行中の便は「運行中」と付けた途中経過です。最大遅れは観測できた範囲での最大で、未観測の区間の遅れは含みません。</p>
           <p>各便には、順位・系統・始発地と始発時刻・行先と終着時刻・最大遅れ時のバス停とその定刻時刻・遅れ分数・運行会社を表示し、遅れが最も増えた区間（最大増加）と、始発地の発車時点で既に遅れていた便のその遅れも併記します。系統別・事業者別集計（便数・平均最大遅れ・5分以上の遅延便率・ワースト）は、定刻便を含む観測できた全便が母数です。連続する3停留所以上の通過実績時刻が同一で定刻所要時間が合計3分以上ある区間は実績異常区間とみなし、その区間とそれ以前の実績を除外して、後の正常な実績のみで計算します（便行に「実績異常区間を除外」と注記します）。デバッグモードではランキングに疑似データを表示しません。</p>
         </div>
