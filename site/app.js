@@ -53,6 +53,15 @@ const INTERCITY_OR_LIMO = new Set([
 function dayStartUnix(serviceDate) {
   return Date.parse(serviceDate + "T00:00:00+09:00") / 1000;
 }
+// 運行日の開始（serviceDate の04:00 JST）。日次ビルドは02:40 JSTに
+// 前倒し実行され翌運行日分が先行デプロイされるため、04:00までは
+// 終了画面を維持し、表示の切替は04:00のままにする。
+function operatingDayStartUnix(serviceDate) {
+  return dayStartUnix(serviceDate) + 4 * 3600;
+}
+function isBeforeOperatingDay(serviceDate, nowUnix) {
+  return nowUnix < operatingDayStartUnix(serviceDate);
+}
 function fmtTime(sec) {
   if (sec === null || sec === undefined) return "--:--";
   const h = Math.floor(sec / 3600);
@@ -1589,7 +1598,8 @@ if (typeof module !== "undefined" && module.exports) {
     furthestProgress, positionLabelFromFurthest, progressLabelFromFurthest,
     progressLabelFor, observedProgressFor,
     buildRankingView, sortRankingEntries, aggregateRanking, RANKING_PAGE_SIZE,
-    dayStartUnix, fmtTime, fmtDayTime, FEATURED_DESTINATIONS,
+    dayStartUnix, operatingDayStartUnix, isBeforeOperatingDay,
+    fmtTime, fmtDayTime, FEATURED_DESTINATIONS,
   };
 }
 
@@ -2347,6 +2357,11 @@ if (typeof document !== "undefined") {
     const content = $("content");
     if (ranking) {
       content.innerHTML = renderRanking();
+    } else if (!debugMode && isBeforeOperatingDay(DATA.serviceDate, nowUnix)) {
+      // 翌運行日分が04:00前に先行デプロイされている間は終了画面を維持。
+      // 分境界の再描画で04:00に自動で通常表示へ切り替わる。
+      content.innerHTML =
+        `<div class="ended"><h2>本日の運行は終了しました</h2><p>本日の最終便は発車しました。発車案内は午前4時に翌日分へ切り替わります。</p></div>`;
     } else if (currentTab === "summary") {
       const serviceEnded = !debugMode && deps.length > 0 &&
         deps.every((d) => d.departed || d.cancelled || d.skipped);

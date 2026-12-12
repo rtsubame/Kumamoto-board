@@ -15,8 +15,11 @@
   python3 build_data.py [--date YYYY-MM-DD] [--out PATH]
                         [--feeds-dir DIR] [--download]
 
-- --date 省略時: 実行時点のJSTで「運行日」を決める（04:00切替。
-  04:00前なら前日を運行日とする。2026-12-10に03:00から変更）。
+- --date 省略時: 実行時点のJSTで生成対象の運行日を決める。
+  運行日境界は04:00だが、日次ビルドはGitHub Actionsのスケジュール遅延を
+  見込んで02:40 JSTに前倒し実行するため、02:00〜04:00の実行では
+  その日の04:00から始まる運行日分を先行生成する。00:00〜02:00は
+  前運行日（深夜便の運行中）、04:00以降は当日分。
 - --feeds-dir: 解凍済みGTFSが <feeds-dir>/x_<op>/ にある、または
   ZIPが <feeds-dir>/<op>.zip にあるディレクトリ。再利用を優先し、
   上流への取得は必要最小限にする。
@@ -204,10 +207,17 @@ def hhmm_to_sec(s):
     return int(h) * 3600 + int(m) * 60
 
 
-def service_date_now():
-    now = datetime.datetime.now(JST)
+def service_date_now(now=None):
+    """生成対象の運行日。運行日境界は04:00。
+
+    日次ビルドは02:40 JST実行（スケジュール遅延の前倒し）のため、
+    02:00〜04:00に実行されたら、その日の04:00から始まる運行日分を
+    先行生成する。00:00〜02:00は前運行日分（深夜便の運行中）、
+    04:00以降（昼間の手動実行含む）は当日分。
+    """
+    now = now or datetime.datetime.now(JST)
     d = now.date()
-    if now.hour < 4:  # 運行日は04:00切替（2026-12-10変更）
+    if now.hour < 2:
         d -= datetime.timedelta(days=1)
     return d
 
@@ -785,7 +795,7 @@ def compute_loop_pairs(loop_trips, service_days):
 
 def main():
     ap = argparse.ArgumentParser()
-    ap.add_argument("--date", help="運行日 YYYY-MM-DD（省略時はJST・04:00切替で自動）")
+    ap.add_argument("--date", help="運行日 YYYY-MM-DD（省略時はJSTで自動。02:00以降は当日分）")
     ap.add_argument("--out", default="site/data.json")
     ap.add_argument("--feeds-dir", default=os.path.join(os.path.dirname(__file__), ".cache"))
     ap.add_argument("--download", action="store_true", help="不足分を上流から取得する")

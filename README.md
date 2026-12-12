@@ -39,7 +39,7 @@ pages deploy が同梱しなかったため、この方式に切り替え済み�
 | `worker/` | GTFS-RT中継専用Worker（詳細は `worker/README.md`）。将来の独自ドメイン構成用の代替で、本線は `site/_worker.js` |
 | `site/` | 静的フロント（`index.html` / `app.js` / `gtfsrt.js` / `_worker.js`）。`data.json` は前処理で生成（リポジトリには含めない） |
 | `local-dev/` | ローカル開発用RTプロキシ（Workerの代替） |
-| `.github/workflows/daily.yml` | 日次（04:00 JST）＋手動で前処理→Pagesデプロイ |
+| `.github/workflows/daily.yml` | 日次（02:40 JST、遅延見込みで前倒し）＋手動で前処理→Pagesデプロイ |
 
 ## 実装済み機能（スペース版からの移植・2026-12-08＋2026-12-09〜10改良）
 
@@ -164,7 +164,9 @@ pages deploy が同梱しなかったため、この方式に切り替え済み�
   「定刻→実績」表示とし（未観測なら従来どおり予測、推測なし）、
   遅れ分数は表示時刻同士の差で数える
 - 運行日境界は04:00切替（終了画面はまとめタブのみ。「発車案内は午前4時に
-  翌日分へ切り替わります」）
+  翌日分へ切り替わります」）。日次ビルドは02:40 JSTに前倒し実行して
+  翌運行日分を先行デプロイするが、フロントは04:00まで終了画面を維持し、
+  表示の切替は04:00のまま
 - 運行情報（ServiceAlert の日本語テキスト）、古い情報の警告
 - 表示中のみ15秒自動更新（非表示時は停止）＋手動更新ボタン＋分境界再描画
 - CC BY 4.0準拠表示一式と凡例（フッターの開閉式「凡例とデータについて」）
@@ -199,7 +201,8 @@ python3 -m http.server 8000 --directory site
    `CLOUDFLARE_API_TOKEN`（Pages編集権限）と `CLOUDFLARE_ACCOUNT_ID` を登録
 3. Actionsタブから `daily-build` を手動実行 → 前処理が走り、Pagesプロジェクト
    `kumamoto-board`（`kumamoto-board.pages.dev`）へデプロイされる
-4. 以後は毎日04:00 JSTに自動で時刻表が更新される。表示の手直しは
+4. 以後は毎日02:40 JSTに自動で翌運行日分の時刻表が生成・デプロイされる
+   （表示の切替は04:00）。表示の手直しは
    `site/` を編集して再デプロイ（Actions手動実行）
 
 費用: Pages・Workerとも無料枠内（Worker 100,000リクエスト/日）。
