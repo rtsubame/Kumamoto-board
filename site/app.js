@@ -2209,7 +2209,11 @@ if (typeof document !== "undefined") {
         `<span class="${tc ? "delay-chip " + tc : "delay-plain"} rank-delay">${delayLabel(e.maxDelayMin)}</span>` +
       `</div>` +
       `<div class="rank-line-row">` +
-        marquee(`${e.origin || ""} ${fmtTime(e.originTime)}発 → ${e.dest || ""} ${fmtTime(e.destTime)}着`, "rank-line") +
+        // バス停名は太字、時刻は標準表示（スペース版と同方式）
+        `<span class="mq rank-line"><span class="mq-inner">` +
+        `<span class="rank-stop">${escapeHtml(e.origin || "")}</span> <span class="tnum">${fmtTime(e.originTime)}</span>発 → ` +
+        `<span class="rank-stop">${escapeHtml(e.dest || "")}</span> <span class="tnum">${fmtTime(e.destTime)}</span>着` +
+        `</span></span>` +
       `</div>` +
       `<div class="rank-sub">${sub.join("")}</div>` +
     `</div>`;

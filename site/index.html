@@ -459,7 +459,8 @@
   .rank-route { max-width: 38%; overflow: hidden; text-overflow: ellipsis; }
   .rank-spacer { flex: 1 1 0; min-width: 0; }
   .rank-line-row { display: flex; min-width: 0; margin: 0.125rem 0 0 2.125rem; }
-  .rank-line { flex: 1 1 0; min-width: 0; font-size: 0.8125rem; font-weight: 700; line-height: 1.25rem; }
+  .rank-line { flex: 1 1 0; min-width: 0; font-size: 0.8125rem; line-height: 1.25rem; }
+  .rank-stop { font-weight: 700; }
   @media (min-width: 640px) { .rank-line { font-size: 0.875rem; } }
   .rank-delay { flex: 0 0 auto; }
   .rank-sub { display: flex; flex-wrap: wrap; gap: 0.125rem 0.75rem; margin: 0.125rem 0 0 2.125rem; color: var(--dim); font-size: 0.75rem; line-height: 1.4; }
@@ -704,7 +705,7 @@
         <div class="legend-sample">
           <div class="rank-row">
             <div class="rank-main"><span class="rank-no tnum">1</span><span class="route-chip rank-route">T2-1</span><span class="rank-spacer"></span><span class="op-chip compact">産交</span><span class="delay-chip tier-sm rank-delay">7分遅れ</span></div>
-            <div class="rank-line-row"><span class="mq rank-line"><span class="mq-inner">熊本駅前 07:35発 → 木山産交 08:20着</span></span></div>
+            <div class="rank-line-row"><span class="mq rank-line"><span class="mq-inner"><span class="rank-stop">熊本駅前</span> <span class="tnum">07:35</span>発 → <span class="rank-stop">木山産交</span> <span class="tnum">08:20</span>着</span></span></div>
             <div class="rank-sub"><span class="rank-running">運行中</span><span>最大遅れ：通町筋 定刻<span class="tnum">07:52</span>発</span><span>最大増加：桜町バスターミナル→通町筋 <span class="tnum">+5分</span></span></div>
           </div>
         </div>
