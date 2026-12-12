@@ -1519,7 +1519,9 @@ function buildDetail(data, dep, rtByOp, dayStart, nowUnix, opts) {
 // あった便（anomaly あり）は、異常区間とそれ以前を除外した後の
 // 正常な実績で計算済みの値が入っており、通常どおり順位付け・集計に
 // 含める（便行に注記を付ける）。
-const RANKING_PAGE_SIZE = 100;
+// 便別一覧の段階表示: 初期50件、「もっと表示」で50件ずつ増やす
+// （当日分・前日分とも同じ。スペース版と同方式）
+const RANKING_PAGE_SIZE = 50;
 
 function rankingValidEntries(day) {
   if (!day || !Array.isArray(day.entries)) return [];
@@ -2196,13 +2198,18 @@ if (typeof document !== "undefined") {
       }
     }
     const tc = tierClass(e.maxDelayMin);
+    // 系統チップの右横には行先テキストを置かない（終点とその定刻は
+    // 下の始発→終点の行にあるため。スペース版と同方式）
     return `<div class="rank-row">` +
       `<div class="rank-main">` +
         `<span class="rank-no tnum">${rank}</span>` +
         (e.route ? `<span class="route-chip rank-route">${escapeHtml(e.route)}</span>` : "") +
-        marquee(`${e.origin || ""} ${fmtTime(e.originTime)}発 → ${e.dest || ""} ${fmtTime(e.destTime)}着`, "rank-line") +
+        `<span class="rank-spacer"></span>` +
         opChip(e.op, true) +
         `<span class="${tc ? "delay-chip " + tc : "delay-plain"} rank-delay">${delayLabel(e.maxDelayMin)}</span>` +
+      `</div>` +
+      `<div class="rank-line-row">` +
+        marquee(`${e.origin || ""} ${fmtTime(e.originTime)}発 → ${e.dest || ""} ${fmtTime(e.destTime)}着`, "rank-line") +
       `</div>` +
       `<div class="rank-sub">${sub.join("")}</div>` +
     `</div>`;
