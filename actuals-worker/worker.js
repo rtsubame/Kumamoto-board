@@ -46,7 +46,11 @@
 //   始発発車遅れ、運行中かどうかを保持し、/ranking で当日分・前日分を
 //   返す。系統別・事業者別集計はフロント側で計算する。
 //   静的メタ情報（系統名・始発／行先・各停の定刻と名前）は前処理が
-//   出力する ranking.json を運行日ごとに1回取得して DO 内に保持する。
+//   出力する ranking.json を DO 内に保持する。同日中に前処理・表示名の
+//   修正がデプロイされても古いメタに固定されないよう、保持分は
+//   30分ごとに再取得し、蓄積済み entry の表示用フィールドも毎回
+//   メタで上書きする（2026-12-13、愛称変換前のメタを保持し続けて
+//   ひのくに号が「産交」表示になった障害への対策）。
 //   取得できるまでは seq と遅れ（秒）・時刻だけを最新値で記録し、
 //   取得後に表示用フィールドを補完する。遅れ（分）は表示時刻同士の差
 //   floor((定刻+遅れ秒)/60)-floor(定刻/60)。
@@ -75,6 +79,10 @@ const EMPTY_CONFIRM_COUNT = 5; // 運行中0便を何回連続で確認したら
 const AFTER_LAST_ETA_SEC = 15 * 60; // 最後の終点到着予測から何秒後に止めてよいか
 const JST_OFFSET_SEC = 9 * 3600;
 const RANKING_META_URL = "https://kumamoto-board.pages.dev/ranking.json";
+// ranking.json 保持分の再取得間隔。同日中のデプロイ（愛称変換の
+// 追加等）を最大この間隔で取り込む。取得時刻が記録されていない
+// 旧保持分は即座に再取得する。
+const RANKING_META_REFRESH_SEC = 30 * 60;
 // 大きな JSON を kv へ保存するときのチャンク文字数。ranking.json は
 // 平日で約3.7MB、ランキング要約は全便観測時で約1.6MBあり、1行に
 // 収めるには大きいため分割する（1チャンク≦約1.3MB）。
@@ -396,6 +404,53 @@ function normalizeRankingEntry(e) {
   return e;
 }
 
+// 系統表示名の愛称変換（前処理 ranking_route_label と同判定）。
+// 愛称変換前のメタで蓄積された entry（r="産交"・rr=null 等）や
+// アーカイブ済みデータでも、API 変換時に表示名を直すための保険。
+// 生コードが無い旧 entry は r 自体を生コードとして扱う。
+function rankingDisplayRoute(route, raw, origin, dest) {
+  const code = String(raw ?? route ?? "").trim();
+  const text = `${route || ""} ${origin || ""} ${dest || ""}`;
+  if (code === "AM") return "あまくさ号";
+  if (code === "TM") return "たかもり号";
+  if (code === "AP-1" || code === "AP-2" || code === "AP-3") return "空港リムジン";
+  if (code === "SS") return "しろめぐりん";
+  if (code === "産交" && (text.includes("西鉄天神") || text.includes("福岡空港"))) {
+    return "ひのくに号";
+  }
+  if (code === "なんぷう号（各停）") return "なんぷう号";
+  if (text.includes("延岡") && (text.includes("高千穂") || text.includes("高森"))) {
+    return "たかちほ号";
+  }
+  if (String(route || "").includes("別府") || String(route || "").includes("由布院")) {
+    return "九州横断バス";
+  }
+  if ((code === "特急" || String(route || "").includes("特急")) && text.includes("大分")) {
+    return "やまびこ号";
+  }
+  return route || code;
+}
+
+// 蓄積済み entry の表示用フィールドを現在のメタで上書きする。
+// フィードから消えた終了済み便は processRankingEvents が呼ばれない
+// ため、ここで直さないと古いメタ由来の表示名（愛称変換前の
+// 「産交」等）が残り続ける。更新した便数を返す。
+function refreshRankingDisplayFields(state, meta) {
+  if (!meta || meta.serviceDate !== state.serviceDate || !meta.trips) return 0;
+  let refreshed = 0;
+  for (const [id, e] of Object.entries(state.entries)) {
+    const mt = meta.trips[id];
+    if (!mt) continue;
+    const rr = mt.rr !== undefined ? mt.rr : null;
+    if (e.r !== mt.r || e.rr !== rr || e.o !== mt.o || e.ot !== mt.ot ||
+        e.d !== mt.d || e.dt !== mt.dt) {
+      e.r = mt.r; e.rr = rr; e.o = mt.o; e.ot = mt.ot; e.d = mt.d; e.dt = mt.dt;
+      refreshed++;
+    }
+  }
+  return refreshed;
+}
+
 // 遅れ（分）は表示時刻同士の差。メタ（定刻）が無い場合は
 // floor(遅れ秒/60) を仮値とする（メタ取得後の補完で再計算される）。
 function delayMinutes(schedSec, delaySec) {
@@ -656,6 +711,8 @@ function accumulateRanking(state, feeds, nowUnix, meta) {
     state.totalTrips = metaOk.totalTrips !== null && metaOk.totalTrips !== undefined
       ? metaOk.totalTrips : Object.keys(metaOk.trips).length;
     collapsePendingRanking(state, metaOk, nowUnix);
+    // 終了済み便も含め、表示用フィールドを現在のメタに揃える
+    refreshRankingDisplayFields(state, metaOk);
   }
   let anyTuOk = false;
 
@@ -784,7 +841,13 @@ function rankingDayToApi(state) {
     normalizeRankingEntry(e);
     if (e.md === null || e.r === null) continue;
     entries.push({
-      id, op: e.op, route: e.r, routeRaw: e.rr, origin: e.o, originTime: e.ot,
+      id, op: e.op,
+      // 愛称変換前のメタで蓄積された分もここで表示名を直す。
+      // 生コードが無い旧 entry は元の r を生コードとして返す
+      // （系統別集計・フィルターの単位を保つ）。
+      route: rankingDisplayRoute(e.r, e.rr, e.o, e.d),
+      routeRaw: e.rr ?? e.r,
+      origin: e.o, originTime: e.ot,
       dest: e.d, destTime: e.dt,
       maxDelayMin: e.md, maxStop: e.mn, maxStopSched: e.msc, maxKind: e.mk,
       running: !e.fin && !e.canc,
@@ -977,35 +1040,48 @@ export class ActualsStore {
     if (!meta || meta.serviceDate !== serviceDate ||
         !Array.isArray(meta.names) || !meta.trips) return null;
     meta.totalTrips = Object.keys(meta.trips).length;
+    // 取得時刻はヘッダに記録する（旧保持分には無い＝即再取得対象）
+    meta.fetchedAt = Number.isFinite(header.fetchedAt) ? header.fetchedAt : null;
     this.rankingMeta = meta;
     return meta;
   }
-  // 当運行日の ranking.json を確保する。保持分があればそれを使い、
-  // 無ければ1回だけ取得して DO 内に保持する。取得失敗・運行日不一致
-  // （デプロイ前で前日分が返る等）の場合は null を返し、次回観測で
-  // 再試行する。その間は seq と遅れだけ記録される。
+  // 当運行日の ranking.json を確保する。保持分が新しければそれを使い、
+  // 無い・古い（RANKING_META_REFRESH_SEC 超過、または取得時刻の記録が
+  // 無い旧保持分）場合は再取得して DO 内に保持する。同日中に
+  // 愛称変換等の修正がデプロイされても古いメタに固定されないため。
+  // 再取得に失敗した場合は保持分があればそれを使い続ける。保持分も
+  // 無く取得失敗・運行日不一致（デプロイ前で前日分が返る等）の
+  // 場合は null を返し、次回観測で再試行する。その間は seq と
+  // 遅れだけ記録される。
   async ensureRankingMeta(serviceDate) {
     const stored = this.loadStoredRankingMeta(serviceDate);
-    if (stored) return stored;
+    const nowSec = Math.floor(Date.now() / 1000);
+    if (stored && Number.isFinite(stored.fetchedAt) &&
+        nowSec - stored.fetchedAt < RANKING_META_REFRESH_SEC) {
+      return stored;
+    }
     try {
       const res = await fetch(`${RANKING_META_URL}?t=${Math.floor(Date.now() / 1000)}`, {
         cf: { cacheTtl: 0, cacheEverything: false },
         headers: { "Cache-Control": "no-cache" },
       });
-      if (!res.ok) return null;
+      if (!res.ok) return stored;
       const meta = await res.json();
       if (!meta || meta.serviceDate !== serviceDate ||
           !Array.isArray(meta.names) || !meta.trips ||
           typeof meta.trips !== "object") {
-        return null;
+        return stored;
       }
       const totalTrips = Object.keys(meta.trips).length;
-      this.putJsonChunked("rankingMeta", meta, { serviceDate, totalTrips });
+      const fetchedAt = Math.floor(Date.now() / 1000);
+      this.putJsonChunked("rankingMeta", meta,
+        { serviceDate, totalTrips, fetchedAt });
       meta.totalTrips = totalTrips;
+      meta.fetchedAt = fetchedAt;
       this.rankingMeta = meta;
       return meta;
     } catch (_e) {
-      return null;
+      return stored;
     }
   }
   // --- 遅延ランキング90日アーカイブ ---
@@ -1038,7 +1114,10 @@ export class ActualsStore {
       return false;
     }
     const meta = this.loadStoredRankingMeta(state.serviceDate);
-    if (meta) collapsePendingRanking(state, meta, nowUnix);
+    if (meta) {
+      collapsePendingRanking(state, meta, nowUnix);
+      refreshRankingDisplayFields(state, meta);
+    }
     const archived = archiveRankingState(state, nowUnix);
     this.putJsonChunked(this.archiveKey(state.serviceDate), archived,
       { serviceDate: state.serviceDate, finalized: true });
@@ -1298,5 +1377,6 @@ export const __test = {
   feedHealthOf, normalizeRankingEntry, processRankingEvents,
   detectRankingAnomaly, emptyRankingEntry,
   archiveRankingState, noteRankingHealth, rankingDateRetained, addDaysStr,
+  rankingDisplayRoute, refreshRankingDisplayFields,
   RANKING_EARLIEST_DATE, RANKING_RETENTION_DAYS,
 };

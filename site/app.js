@@ -1523,10 +1523,42 @@ function buildDetail(data, dep, rtByOp, dayStart, nowUnix, opts) {
 // （当日分・前日分とも同じ。スペース版と同方式）
 const RANKING_PAGE_SIZE = 50;
 
+// 系統表示名の愛称変換（前処理・蓄積側と同判定）。愛称変換前の
+// メタで蓄積された entry（route="産交"・routeRaw=null 等）や
+// アーカイブ済みデータでも表示名を直すための保険。
+function rankingDisplayRoute(e) {
+  const route = e.route || "";
+  const code = String(e.routeRaw ?? route).trim();
+  const text = `${route} ${e.origin || ""} ${e.dest || ""}`;
+  if (code === "AM") return "あまくさ号";
+  if (code === "TM") return "たかもり号";
+  if (code === "AP-1" || code === "AP-2" || code === "AP-3") return "空港リムジン";
+  if (code === "SS") return "しろめぐりん";
+  if (code === "産交" && (text.includes("西鉄天神") || text.includes("福岡空港"))) {
+    return "ひのくに号";
+  }
+  if (code === "なんぷう号（各停）") return "なんぷう号";
+  if (text.includes("延岡") && (text.includes("高千穂") || text.includes("高森"))) {
+    return "たかちほ号";
+  }
+  if (route.includes("別府") || route.includes("由布院")) return "九州横断バス";
+  if ((code === "特急" || route.includes("特急")) && text.includes("大分")) {
+    return "やまびこ号";
+  }
+  return route || code;
+}
 function rankingValidEntries(day) {
   if (!day || !Array.isArray(day.entries)) return [];
-  return day.entries.filter((e) => e &&
-    Number.isFinite(e.maxDelayMin) && Number.isFinite(e.originTime));
+  return day.entries
+    .filter((e) => e &&
+      Number.isFinite(e.maxDelayMin) && Number.isFinite(e.originTime))
+    .map((e) => ({
+      ...e,
+      route: rankingDisplayRoute(e),
+      // 生コードが無い旧 entry は元の route を生コードとして扱う
+      // （系統別集計・フィルターの単位を保つ）
+      routeRaw: e.routeRaw ?? e.route ?? "",
+    }));
 }
 // 便別一覧: 最大遅れ1分以上、最大遅れ降順、同点は始発時刻順
 function sortRankingEntries(entries) {
@@ -1645,6 +1677,7 @@ if (typeof module !== "undefined" && module.exports) {
     progressLabelFor, observedProgressFor,
     buildRankingView, sortRankingEntries, aggregateRanking, RANKING_PAGE_SIZE,
     rankingRouteKey, rankingRouteLabel, rankingRouteOptions, filterRankingEntries,
+    rankingDisplayRoute, rankingValidEntries,
     dayStartUnix, operatingDayStartUnix, isBeforeOperatingDay,
     fmtTime, fmtDayTime, FEATURED_DESTINATIONS,
   };
