@@ -2261,43 +2261,43 @@ if (typeof document !== "undefined") {
     return `${+m[1]}年${+m[2]}月${+m[3]}日（${dow}）`;
   }
   function rankingEntryHtml(e, rank) {
-    const sub = [];
+    // 3行構成: 1行目 順位・運行会社・系統番号・始発→終点（マーキーなし、
+    // 横幅が足りなければ改行）／2行目 遅れ分数＋最大遅れ地点（バッジも
+    // ここ）／3行目 最大増加（ある場合のみ）
+    const maxLine = [];
     if (e.anomaly) {
       // 実績異常区間を除外して計算した便: 理由を注記する
       const a = e.anomaly;
-      sub.push(`<span class="rank-ref-badge">実績異常区間を除外</span>`);
-      sub.push(`<span>${escapeHtml(a.from || "")}〜${escapeHtml(a.to || "")}の${a.count}停留所の通過実績が同一時刻（${fmtJstMonthDayTime(a.time * 1000)}）のため、その区間とそれ以前を除いて計算</span>`);
+      maxLine.push(`<span class="rank-ref-badge">実績異常区間を除外</span>`);
+      maxLine.push(`<span>${escapeHtml(a.from || "")}〜${escapeHtml(a.to || "")}の${a.count}停留所の通過実績が同一時刻（${fmtJstMonthDayTime(a.time * 1000)}）のため、その区間とそれ以前を除いて計算</span>`);
     }
-    if (e.running) sub.push(`<span class="rank-running">運行中</span>`);
+    if (e.running) maxLine.push(`<span class="rank-running">運行中</span>`);
+    const tc = tierClass(e.maxDelayMin);
+    maxLine.push(`<span class="${tc ? "delay-chip " + tc : "delay-plain"} rank-delay">${delayLabel(e.maxDelayMin)}</span>`);
     const kindLabel = e.maxKind === "arr" ? "着" : "発";
-    sub.push(`<span>最大遅れ：${escapeHtml(e.maxStop || "")} 定刻<span class="tnum">${fmtTime(e.maxStopSched)}</span>${kindLabel}</span>`);
+    maxLine.push(`<span>最大遅れ：${escapeHtml(e.maxStop || "")} 定刻<span class="tnum">${fmtTime(e.maxStopSched)}</span>${kindLabel}</span>`);
     // 最大増加は最大の1件だけ（始発発車遅れも候補として競わせ済み）
+    let incLine = "";
     if (Number.isFinite(e.incMin) && e.incMin > 0 && e.incTo) {
       if (e.incOrigin) {
-        sub.push(`<span>最大増加：始発${escapeHtml(e.incTo)}発車時点で<span class="tnum">+${e.incMin}分</span>（定刻比）</span>`);
+        incLine = `<span>最大増加：始発${escapeHtml(e.incTo)}発車時点で<span class="tnum">+${e.incMin}分</span>（定刻比）</span>`;
       } else if (e.incFrom) {
-        sub.push(`<span>最大増加：${escapeHtml(e.incFrom)}→${escapeHtml(e.incTo)} <span class="tnum">+${e.incMin}分</span></span>`);
+        incLine = `<span>最大増加：${escapeHtml(e.incFrom)}→${escapeHtml(e.incTo)} <span class="tnum">+${e.incMin}分</span></span>`;
       }
     }
-    const tc = tierClass(e.maxDelayMin);
-    // 系統チップの右横には行先テキストを置かない（終点とその定刻は
-    // 下の始発→終点の行にあるため。スペース版と同方式）
     return `<div class="rank-row">` +
       `<div class="rank-main">` +
         `<span class="rank-no tnum">${rank}</span>` +
-        (e.route ? `<span class="route-chip rank-route">${escapeHtml(e.route)}</span>` : "") +
-        `<span class="rank-spacer"></span>` +
         opChip(e.op, true) +
-        `<span class="${tc ? "delay-chip " + tc : "delay-plain"} rank-delay">${delayLabel(e.maxDelayMin)}</span>` +
-      `</div>` +
-      `<div class="rank-line-row">` +
-        // バス停名は太字、時刻は標準表示（スペース版と同方式）
-        `<span class="mq rank-line"><span class="mq-inner">` +
+        (e.route ? `<span class="route-chip rank-route">${escapeHtml(e.route)}</span>` : "") +
+        // バス停名は太字、時刻は標準表示。マーキーは使わず改行する
+        `<span class="rank-line">` +
         `<span class="rank-stop">${escapeHtml(e.origin || "")}</span> <span class="tnum">${fmtTime(e.originTime)}</span>発 → ` +
         `<span class="rank-stop">${escapeHtml(e.dest || "")}</span> <span class="tnum">${fmtTime(e.destTime)}</span>着` +
-        `</span></span>` +
+        `</span>` +
       `</div>` +
-      `<div class="rank-sub">${sub.join("")}</div>` +
+      `<div class="rank-sub">${maxLine.join("")}</div>` +
+      (incLine ? `<div class="rank-sub">${incLine}</div>` : "") +
     `</div>`;
   }
   function rankingAggHtml(title, groups, isRoute) {
