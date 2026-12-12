@@ -1,0 +1,15 @@
+# 熊本バス発車案内（外部公開版）— Cloudflare Pages プロジェクト設定
+# daily.yml の `wrangler pages deploy site --project-name kumamoto-board`
+# がこの設定を読み、実績蓄積 Durable Object へのバインディング
+# （env.ACTUALS）を Pages 側 _worker.js に渡す。
+# DO クラス本体は actuals-worker/ の別 Worker（kumamoto-board-actuals）
+# で定義し、script_name で参照する。Pages 内では DO クラスを定義できない。
+
+name = "kumamoto-board"
+pages_build_output_dir = "site"
+compatibility_date = "2025-01-01"
+
+[[durable_objects.bindings]]
+name = "ACTUALS"
+class_name = "ActualsStore"
+script_name = "kumamoto-board-actuals"

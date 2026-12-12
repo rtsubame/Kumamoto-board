@@ -172,9 +172,51 @@ async function handleRtRelay(request, ctx) {
   return response;
 }
 
+const ACTUALS_CACHE_KEY_URL = "https://rt-cache.local/api/actuals";
+const ACTUALS_CACHE_TTL_SECONDS = 90;
+
+// GET /api/actuals: 実績蓄積 Durable Object（actuals-worker/）の
+// その運行日分の実績ブロブを返す。90秒共有キャッシュで、訪問者数に
+// かかわらず DO への読み取りを抑える。バインディング未設定（デプロイ
+// 前など）の場合は 404 を返し、フロントは実績なしで表示継続する。
+async function handleActuals(request, env, ctx) {
+  if (!env.ACTUALS) {
+    return new Response(JSON.stringify({ error: "actuals not configured" }), {
+      status: 404,
+      headers: { "Content-Type": "application/json" },
+    });
+  }
+  const cache = caches.default;
+  const cacheKey = new Request(ACTUALS_CACHE_KEY_URL, { method: "GET" });
+  const cached = await cache.match(cacheKey);
+  if (cached) return cached;
+  const stub = env.ACTUALS.get(env.ACTUALS.idFromName("kumamoto-board-actuals"));
+  const upstream = await stub.fetch("https://actuals.local/actuals");
+  const body = await upstream.text();
+  const response = new Response(body, {
+    status: upstream.status,
+    headers: {
+      "Content-Type": "application/json",
+      "Cache-Control": `public, s-maxage=${ACTUALS_CACHE_TTL_SECONDS}`,
+    },
+  });
+  if (upstream.ok) ctx.waitUntil(cache.put(cacheKey, response.clone()));
+  return response;
+}
+
 export default {
   async fetch(request, env, ctx) {
     const url = new URL(request.url);
+
+    if (url.pathname === "/api/actuals") {
+      if (request.method !== "GET") {
+        return new Response("Not Found", {
+          status: 404,
+          headers: { "Content-Type": "text/plain; charset=utf-8" },
+        });
+      }
+      return handleActuals(request, env, ctx);
+    }
 
     // /api/rt だけ中継処理を行う。
     if (url.pathname === "/api/rt") {

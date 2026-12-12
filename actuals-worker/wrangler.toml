@@ -1,0 +1,23 @@
+# 熊本バス発車案内（外部公開版）— 実績蓄積 Worker の設定
+# Durable Objects（SQLite）＋アラームで1分間隔観測する。
+# デプロイ: このディレクトリで `wrangler deploy`
+# （GitHub Actions 経由の場合は daily.yml に同コマンドのステップを追加）
+
+name = "kumamoto-board-actuals"
+main = "worker.js"
+compatibility_date = "2025-01-01"
+workers_dev = true
+
+# ウォッチドッグ: アラームチェーンが切れていたら復旧させる。
+# 運行終了後の停止状態では DO 側が再開時刻まで観測しないため、
+# この cron が勝手に観測を再開させることはない。
+[triggers]
+crons = ["*/30 * * * *"]
+
+[[durable_objects.bindings]]
+name = "ACTUALS"
+class_name = "ActualsStore"
+
+[[migrations]]
+tag = "v1"
+new_sqlite_classes = ["ActualsStore"]
