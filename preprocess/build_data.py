@@ -67,6 +67,29 @@
     }, ...
   ]
 }
+
+あわせて --out と同じディレクトリへ ranking.json（遅延ランキング用の
+全便メタ情報）も書き出す。対象停留所を通らない便も含め、その運行日に
+運行する4事業者の全便が対象（参考行は含まない）。daily.yml は site/
+ごとデプロイするため、ワークフロー変更なしで一緒に公開される。
+{
+  "serviceDate": "2026-12-12",
+  "generatedAt": 1796... (unix秒),
+  "names": ["停留所名", ...],   # s の第2要素が指す辞書
+  "trips": {
+    "<op>:<trip_id>": {
+      "r": "系統表示名（フィード表記そのまま。スラッシュ併記は解決しない）",
+      "o": "始発地名", "ot": 始発発車秒（運行日0:00起点）,
+      "d": "行先名（終点停留所名）", "dt": 終着到着秒,
+      "s": [[stop_sequence, namesのindex, 到着秒, 発車秒], ...]  # 停車順
+           # 到着秒は arrival_time（無ければ departure_time）、
+           # 発車秒は departure_time（無ければ arrival_time）
+    }, ...
+  }
+}
+実績蓄積 Worker（actuals-worker/）が運行日ごとに1回取得し、
+GTFS-RT の遅れ（秒）を表示時刻同士の差（分）へ換算したり、
+最大遅れの停留所名・定刻や始発／終点情報を補完したりするのに使う。
 """
 import argparse
 import csv
@@ -747,6 +770,18 @@ def main():
     platforms = {p: set() for p in TARGET_PARENTS}
     all_fares = {}
     stats = {}
+    # 遅延ランキング用メタ（ranking.json）: 対象停留所を通らない便も含む全便
+    ranking_names = []
+    ranking_name_index = {}
+    ranking_trips = {}
+
+    def ranking_name_idx(name):
+        idx = ranking_name_index.get(name)
+        if idx is None:
+            idx = len(ranking_names)
+            ranking_name_index[name] = idx
+            ranking_names.append(name)
+        return idx
     loop_trips = []       # 都市バスO系統便（連続運行ペア事前計算用）
     toshi_service_days = {}  # service_id -> 曜日フラグ[月..日]
 
@@ -805,6 +840,28 @@ def main():
             if not entries:
                 continue
             entries.sort(key=lambda r: int(r["stop_sequence"]))
+            # --- ランキング用メタ（全便。対象停留所の有無で絞らない） ---
+            # 系統表示名はフィード表記そのまま（route_code。スラッシュ併記の
+            # 解決も愛称変換もしない: ランキングは便単位の集計であり、
+            # 乗車停留所による解決が定義できないため）。
+            r_stops = []
+            for r in entries:
+                arr = parse_hms(r.get("arrival_time"))
+                dep = parse_hms(r.get("departure_time"))
+                r_stops.append([
+                    int(r["stop_sequence"]),
+                    ranking_name_idx(stops.get(r["stop_id"], "")),
+                    arr if arr is not None else dep,
+                    dep if dep is not None else arr,
+                ])
+            ranking_trips[f"{op}:{tid}"] = {
+                "r": route_code.get(trow["route_id"], ""),
+                "o": stops.get(entries[0]["stop_id"], ""),
+                "ot": r_stops[0][3],
+                "d": stops.get(entries[-1]["stop_id"], "") or trow.get("trip_headsign", ""),
+                "dt": r_stops[-1][2],
+                "s": r_stops,
+            }
             parents_hit = {r["stop_id"].split("_")[0] for r in entries}
             hit = parents_hit & set(TARGET_PARENTS)
             if not hit:
@@ -926,9 +983,10 @@ def main():
     stats["reference"] = {"trips": len(ref_trips), "caution": bool(caution)}
     print(f"reference: trips={len(ref_trips)} caution={bool(caution)}", file=sys.stderr)
 
+    generated_at = int(time.time())
     out_obj = {
         "serviceDate": target.isoformat(),
-        "generatedAt": int(time.time()),
+        "generatedAt": generated_at,
         "stops": {
             p: {"name": name, "platforms": sorted(platforms[p], key=lambda x: int(x))}
             for p, name in TARGET_PARENTS.items()
@@ -946,6 +1004,26 @@ def main():
     with open(args.out, "wb") as f:
         f.write(raw)
     print(f"wrote {args.out}: {len(raw)} bytes (gzip {len(gzip.compress(raw, 9))} bytes), trips={len(all_trips)}")
+
+    # --- ランキング用メタ（--out と同じディレクトリへ ranking.json） ---
+    # data.json 自体は増やさない。site/ ごとデプロイされるため
+    # daily.yml の変更なしで一緒に公開される。
+    ranking_obj = {
+        "serviceDate": target.isoformat(),
+        "generatedAt": generated_at,
+        "names": ranking_names,
+        "trips": ranking_trips,
+    }
+    ranking_path = os.path.join(os.path.dirname(os.path.abspath(args.out)), "ranking.json")
+    ranking_raw = json.dumps(ranking_obj, ensure_ascii=False, separators=(",", ":")).encode("utf-8")
+    with open(ranking_path, "wb") as f:
+        f.write(ranking_raw)
+    stats["ranking"] = {"trips": len(ranking_trips), "names": len(ranking_names),
+                        "bytes": len(ranking_raw),
+                        "gzipBytes": len(gzip.compress(ranking_raw, 9))}
+    print(f"wrote {ranking_path}: {len(ranking_raw)} bytes "
+          f"(gzip {len(gzip.compress(ranking_raw, 9))} bytes), "
+          f"trips={len(ranking_trips)} names={len(ranking_names)}")
     print(json.dumps(stats, ensure_ascii=False))
 
 
