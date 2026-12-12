@@ -9,6 +9,11 @@
  *   終点側エントリが始発側を上書きする実バグになる）。
  * - 実測・予測・到着予測は「その停留所自身のエントリ」からのみ作る。
  * - 並び順は全表面で定刻順。
+ * - 現在位置は車両位置・記録済み発車／到着実績・終点到着記録のうち
+ *   最も進んだ位置で統一判定し、発車実績が記録されている便は
+ *   詳細ヘッダー・まとめ行・主な行先チャンクで「定刻→実績」表示にする。
+ * - 遅延実績ランキングは /api/ranking（当日分／前日分）を
+ *   表示を開いた時と表示中の定期更新（60秒スロットル）でのみ取得する。
  *
  * 合体ロジックはDOMから分離してあり、Nodeでの単体検証も可能。
  */
@@ -161,12 +166,133 @@ function measuredDelayMinutes(trip, rt, rawId, dayStart, nowUnix, capExclusive) 
         ? schedUnix + upd.depDelay
         : null;
     if (actualUnix === null) continue;
-    if (actualUnix <= nowUnix) return Math.round((actualUnix - schedUnix) / 60);
+    // 遅れ分は表示 "HH:MM" 同士の差で数える（秒の丸めはしない）
+    if (actualUnix <= nowUnix) return displayedDiffMin(actualUnix, schedUnix, dayStart);
   }
   return null;
 }
 
-function positionFor(origin, vehicle, stopIndex) {
+/**
+ * 現在位置の統一判定（2026-12-12 スペース版改良の移植）。
+ * 車両位置・記録済み発車／到着実績（端末内観測＋サーバー蓄積）・
+ * 終点到着記録・RTスナップショット上の過去実績のうち、最も進んだ
+ * 位置を1つ選ぶ。車両位置が実績より遅れていても実績側を採用する。
+ *
+ * 候補は {index, state, source, score}:
+ * - state: "stopped"（その停留所に停車／到着）| "departed"（その停留所を
+ *   発車済み）| "terminus"（終点到着記録）
+ * - score: 停車=2*index、発車=2*index+1、終点到着=2*終点+2。
+ *   同点では車両位置を優先し、従来の表示ラベルを変えない。
+ * opts.excludeRtDepartureAt: そのindexのRT発車時刻だけでは発車確認に
+ * しない（始発停留所。予測時刻が過ぎただけの可能性があるため。
+ * 記録済み実績・車両が先へ進んだ場合は確認になる）。
+ */
+function furthestProgress(trip, rt, rawId, dayStart, nowUnix, vehicle, obs, opts) {
+  const options = opts || {};
+  const lastIdx = trip.seq.length - 1;
+  let best = null;
+  const consider = (index, state, source, priority) => {
+    if (index === null || index === undefined || index < 0 || index > lastIdx) return;
+    const score = state === "terminus" ? 2 * lastIdx + 2
+      : 2 * index + (state === "departed" ? 1 : 0);
+    if (!best || score > best.score ||
+        (score === best.score && priority < best.priority)) {
+      best = { index, state, source, score, priority };
+    }
+  };
+  if (vehicle && vehicle.index !== null && vehicle.index !== undefined) {
+    consider(vehicle.index,
+      vehicle.status === "STOPPED_AT" ? "stopped" : "departed", "vehicle", 0);
+  }
+  if (obs) {
+    if (obs.vehIndex !== null && obs.vehIndex !== undefined) {
+      consider(obs.vehIndex,
+        obs.vehStatus === "STOPPED_AT" ? "stopped" : "departed", "obsVehicle", 1);
+    }
+    if (obs.terminus) consider(lastIdx, "terminus", "terminus", 2);
+    const idxBySeq = new Map(trip.seq.map((e, i) => [String(e[1]), i]));
+    for (const [seq, t] of Object.entries(obs.actuals || {})) {
+      if (t === null || t === undefined || t > nowUnix) continue;
+      const i = idxBySeq.get(String(seq));
+      if (i !== undefined) consider(i, "departed", "actual", 2);
+    }
+    for (const [seq, t] of Object.entries(obs.arrivals || {})) {
+      if (t === null || t === undefined || t > nowUnix) continue;
+      const i = idxBySeq.get(String(seq));
+      if (i !== undefined && i > 0) consider(i, "stopped", "arrival", 2);
+    }
+  }
+  if (rt) {
+    // RT候補は末尾から探し、最初に見つかったものが最も進んだ候補
+    // （発車 2i+1 > 到着 2i > 前停発車 2i-1）なのでそこで打ち切る
+    for (let i = lastIdx; i >= 0; i--) {
+      const e = trip.seq[i];
+      if (e[2] === null || e[2] === undefined) continue;
+      const schedUnix = dayStart + e[2];
+      const upd = updFor(rt, rawId, e[1], schedUnix);
+      if (!upd || !upd.hasStu || upd.tripCancelled || upd.stopSkipped) continue;
+      const depUnix = upd.depTime !== null && upd.depTime !== undefined
+        ? upd.depTime
+        : upd.depDelay !== null && upd.depDelay !== undefined
+          ? schedUnix + upd.depDelay : null;
+      if (depUnix !== null && depUnix <= nowUnix &&
+          i !== options.excludeRtDepartureAt) {
+        consider(i, "departed", "rtActual", 3);
+        break;
+      }
+      if (i > 0) {
+        const arrSec = arrivalSecAt(trip, e);
+        const arrUnix = upd.arrTime !== null && upd.arrTime !== undefined
+          ? upd.arrTime
+          : upd.arrDelay !== null && upd.arrDelay !== undefined &&
+              arrSec !== null && arrSec !== undefined
+            ? dayStart + arrSec + upd.arrDelay : null;
+        if (arrUnix !== null && arrUnix <= nowUnix) {
+          consider(i, "stopped", "rtArrival", 3);
+          break;
+        }
+      }
+    }
+  }
+  return best;
+}
+
+// 最も進んだ位置から、乗車停留所より手前の現在位置ラベルを作る。
+function positionLabelFromFurthest(f, origin, stopIndex) {
+  if (origin || !f || stopIndex === null || stopIndex === undefined) return null;
+  if (f.index < stopIndex) {
+    const behind = Math.min(stopIndex - f.index, 199);
+    return f.state === "stopped" ? behind + "停前に停車中" : behind + "停前を発車";
+  }
+  if (f.index === stopIndex && f.state === "stopped") return "停車中";
+  return null;
+}
+
+// 最も進んだ位置から、発車済み便の進捗「○停先」/「終点到着」を作る。
+// 実績で発車した停留所は次の停留所へ向かっている分まで数え、
+// 車両位置は従来どおり車両の停留所までの停数で数える。
+function progressLabelFromFurthest(f, stopIndex, lastIdx) {
+  if (!f || stopIndex < 0) return null;
+  if (f.state === "terminus") return "終点到着";
+  const isActual = f.source === "actual" || f.source === "arrival" ||
+    f.source === "rtActual" || f.source === "rtArrival";
+  if (f.index > stopIndex) {
+    if (f.index >= lastIdx && (f.state === "stopped" || isActual)) return "終点到着";
+    const ahead = isActual && f.state === "departed"
+      ? f.index + 1 - stopIndex
+      : f.index - stopIndex;
+    return Math.min(ahead, 199) + "停先";
+  }
+  // 乗車停留所の発車実績が記録されていれば、次停へ向かう「1停先」。
+  // 車両位置が乗車停留所で停車中でないだけでは発車確認にしない。
+  if (f.index === stopIndex && f.state === "departed" && isActual) {
+    return stopIndex >= lastIdx ? "終点到着" : "1停先";
+  }
+  return null;
+}
+
+function positionFor(origin, vehicle, stopIndex, furthest) {
+  if (furthest !== undefined) return positionLabelFromFurthest(furthest, origin, stopIndex);
   if (origin) return null;
   if (!vehicle || vehicle.index === null || vehicle.index === undefined || stopIndex === null) return null;
   const behind = stopIndex - vehicle.index;
@@ -193,50 +319,20 @@ function debugDelayMinutes(tripId, stopId) {
   return 10 + (v % 6);
 }
 
-// 発車済み便の進捗「○停先」/「終点到着」（スペース版 progressLabelFor）。
-// 車両位置があればそれだけ、無ければ乗車停留所より先の実績から。
-function progressLabelFor(trip, rt, rawId, dayStart, nowUnix, stopIndex, vehicle) {
-  const lastIdx = trip.seq.length - 1;
+// 発車済み便の進捗「○停先」/「終点到着」。
+// 車両位置・実績・終点到着記録のうち最も進んだ位置から作る
+// （車両が乗車停留所より手前でも、先の実績があればそちらを採用）。
+function progressLabelFor(trip, rt, rawId, dayStart, nowUnix, stopIndex, vehicle, obs) {
   if (stopIndex < 0) return null;
-  if (vehicle && vehicle.index !== null && vehicle.index !== undefined) {
-    const k = vehicle.index;
-    if (k > stopIndex) {
-      if (k >= lastIdx && vehicle.status === "STOPPED_AT") return "終点到着";
-      return Math.min(k - stopIndex, 199) + "停先";
-    }
-    return null;
-  }
-  for (let i = lastIdx; i > stopIndex; i--) {
-    const e = trip.seq[i];
-    if (e[2] === null || e[2] === undefined) continue;
-    const schedUnix = dayStart + e[2];
-    const upd = updFor(rt, rawId, e[1], schedUnix);
-    if (!upd || !upd.hasStu || upd.tripCancelled || upd.stopSkipped) continue;
-    const actualUnix = upd.depTime !== null && upd.depTime !== undefined
-      ? upd.depTime
-      : upd.depDelay !== null && upd.depDelay !== undefined
-        ? schedUnix + upd.depDelay
-        : null;
-    if (actualUnix === null || actualUnix > nowUnix) continue;
-    if (i >= lastIdx) return "終点到着";
-    return Math.min(i + 1 - stopIndex, 199) + "停先";
-  }
-  return null;
+  const f = furthestProgress(trip, rt, rawId, dayStart, nowUnix, vehicle, obs,
+    { excludeRtDepartureAt: stopIndex === 0 ? 0 : undefined });
+  return progressLabelFromFurthest(f, stopIndex, trip.seq.length - 1);
 }
 function observedProgressFor(obs, trip, stopIndex) {
   if (!obs || stopIndex < 0) return null;
-  const lastIdx = trip.seq.length - 1;
-  if (obs.terminus) return "終点到着";
-  if (obs.vehIndex !== null && obs.vehIndex !== undefined && obs.vehIndex > stopIndex) {
-    return Math.min(obs.vehIndex - stopIndex, 199) + "停先";
-  }
-  for (let i = lastIdx; i > stopIndex; i--) {
-    const e = trip.seq[i];
-    if (!obs.actuals || obs.actuals[String(e[1])] === undefined) continue;
-    if (i >= lastIdx) return "終点到着";
-    return Math.min(i + 1 - stopIndex, 199) + "停先";
-  }
-  return null;
+  const f = furthestProgress(trip, null, null, 0, Number.MAX_SAFE_INTEGER,
+    null, obs, {});
+  return progressLabelFromFurthest(f, stopIndex, trip.seq.length - 1);
 }
 
 // 便×対象停留所の発車エントリ一覧（定刻順）
@@ -332,13 +428,13 @@ function enrichDeparture(dep, ctx) {
     ? displayedDiffMin(predictedUnix, schedUnix, dayStart)
     : null;
   const vehicle = vehicleFor(rt, rawId, trip);
-  // 進捗（○停先/終点到着）。始発便では予測時刻ゲートなしで判定し、
-  // これが「実際に発車した」RT確認になる（始発便の発車済み判定）。
-  let progress = null;
-  if (!cancelled && !skipped && (predictedUnix < nowUnix || base.originStop)) {
-    progress = progressLabelFor(trip, rt, rawId, dayStart, nowUnix, dep.idx, vehicle);
-    if (!progress && obs) progress = observedProgressFor(obs, trip, dep.idx);
-  }
+  // 現在位置・進捗は、車両位置・記録済み発車／到着実績・終点到着記録の
+  // うち最も進んだ位置で統一判定する。始発便では乗車停留所自身のRT
+  // 発車時刻だけでは確認にしない（予測時刻が過ぎただけの可能性がある）。
+  const furthest = cancelled || skipped ? null
+    : furthestProgress(trip, rt, rawId, dayStart, nowUnix, vehicle, obs,
+        { excludeRtDepartureAt: base.originStop ? dep.idx : undefined });
+  const progress = progressLabelFromFurthest(furthest, dep.idx, trip.seq.length - 1);
   const departureConfirmed = base.originStop && progress !== null;
   const originThreshold = base.originStop
     ? nextMinuteBoundary(
@@ -347,29 +443,42 @@ function enrichDeparture(dep, ctx) {
           : predictedUnix)
     : null;
   const originBoundaryPassed = originThreshold !== null && originThreshold <= nowUnix;
-  // 実測: 車両位置でcap。未確認の始発便は自停留所を実測に含めない
-  // （予測の秒が来ただけでは発車していない可能性があるため）。
-  const cap = vehicle && vehicle.index !== null
-    ? vehicle.index
+  // 実測: 最も進んだ位置までを対象にする。未確認の始発便は自停留所を
+  // 実測に含めない（予測の秒が来ただけでは発車していない可能性があるため）。
+  const cap = furthest
+    ? furthest.index + 1
     : base.originStop && !departureConfirmed
       ? dep.idx
       : dep.idx + 1;
-  const measured = cancelled ? null
+  let measured = cancelled ? null
     : measuredDelayMinutes(trip, rt, rawId, dayStart, nowUnix, cap);
-  // 実績: 乗車停留所自身のエントリの時刻が過ぎたら記録済み実績。
-  // 始発便はRT確認か表示分の終了までは実績にしない。
+  if (measured === null && !cancelled && !skipped && obs && obs.actuals) {
+    // RTが消えた後も、記録済み発車実績のうち最も先のものから実測を作る
+    // （遅れ分は表示時刻同士の差）。
+    for (let i = Math.min(cap, trip.seq.length) - 1; i >= 0; i--) {
+      const t = obs.actuals[String(trip.seq[i][1])];
+      if (t === undefined || t === null || t > nowUnix) continue;
+      if (base.originStop && i === dep.idx && !departureConfirmed &&
+          !originBoundaryPassed) continue;
+      measured = displayedDiffMin(t, dayStart + trip.seq[i][2], dayStart);
+      break;
+    }
+  }
+  // 実績: 記録済み発車実績があればそれを正とし、無ければ乗車停留所
+  // 自身のRTエントリの時刻が過ぎたものを実績とする。始発便のRT
+  // エントリは、発車確認か表示分の終了までは実績にしない。
+  // 未観測の便に実績を推測で作ることはしない。
   const actualStampable = !base.originStop || departureConfirmed || originBoundaryPassed;
   let actualUnix = null;
-  if (!cancelled && !skipped && actualStampable && upd && upd.hasStu &&
+  if (!cancelled && !skipped && obs && obs.actuals &&
+      obs.actuals[String(dep.seq)] !== undefined &&
+      obs.actuals[String(dep.seq)] <= nowUnix) {
+    actualUnix = obs.actuals[String(dep.seq)];
+  } else if (!cancelled && !skipped && actualStampable && upd && upd.hasStu &&
       ((upd.depTime !== null && upd.depTime !== undefined) ||
        (upd.depDelay !== null && upd.depDelay !== undefined)) &&
       predictedUnix <= nowUnix) {
     actualUnix = predictedUnix;
-  } else if (!cancelled && !skipped && actualStampable && obs &&
-      obs.actuals && obs.actuals[String(dep.seq)] !== undefined &&
-      (predictedUnix <= nowUnix || departureConfirmed)) {
-    const obsUnix = obs.actuals[String(dep.seq)];
-    if (obsUnix <= nowUnix) actualUnix = obsUnix;
   }
   const out = {
     ...base,
@@ -377,7 +486,8 @@ function enrichDeparture(dep, ctx) {
     realtime: !!(upd && upd.hasStu),
     cancelled, skipped,
     origin: dep.isOrigin,
-    position: departureConfirmed ? null : positionFor(dep.isOrigin, vehicle, dep.idx),
+    position: progress ? null
+      : positionLabelFromFurthest(furthest, dep.isOrigin, dep.idx),
     vehicleLabel: vehicle ? vehicle.label : null,
     vehicleIndex: vehicle ? vehicle.index : null,
     vehicleStatus: vehicle ? vehicle.status : null,
@@ -439,9 +549,10 @@ function accumulateObservations(data, obs, rtByOp, dayStart, nowUnix) {
       (originPredicted !== null && nextMinuteBoundary(originPredicted) <= nowUnix);
     let entry = prev ? { ...prev } : null;
     const ensure = () => {
-      if (!entry) entry = { actuals: {}, vehIndex: null, vehStatus: null,
+      if (!entry) entry = { actuals: {}, arrivals: {}, vehIndex: null, vehStatus: null,
         terminus: false, terminusInferred: false, terminusEta: null, predDeps: {} };
       if (!entry.actuals) entry.actuals = {};
+      if (!entry.arrivals) entry.arrivals = {};
       if (!entry.predDeps) entry.predDeps = {};
       return entry;
     };
@@ -453,17 +564,31 @@ function accumulateObservations(data, obs, rtByOp, dayStart, nowUnix) {
         if (!u || !u.hasStu || u.tripCancelled || u.stopSkipped) continue;
         const pred = u.depTime !== null && u.depTime !== undefined ? u.depTime
           : u.depDelay !== null && u.depDelay !== undefined ? sched + u.depDelay : null;
-        if (pred === null) continue;
         const isTargetBoarding = TARGET_STOP_IDS.has(parentOf(st[0])) &&
           !(trip.np || []).includes(st[1]) && st !== trip.seq[trip.seq.length - 1];
-        if (isTargetBoarding && pred >= originSched) {
+        if (pred !== null && isTargetBoarding && pred >= originSched) {
           const e = ensure();
           if (e.predDeps[String(seq)] !== pred) { e.predDeps[String(seq)] = pred; touched = true; }
         }
-        if (pred <= nowUnix && (st !== firstStop || originPassed)) {
+        if (pred !== null && pred <= nowUnix && (st !== firstStop || originPassed)) {
           const e = ensure();
           if (e.actuals[String(seq)] === undefined) {
             e.actuals[String(seq)] = pred; touched = true;
+          }
+        }
+        // 到着実績も記録する（現在位置の統一判定・詳細表示に使う）。
+        // 始発停留所の到着は意味を持たないので記録しない。
+        if (st !== firstStop) {
+          const arrSec = arrivalSecAt(trip, st);
+          const arrPred = u.arrTime !== null && u.arrTime !== undefined ? u.arrTime
+            : u.arrDelay !== null && u.arrDelay !== undefined &&
+                arrSec !== null && arrSec !== undefined
+              ? dayStart + arrSec + u.arrDelay : null;
+          if (arrPred !== null && arrPred <= nowUnix) {
+            const e = ensure();
+            if (e.arrivals[String(seq)] === undefined) {
+              e.arrivals[String(seq)] = arrPred; touched = true;
+            }
           }
         }
       }
@@ -536,14 +661,18 @@ function mergeServerActuals(obs, server, data) {
   for (const [id, s] of Object.entries(server.trips)) {
     let e = obs.trips[id];
     if (!e) {
-      e = { actuals: {}, vehIndex: null, vehStatus: null,
+      e = { actuals: {}, arrivals: {}, vehIndex: null, vehStatus: null,
         terminus: false, terminusInferred: false, terminusEta: null, predDeps: {} };
       obs.trips[id] = e;
       changed = true;
     }
     if (!e.actuals) e.actuals = {};
+    if (!e.arrivals) e.arrivals = {};
     for (const [seq, t] of Object.entries(s.actuals || {})) {
       if (e.actuals[seq] === undefined) { e.actuals[seq] = t; changed = true; }
+    }
+    for (const [seq, t] of Object.entries(s.arrivals || {})) {
+      if (e.arrivals[seq] === undefined) { e.arrivals[seq] = t; changed = true; }
     }
     if (s.terminus && !e.terminus) {
       e.terminus = true;
@@ -586,6 +715,7 @@ function nextMinuteBoundary(unix) {
 function hasRealtimeEvidence(dep) {
   return dep.realtime || dep.delayMinutes !== null && dep.delayMinutes !== undefined ||
     dep.measured !== null && dep.measured !== undefined ||
+    dep.actualUnix !== null && dep.actualUnix !== undefined ||
     !!dep.vehicleLabel || !!dep.position || !!dep.progress;
 }
 function departureBasisUnix(dep) {
@@ -599,6 +729,11 @@ function departureBasisUnix(dep) {
 function isDepartedAt(dep, nowUnix) {
   if (dep.reference) return dep.schedUnix < nowUnix;
   if (dep.cancelled || dep.skipped) return dep.predictedUnix < nowUnix;
+  // 発車実績の記録・乗車停留所より先の進捗があれば、予測時刻が
+  // 未来でも発車済み（最も進んだ位置で統一判定する）
+  if ((dep.actualUnix !== null && dep.actualUnix !== undefined) || dep.progress) {
+    return true;
+  }
   if (dep.originStop) {
     if (dep.departureConfirmed) return true;
     return nextMinuteBoundary(departureBasisUnix(dep)) <= nowUnix;
@@ -616,7 +751,7 @@ function isDepartedAt(dep, nowUnix) {
 function emphasisState(dep, nowUnix) {
   if (dep.cancelled || dep.skipped) return null;
   if (dep.progress || dep.departureConfirmed) return null;
-  if (dep.actualUnix !== null && dep.actualUnix !== undefined && !dep.originStop) return null;
+  if (dep.actualUnix !== null && dep.actualUnix !== undefined) return null;
   const basis = departureBasisUnix(dep);
   const diff = Math.floor(basis / 60) - Math.floor(nowUnix / 60);
   if (diff === 1) return "soon";
@@ -839,6 +974,20 @@ function delayDisplay(dep, nowUnix, dayStart) {
   const st = delayState(dep, nowUnix);
   if (!st) return null;
   if (st.kind === "cancelled" || st.kind === "skipped") return st;
+  // 発車実績が記録されている便は、実測が取れていなくても
+  // 表示時刻同士の差（実績−定刻）を遅れ分として出す
+  if (dep.actualUnix !== null && dep.actualUnix !== undefined) {
+    const actualTime = fmtDayTime(dep.actualUnix, dayStart);
+    const actualDelay = predictedDelayMinutes(actualTime, dep.schedTime);
+    return {
+      kind: "live",
+      // 定刻→実績表示と食い違わないよう、遅れ分は表示時刻同士の差
+      measured: actualDelay,
+      predictedTime: actualTime,
+      predictedDelay: actualDelay,
+      actual: true,
+    };
+  }
   const predictedTime = dep.realtime ? fmtDayTime(dep.predictedUnix, dayStart) : null;
   let predictedDelay = null;
   if (predictedTime !== null) {
@@ -924,7 +1073,8 @@ function pickSummary(group, nowUnix) {
 // 主な行先チャンクの適格条件
 function featuredEligible(dep, nowUnix) {
   if (dep.reference || dep.cancelled || dep.skipped) return false;
-  if (dep.departureConfirmed) return false;
+  if (dep.departureConfirmed || dep.progress) return false;
+  if (dep.actualUnix !== null && dep.actualUnix !== undefined) return false;
   if (dep.predictedUnix >= nowUnix) return true;
   if (dep.originStop) {
     return nextMinuteBoundary(departureBasisUnix(dep)) > nowUnix;
@@ -1127,15 +1277,18 @@ function detailStopRows(trip, rt, dayStart, nowUnix, opts) {
         predUnix = schedUnix + opts.inheritedDelayMin * 60;
         inherited = true;
       }
-      // サーバー蓄積実績で補完（フィードから消えた便・停留所）。
-      // 観測できなかった停留所は定刻のみ（推測しない）。
-      if (predUnix === null && opts.serverTrip && !skipped) {
-        const s = opts.serverTrip;
-        const actual = (i === 0 || isBoarding)
-          ? (s.actuals || {})[String(e[1])]
-          : ((s.arrivals || {})[String(e[1])] ?? (s.actuals || {})[String(e[1])]);
+      // 記録済み実績（端末内観測＋サーバー蓄積）がある停留所は、
+      // RT予測より実績を正とする。観測できなかった停留所は
+      // 定刻のみ（推測しない）。
+      if (!skipped && (opts.serverTrip || opts.obsTrip)) {
+        const recordedOf = (s) => !s ? undefined
+          : (i === 0 || isBoarding)
+            ? (s.actuals || {})[String(e[1])]
+            : ((s.arrivals || {})[String(e[1])] ?? (s.actuals || {})[String(e[1])]);
+        const actual = recordedOf(opts.obsTrip) ?? recordedOf(opts.serverTrip);
         if (actual !== undefined && actual !== null && actual <= nowUnix) {
           predUnix = actual;
+          inherited = false;
           fromServerActual = true;
         }
       }
@@ -1180,6 +1333,57 @@ function detailStopRows(trip, rt, dayStart, nowUnix, opts) {
     if (started) {
       const cur = rows.find((r) => !r.passed);
       if (cur) cur.isCurrent = true;
+    }
+  } else {
+    // 通過済み・現在位置も、車両位置・記録済み実績・終点到着記録の
+    // うち最も進んだ位置で統一判定する（車両が実績より遅れていても
+    // 実績のある停留所は通過済みにする）。
+    const obsLike = { actuals: {}, arrivals: {}, vehIndex: null,
+      vehStatus: null, terminus: false };
+    for (const s of [opts.serverTrip, opts.obsTrip]) {
+      if (!s) continue;
+      Object.assign(obsLike.actuals, s.actuals || {});
+      Object.assign(obsLike.arrivals, s.arrivals || {});
+      if (s.terminus) obsLike.terminus = true;
+      if (s.vehIndex !== null && s.vehIndex !== undefined &&
+          (obsLike.vehIndex === null || s.vehIndex > obsLike.vehIndex)) {
+        obsLike.vehIndex = s.vehIndex;
+        obsLike.vehStatus = s.vehStatus || null;
+      }
+      if (s.vehSeq !== null && s.vehSeq !== undefined) {
+        const vi = trip.seq.findIndex((en) => en[1] === s.vehSeq);
+        if (vi >= 0 && (obsLike.vehIndex === null || vi > obsLike.vehIndex)) {
+          obsLike.vehIndex = vi;
+          obsLike.vehStatus = s.vehStatus || null;
+        }
+      }
+    }
+    const f = furthestProgress(trip, rt, rawId, dayStart, nowUnix,
+      vehicle, obsLike, {});
+    if (f) {
+      const lastIdx = trip.seq.length - 1;
+      rows.forEach((row, i) => {
+        if (f.state === "terminus") row.passed = true;
+        else if (i < f.index) row.passed = true;
+        else if (i === f.index && f.state === "departed" &&
+            (f.source === "actual" || f.source === "rtActual")) row.passed = true;
+        row.isCurrent = false;
+        row.vehicleAtStop = false;
+      });
+      if (f.state !== "terminus") {
+        const isActualDep = f.state === "departed" &&
+          (f.source === "actual" || f.source === "rtActual");
+        const curIdx = isActualDep ? Math.min(f.index + 1, lastIdx) : f.index;
+        if (rows[curIdx]) {
+          rows[curIdx].isCurrent = true;
+          rows[curIdx].vehicleAtStop = f.state === "stopped";
+          if (isActualDep && curIdx === f.index) rows[curIdx].passed = true;
+        }
+      }
+    }
+    if (opts.dep && opts.dep.departed && opts.boardingIdx >= 0 &&
+        rows[opts.boardingIdx]) {
+      rows[opts.boardingIdx].passed = true;
     }
   }
   return rows;
@@ -1247,11 +1451,13 @@ function buildDetail(data, dep, rtByOp, dayStart, nowUnix, opts) {
   }
   const serverTrips = options.serverActuals && options.serverActuals.trips
     ? options.serverActuals.trips : null;
+  const obsTrips = options.obs && options.obs.trips ? options.obs.trips : null;
   const rows = detailStopRows(trip, rt, dayStart, nowUnix, {
     boardingIdx: dep.idx, withFares: true, fareMap, suppressNoDropoff: false,
     debug, debugDelay: debug ? debugDelayMinutes(rawTripId(trip), dep.stopId) : 0,
     dep, inheritedDelayMin, suppressInheritedBeyondOrigin: suppressBeyondOrigin,
     serverTrip: !debug && serverTrips ? serverTrips[trip.id] || null : null,
+    obsTrip: !debug && obsTrips ? obsTrips[trip.id] || null : null,
   });
   if (connectPrev) {
     const prevStationPole = prevTrip.seq[prevTrip.seq.length - 1][0];
@@ -1260,6 +1466,7 @@ function buildDetail(data, dep, rtByOp, dayStart, nowUnix, opts) {
       debug, debugDelay: debug ? debugDelayMinutes(rawTripId(prevTrip), prevStationPole) : 0,
       dep: null, inheritedDelayMin: null, suppressInheritedBeyondOrigin: false,
       serverTrip: !debug && serverTrips ? serverTrips[prevTrip.id] || null : null,
+      obsTrip: !debug && obsTrips ? obsTrips[prevTrip.id] || null : null,
     });
     const vehOnCurrent = debug ? null : vehicleFor(rt, rawTripId(trip), trip);
     const prevLast = prevRows[prevRows.length - 1];
@@ -1286,6 +1493,83 @@ function buildDetail(data, dep, rtByOp, dayStart, nowUnix, opts) {
   return base;
 }
 
+// --- 遅延実績ランキング（2026-12-12 スペース版改良の移植） ---
+// データは蓄積側（actuals-worker）が GET /api/ranking で配信する:
+// {today: RankingDay|null, prev: RankingDay|null}
+// RankingDay = {serviceDate, startedAt(unix秒|null), generatedAt(unix秒),
+//   totalTrips(数|null), entries:[Entry]}
+// Entry = {id, op, route, origin, originTime(運行日開始からの秒), dest,
+//   destTime(秒), maxDelayMin(整数、0以下含む), maxStop,
+//   maxStopSched(秒), maxKind:"arr"|"dep", running:bool,
+//   incFrom, incTo, incMin, originDelayMin}
+// entries は実績を観測できた全便（定刻便含む）。便別一覧は
+// maxDelayMin>=1 のみ、集計は全 entries が母数。
+const RANKING_PAGE_SIZE = 100;
+
+function rankingValidEntries(day) {
+  if (!day || !Array.isArray(day.entries)) return [];
+  return day.entries.filter((e) => e &&
+    Number.isFinite(e.maxDelayMin) && Number.isFinite(e.originTime));
+}
+// 便別一覧: 最大遅れ1分以上、最大遅れ降順、同点は始発時刻順
+function sortRankingEntries(entries) {
+  return entries
+    .filter((e) => e.maxDelayMin >= 1)
+    .sort((a, b) => b.maxDelayMin - a.maxDelayMin ||
+      a.originTime - b.originTime ||
+      String(a.route || "").localeCompare(String(b.route || ""), "ja") ||
+      String(a.id || "").localeCompare(String(b.id || "")));
+}
+function aggregateRanking(entries, keyOf) {
+  const groups = new Map();
+  for (const e of entries) {
+    const key = keyOf(e);
+    let g = groups.get(key);
+    if (!g) {
+      g = { key, op: e.op || "", route: e.route || "",
+        count: 0, sumMax: 0, delay5Count: 0, worst: null };
+      groups.set(key, g);
+    }
+    g.count += 1;
+    g.sumMax += e.maxDelayMin;
+    if (e.maxDelayMin >= 5) g.delay5Count += 1;
+    if (g.worst === null || e.maxDelayMin > g.worst) g.worst = e.maxDelayMin;
+  }
+  return [...groups.values()]
+    .map((g) => ({
+      ...g,
+      avgMax: g.count ? g.sumMax / g.count : 0,
+      delay5Rate: g.count ? g.delay5Count / g.count : 0,
+    }))
+    .sort((a, b) => b.avgMax - a.avgMax || b.worst - a.worst ||
+      b.count - a.count || String(a.key).localeCompare(String(b.key), "ja"));
+}
+// 1日分のランキング表示モデル。day が null なら null。
+function buildRankingView(day) {
+  if (!day || typeof day !== "object") return null;
+  const entries = rankingValidEntries(day);
+  const delayed = sortRankingEntries(entries);
+  const onTimeCount = entries.filter((e) => e.maxDelayMin < 1).length;
+  const totalTrips = Number.isFinite(day.totalTrips) ? day.totalTrips : null;
+  return {
+    serviceDate: day.serviceDate || null,
+    startedAt: Number.isFinite(day.startedAt) ? day.startedAt : null,
+    generatedAt: Number.isFinite(day.generatedAt) ? day.generatedAt : null,
+    totalTrips,
+    observedCount: entries.length,
+    delayedCount: delayed.length,
+    onTimeCount,
+    runningCount: entries.filter((e) => e.running).length,
+    // 未観測便数（totalTrips が無ければ注記を出さない）
+    unobservedCount: totalTrips === null
+      ? null : Math.max(0, totalTrips - entries.length),
+    entries: delayed,
+    // 系統別は事業者が違えば別系統として集計する
+    byRoute: aggregateRanking(entries, (e) => (e.op || "") + "|" + (e.route || "")),
+    byOperator: aggregateRanking(entries, (e) => e.op || ""),
+  };
+}
+
 if (typeof module !== "undefined" && module.exports) {
   module.exports = {
     buildDepartures, buildBoard, buildFeatured, buildTransfers, buildDetail,
@@ -1295,6 +1579,9 @@ if (typeof module !== "undefined" && module.exports) {
     pickSummary, pickFeatured, featuredEligible,
     measuredDelayMinutes, positionFor, compactPositionLabel,
     compactPositionText, debugDelayMinutes, nextMinuteBoundary, splitIntoColumns,
+    furthestProgress, positionLabelFromFurthest, progressLabelFromFurthest,
+    progressLabelFor, observedProgressFor,
+    buildRankingView, sortRankingEntries, aggregateRanking, RANKING_PAGE_SIZE,
     dayStartUnix, fmtTime, fmtDayTime, FEATURED_DESTINATIONS,
   };
 }
@@ -1313,6 +1600,10 @@ if (typeof document !== "undefined") {
   let anyRt = false;
   let currentStop = localStorage.getItem("board-terminal") === "ekimae" ? "100339" : "100002";
   let currentTab = "summary"; // summary | all | pf<platform>
+  // ヘッダー3択（桜町バスターミナル／熊本駅前／遅延ランキング）。
+  // ランキング表示中も currentStop / currentTab は保持し、元のバス停へ
+  // 戻ると見ていたタブのままになる。選択は端末に保存する。
+  let viewMode = localStorage.getItem("board-view") === "ranking" ? "ranking" : "stop";
   let debugMode = false; // 非永続。開くたびOFF
   let vehHistory = {};
   try {
@@ -1337,6 +1628,43 @@ if (typeof document !== "undefined") {
         render();
       }
     } catch (e) { /* 実績なしで表示継続 */ }
+  }
+  // 遅延実績ランキング（/api/ranking）。15秒ポーリングには相乗りさせず、
+  // ランキング表示を開いた時と、表示中の定期更新（60秒スロットル）のみ
+  // 取得する。デバッグモードでは疑似データを出さず取得もしない。
+  const RANKING_URL = new URLSearchParams(location.search).get("ranking") || "/api/ranking";
+  let rankingData = null; // {today, prev}（buildRankingView 済み）
+  let rankingError = false;
+  let rankingLoading = false;
+  let rankingFetchedAtMs = 0;
+  let rankingDay = "today"; // today | prev
+  let rankingShowCount = { today: RANKING_PAGE_SIZE, prev: RANKING_PAGE_SIZE };
+  let rankingExplainOpen = false; // 説明書きは初期折りたたみ、タップで開く
+  async function loadRanking(force) {
+    if (debugMode || rankingLoading) return;
+    if (!force && Date.now() - rankingFetchedAtMs < 60 * 1000) return;
+    rankingFetchedAtMs = Date.now();
+    rankingLoading = true;
+    try {
+      const res = await fetch(RANKING_URL, { cache: "no-store" });
+      if (!res.ok) throw new Error("ranking " + res.status);
+      const json = await res.json();
+      if (!json || typeof json !== "object" ||
+          (!("today" in json) && !("prev" in json))) {
+        throw new Error("ranking format");
+      }
+      rankingData = {
+        today: buildRankingView(json.today),
+        prev: buildRankingView(json.prev),
+      };
+      rankingError = false;
+    } catch (e) {
+      // 404等は空表示で継続（既に取得済みのデータがあればそれを残す）
+      if (!rankingData) rankingError = true;
+    } finally {
+      rankingLoading = false;
+      if (viewMode === "ranking") render();
+    }
   }
   let depCache = new Map();
   let detailKey = null;
@@ -1372,10 +1700,19 @@ if (typeof document !== "undefined") {
     return debugMode ? now - DEBUG_REPLAY_SEC : now;
   }
   function opShort(op) {
-    const o = DATA.operators[op];
+    const o = DATA && DATA.operators ? DATA.operators[op] : null;
     if (o && o.short) return o.short;
-    const name = (o && o.name) || op;
-    return name.replace(/バス$/, "");
+    const fallback = { sankobus: "産交", dentetsu: "電鉄",
+      kumabus: "熊本", toshibus: "都市" }[op];
+    if (fallback) return fallback;
+    const name = (o && o.name) || op || "";
+    return String(name).replace(/バス$/, "");
+  }
+  function opName(op) {
+    const o = DATA && DATA.operators ? DATA.operators[op] : null;
+    if (o && o.name) return o.name;
+    return { sankobus: "産交バス", dentetsu: "熊本電鉄バス",
+      kumabus: "熊本バス", toshibus: "熊本都市バス" }[op] || op || "";
   }
   function opChip(op, compact) {
     return `<span class="op-chip${compact ? " compact" : ""}">${escapeHtml(opShort(op))}</span>`;
@@ -1479,17 +1816,29 @@ if (typeof document !== "undefined") {
   }
 
   // --- 時刻表示 ---
-  // 2行スタック: 上段 定刻 / 下段 予測（発車済みで実績があれば実績）。
+  // 2行スタック: 上段 定刻 / 下段 予測。
+  // 発車実績が記録されている便は、まとめ行・主な行先チャンク・全日行の
+  // すべてで「定刻→実績」表示にする（未観測なら従来どおり予測。
+  // 実績を推測で作らない）。遅れ分・色は表示時刻同士の差で決める。
+  function actualDelayOf(dep, dayStart) {
+    if (dep.actualUnix === null || dep.actualUnix === undefined) return null;
+    return predictedDelayMinutes(fmtDayTime(dep.actualUnix, dayStart), dep.schedTime);
+  }
   function timeStackHtml(dep, dayStart, variant) {
-    const showActual = dep.departed && !dep.cancelled && !dep.skipped &&
+    const showActual = !dep.cancelled && !dep.skipped &&
       dep.actualUnix !== null && dep.actualUnix !== undefined;
-    const pred = !dep.departed && !dep.cancelled ? departurePredicted(dep, dayStart) : null;
-    const schedCls = dep.cancelled || showActual || (pred && pred.delay > 0) ? "thin-strike" : "";
+    const pred = !showActual && !dep.departed && !dep.cancelled
+      ? departurePredicted(dep, dayStart) : null;
+    const actualDelay = showActual ? actualDelayOf(dep, dayStart) : null;
+    const schedCls = dep.cancelled ||
+      (showActual && actualDelay !== null && actualDelay > 0) ||
+      (pred && pred.delay > 0) ? "thin-strike" : "";
     const schedStyle = dep.cancelled ? ' style="color:var(--dim)"' : "";
     let line2;
     const hasLine2 = showActual || !!pred;
     if (showActual) {
-      line2 = `<div class="ts-line2"><span class="vlabel">実績</span><span class="ts-pred tnum">${fmtDayTime(dep.actualUnix, dayStart)}</span></div>`;
+      const cls = actualDelay === null ? "" : " " + predTimeClass(actualDelay);
+      line2 = `<div class="ts-line2"><span class="vlabel">実績</span><span class="ts-pred tnum${cls}">${fmtDayTime(dep.actualUnix, dayStart)}</span></div>`;
     } else if (pred) {
       line2 = `<div class="ts-line2"><span class="vlabel">予測</span><span class="ts-pred tnum ${predTimeClass(pred.delay)}">${pred.time}</span></div>`;
     } else {
@@ -1497,13 +1846,23 @@ if (typeof document !== "undefined") {
     }
     return `<div class="time-stack ${variant}${hasLine2 ? "" : " single"}"><div class="ts-line"><span class="vlabel">定刻</span><span class="ts-sched tnum ${schedCls}"${schedStyle}>${dep.schedTime}</span></div>${line2}</div>`;
   }
-  // 1行表示（乗り換え・詳細ヘッダー。矢印あり）
+  // 1行表示（詳細ヘッダー。矢印あり）。
+  // 発車実績が記録されていれば「定刻→実績」、未観測なら予測。
   function mainTimeInline(dep, dayStart) {
-    const pred = dep.cancelled ? null : departurePredicted(dep, dayStart);
-    const schedCls = dep.cancelled || (pred && pred.delay > 0) ? "ctime thin-strike" : "ctime";
+    const showActual = !dep.cancelled && !dep.skipped &&
+      dep.actualUnix !== null && dep.actualUnix !== undefined;
+    const pred = dep.cancelled || showActual ? null : departurePredicted(dep, dayStart);
+    const actualDelay = showActual ? actualDelayOf(dep, dayStart) : null;
+    const strike = dep.cancelled ||
+      (showActual && actualDelay !== null && actualDelay > 0) ||
+      (pred && pred.delay > 0);
+    const schedCls = strike ? "ctime thin-strike" : "ctime";
     const schedStyle = dep.cancelled ? ' style="color:var(--dim)"' : "";
     let html = `<span class="vlabel">定刻</span><span class="${schedCls} tnum"${schedStyle}>${dep.schedTime}</span>`;
-    if (pred) {
+    if (showActual) {
+      const cls = actualDelay === null ? "" : " " + predTimeClass(actualDelay);
+      html += `<span style="color:var(--dim)">→</span><span class="vlabel">実績</span><span class="ctime-pred tnum${cls}">${fmtDayTime(dep.actualUnix, dayStart)}</span>`;
+    } else if (pred) {
       html += `<span style="color:var(--dim)">→</span><span class="vlabel">予測</span><span class="ctime-pred tnum ${predTimeClass(pred.delay)}">${pred.time}</span>`;
     }
     return html;
@@ -1666,25 +2025,51 @@ if (typeof document !== "undefined") {
       `<span class="tlabel">到着</span>` + arrStack +
     `</div>`;
   }
+  // ヘッダー3択セグメント: 桜町バスターミナル／熊本駅前／遅延ランキング
+  // （停留所切替と同階層）。ランキングから元のバス停へ戻ると、
+  // 見ていたタブ（currentTab）のまま表示する。
   function renderStopTabs() {
     const el = $("stop-tabs");
+    const fallbackNames = { "100002": "桜町バスターミナル", "100339": "熊本駅前" };
     el.innerHTML = TERMINALS.map((t) => {
-      const info = DATA.stops[t.parent];
-      return `<button class="chip term${t.parent === currentStop ? " active" : ""}" data-stop="${t.parent}">${escapeHtml(info.name)}</button>`;
-    }).join("");
+      const info = DATA && DATA.stops ? DATA.stops[t.parent] : null;
+      const active = viewMode === "stop" && t.parent === currentStop;
+      return `<button class="chip term${active ? " active" : ""}" data-stop="${t.parent}">${escapeHtml((info && info.name) || fallbackNames[t.parent])}</button>`;
+    }).join("") +
+      `<button class="chip term${viewMode === "ranking" ? " active" : ""}" data-ranking="1">遅延ランキング</button>`;
     for (const b of el.querySelectorAll("button")) {
       b.onclick = () => {
-        currentStop = b.getAttribute("data-stop");
-        currentTab = "summary";
-        pendingAnchor = false;
-        localStorage.setItem("board-terminal", currentStop === "100339" ? "ekimae" : "sakuramachi");
+        if (b.getAttribute("data-ranking")) {
+          if (viewMode === "ranking") return;
+          viewMode = "ranking";
+          localStorage.setItem("board-view", "ranking");
+          pendingAnchor = false;
+          renderStopTabs(); render();
+          window.scrollTo(0, 0);
+          return;
+        }
+        const nextStop = b.getAttribute("data-stop");
+        const returning = viewMode === "ranking" && nextStop === currentStop;
+        viewMode = "stop";
+        localStorage.setItem("board-view", "stop");
+        if (!returning) {
+          currentStop = nextStop;
+          currentTab = "summary";
+          pendingAnchor = false;
+          localStorage.setItem("board-terminal", currentStop === "100339" ? "ekimae" : "sakuramachi");
+        } else {
+          // 元のバス停へ戻る: 見ていたタブのまま
+          pendingAnchor = currentTab !== "summary";
+        }
         renderStopTabs(); renderTabs(); renderLegendTerminal(); render();
+        if (!pendingAnchor) window.scrollTo(0, 0);
       };
     }
   }
   let suppressTabClickUntil = 0;
   function renderTabs() {
     const el = $("tabs");
+    if (!DATA) { el.innerHTML = ""; return; }
     const mk = (key, label) =>
       `<button class="chip${key === currentTab ? " active" : ""}" data-tab="${key}">${label}</button>`;
     let html = mk("summary", "まとめ") + mk("all", "すべて");
@@ -1758,9 +2143,151 @@ if (typeof document !== "undefined") {
     $("legend-kirishima").style.display = currentStop === "100002" ? "" : "none";
   }
 
+  // --- 遅延実績ランキング表示 ---
+  function fmtServiceDate(serviceDate) {
+    if (!serviceDate) return "";
+    const m = /^(\d{4})-(\d{2})-(\d{2})$/.exec(serviceDate);
+    if (!m) return serviceDate;
+    const dow = ["日", "月", "火", "水", "木", "金", "土"][
+      new Date(Date.UTC(+m[1], +m[2] - 1, +m[3])).getUTCDay()];
+    return `${+m[1]}年${+m[2]}月${+m[3]}日（${dow}）`;
+  }
+  function rankingEntryHtml(e, rank) {
+    const sub = [];
+    if (e.running) sub.push(`<span class="rank-running">運行中</span>`);
+    const kindLabel = e.maxKind === "arr" ? "到着" : "発車";
+    sub.push(`<span>最大遅れ：${escapeHtml(e.maxStop || "")} 定刻<span class="tnum">${fmtTime(e.maxStopSched)}</span>（${kindLabel}）</span>`);
+    if (e.incFrom && e.incTo && Number.isFinite(e.incMin) && e.incMin > 0) {
+      sub.push(`<span>最大増加：${escapeHtml(e.incFrom)}→${escapeHtml(e.incTo)} <span class="tnum">+${e.incMin}分</span></span>`);
+    }
+    if (Number.isFinite(e.originDelayMin) && e.originDelayMin > 0) {
+      sub.push(`<span>始発${escapeHtml(e.origin || "")}発車時点で<span class="tnum">+${e.originDelayMin}分</span>（定刻比）</span>`);
+    }
+    const tc = tierClass(e.maxDelayMin);
+    return `<div class="rank-row">` +
+      `<div class="rank-main">` +
+        `<span class="rank-no tnum">${rank}</span>` +
+        (e.route ? `<span class="route-chip rank-route">${escapeHtml(e.route)}</span>` : "") +
+        marquee(`${e.origin || ""} ${fmtTime(e.originTime)}発 → ${e.dest || ""} ${fmtTime(e.destTime)}着`, "rank-line") +
+        opChip(e.op, true) +
+        `<span class="${tc ? "delay-chip " + tc : "delay-plain"} rank-delay">${delayLabel(e.maxDelayMin)}</span>` +
+      `</div>` +
+      `<div class="rank-sub">${sub.join("")}</div>` +
+    `</div>`;
+  }
+  function rankingAggHtml(title, groups, isRoute) {
+    if (!groups.length) return "";
+    const rows = groups.map((g) => {
+      const name = isRoute
+        ? `${g.route ? `<span class="route-chip rank-route">${escapeHtml(g.route)}</span>` : ""}<span class="rank-op-mini">${escapeHtml(opShort(g.op))}</span>`
+        : `${opChip(g.op, true)}<span class="rank-agg-name">${escapeHtml(opName(g.op))}</span>`;
+      const worstTc = tierClass(g.worst);
+      return `<div class="rank-agg-row">` +
+        `<span class="rank-agg-route">${name}</span>` +
+        `<span class="tnum">${g.count.toLocaleString("ja-JP")}便</span>` +
+        `<span class="tnum">${g.avgMax.toFixed(1)}分</span>` +
+        `<span class="tnum">${(g.delay5Rate * 100).toFixed(1)}%</span>` +
+        `<span class="tnum ${worstTc} rank-worst">${g.worst}分</span>` +
+      `</div>`;
+    }).join("");
+    return `<div class="rank-agg"><h3>${title}</h3>` +
+      `<div class="rank-agg-row rank-agg-head"><span>${isRoute ? "系統" : "事業者"}</span><span>便数</span><span>平均最大遅れ</span><span>5分以上率</span><span>ワースト</span></div>` +
+      rows + `</div>`;
+  }
+  // 説明書き（対象範囲・定義・便数の注記・集計開始時刻など）は
+  // 初期状態で折りたたみ、タップで開く。日付と「○○時点」は常時表示。
+  function rankingExplainHtml(view) {
+    const notes = [];
+    notes.push("対象は4事業者（産交バス・熊本電鉄バス・熊本バス・熊本都市バス）のフィード全便で、桜町バスターミナル・熊本駅前を通らない便も含みます。実績を観測できた便だけが対象です。");
+    notes.push("最大遅れは、各バス停の到着・発車実績と定刻の差のうち最大のものです。観測できた範囲での最大であり、通信が途切れた区間や未観測のバス停の遅れは含みません。運行中の便は途中経過で、今後さらに増えることがあります。");
+    notes.push("最大増加は、遅れが最も増えた区間とその増加分です。始発地の発車時点で既に遅れていた便には、その遅れも表示します。");
+    notes.push("便別一覧は最大遅れ1分以上の全便を、最大遅れの大きい順（同点は始発時刻順）に表示します。系統別・事業者別集計の平均最大遅れ・5分以上の遅延便率・ワーストは、定刻便を含む観測できた全便が母数です。");
+    if (view) {
+      let counts = `観測できた便は${view.observedCount.toLocaleString("ja-JP")}便（うち最大遅れ1分以上が${view.delayedCount.toLocaleString("ja-JP")}便、定刻便が${view.onTimeCount.toLocaleString("ja-JP")}便`;
+      if (view.runningCount > 0) counts += `、運行中が${view.runningCount.toLocaleString("ja-JP")}便`;
+      counts += "）です。";
+      if (view.unobservedCount !== null) {
+        counts += `実績を観測できなかった便は${view.unobservedCount.toLocaleString("ja-JP")}便で、集計には含みません。`;
+      }
+      notes.push(counts);
+      notes.push(view.startedAt !== null
+        ? `集計開始時刻は${fmtJstMonthDayTime(view.startedAt * 1000)}です。それより前の便は観測できていない場合があります。`
+        : "集計開始時刻は記録されていません。途中から観測を始めた場合、それより前の便は含まれていないことがあります。");
+    }
+    return `<button class="rank-explain-toggle" type="button" aria-expanded="${rankingExplainOpen}">ランキングの見方 ${rankingExplainOpen ? "△ 閉じる" : "▽ 開く"}</button>` +
+      (rankingExplainOpen
+        ? `<div class="rank-explain">${notes.map((n) => `<p>${escapeHtml(n)}</p>`).join("")}</div>`
+        : "");
+  }
+  function renderRanking() {
+    // 表示を開いた時・表示中の定期更新で取得（60秒スロットル。
+    // デバッグモードでは取得しない）
+    loadRanking(false);
+    const dayButtons =
+      `<div class="rank-days">` +
+      `<button class="chip${rankingDay === "today" ? " active" : ""}" data-rank-day="today" type="button">当日分</button>` +
+      `<button class="chip${rankingDay === "prev" ? " active" : ""}" data-rank-day="prev" type="button">前日分</button>` +
+      `</div>`;
+    if (debugMode) {
+      return `<div class="rank-head"><h2>遅延ランキング</h2>${dayButtons}</div>` +
+        `<div class="empty">デバッグモードではランキングを表示しません（疑似データは出しません）。通常モードに戻すと表示されます。</div>` +
+        rankingExplainHtml(null);
+    }
+    const view = rankingData ? rankingData[rankingDay] : null;
+    // 日付と「○○時点」は常時表示
+    const dateLine = view
+      ? `<div class="rank-date">${escapeHtml(fmtServiceDate(view.serviceDate))}分` +
+        (view.generatedAt !== null
+          ? `・${fmtJstMonthDayTime(view.generatedAt * 1000)}時点` : "") +
+        `</div>`
+      : "";
+    let body = "";
+    if (!rankingData && rankingError) {
+      body = `<div class="empty">ランキングデータを取得できませんでした。しばらくしてから「更新」を押してください。</div>`;
+    } else if (!rankingData) {
+      body = `<div class="loading">ランキングを読み込み中…</div>`;
+    } else if (!view) {
+      body = `<div class="empty">${rankingDay === "today" ? "当日分" : "前日分"}のランキングデータはまだありません。</div>`;
+    } else if (view.observedCount === 0) {
+      body = `<div class="empty">まだ実績を観測できた便がありません。</div>`;
+    } else {
+      const show = Math.min(rankingShowCount[rankingDay], view.entries.length);
+      const rows = view.entries.slice(0, show)
+        .map((e, i) => rankingEntryHtml(e, i + 1)).join("");
+      const more = show < view.entries.length
+        ? `<button class="rank-more" data-rank-more="1" type="button">もっと表示（残り${(view.entries.length - show).toLocaleString("ja-JP")}件）</button>`
+        : "";
+      body =
+        `<div class="rank-count">最大遅れ1分以上 ${view.delayedCount.toLocaleString("ja-JP")}件中 ${show.toLocaleString("ja-JP")}件を表示</div>` +
+        (view.entries.length
+          ? `<div class="rank-list">${rows}</div>${more}`
+          : `<div class="empty">最大遅れ1分以上の便はありませんでした。</div>`) +
+        `<div class="rank-aggs">` +
+          rankingAggHtml("系統別集計", view.byRoute, true) +
+          rankingAggHtml("事業者別集計", view.byOperator, false) +
+        `</div>`;
+    }
+    return `<div class="rank-head"><h2>遅延ランキング</h2>${dayButtons}</div>` +
+      dateLine + rankingExplainHtml(view) + body;
+  }
+
   function render() {
-    if (!DATA) return;
     const nowUnix = effectiveNowUnix();
+    if (!DATA) {
+      // 時刻表JSONが無くてもランキングだけは表示できる
+      renderNowUnix = nowUnix;
+      $("clock").textContent = new Date(nowUnix * 1000).toLocaleTimeString("ja-JP",
+        { hour: "2-digit", minute: "2-digit", timeZone: "Asia/Tokyo" });
+      const ranking = viewMode === "ranking";
+      $("tabs-wrap").style.display = ranking ? "none" : "";
+      $("alerts").style.display = ranking ? "none" : "";
+      if (ranking) {
+        $("content").innerHTML = renderRanking();
+        setupMarquees();
+      }
+      lastMinute = Math.floor(nowUnix / 60);
+      return;
+    }
     renderNowUnix = nowUnix;
     if (!obs || obs.serviceDate !== DATA.serviceDate) obs = loadObservations(DATA.serviceDate);
     if (!debugMode && serverActuals) {
@@ -1789,14 +2316,21 @@ if (typeof document !== "undefined") {
       : rtFetchedAtMs
         ? `${fmtJstMonthDayTime(rtFetchedAtMs)}時点・${anyRt ? "RTあり" : "時刻表のみ"}`
         : "時刻表のみ";
-    $("stale").innerHTML = !debugMode && rtFetchedAtMs && Date.now() - rtFetchedAtMs > 10 * 60 * 1000
+    const ranking = viewMode === "ranking";
+    $("stale").innerHTML = !ranking && !debugMode && rtFetchedAtMs && Date.now() - rtFetchedAtMs > 10 * 60 * 1000
       ? `<div class="stale">情報が古くなっています（最終取得 ${new Date(rtFetchedAtMs).toLocaleString("ja-JP", { timeZone: "Asia/Tokyo" })}）。「更新」で最新情報を取得できます。</div>`
       : "";
-    $("caution").innerHTML = DATA.referenceCaution
+    $("caution").innerHTML = !ranking && DATA.referenceCaution
       ? `<div class="caution">${escapeHtml(DATA.referenceCaution)}</div>` : "";
+    // ランキング表示中はのりばタブ群・まとめ／チャンク・運行情報を出さず
+    // ランキング専用表示にする（元のバス停へ戻ると見ていたタブのまま）
+    $("tabs-wrap").style.display = ranking ? "none" : "";
+    $("alerts").style.display = ranking ? "none" : "";
 
     const content = $("content");
-    if (currentTab === "summary") {
+    if (ranking) {
+      content.innerHTML = renderRanking();
+    } else if (currentTab === "summary") {
       const serviceEnded = !debugMode && deps.length > 0 &&
         deps.every((d) => d.departed || d.cancelled || d.skipped);
       content.innerHTML = serviceEnded
@@ -1964,7 +2498,7 @@ if (typeof document !== "undefined") {
     const nowUnix = renderNowUnix;
     const dayStart = renderDayStart || dayStartUnix(DATA.serviceDate);
     const det = buildDetail(DATA, dep, RT, dayStart, nowUnix,
-      { debug: debugMode, serverActuals });
+      { debug: debugMode, serverActuals, obs });
     const fetchedTxt = debugMode
       ? "デバッグモード（12時間前を再現）"
       : rtFetchedAtMs
@@ -2035,7 +2569,8 @@ if (typeof document !== "undefined") {
       renderStopTabs(); renderTabs(); renderLegendTerminal(); render();
     } catch (e) {
       $("status").textContent = "発車情報を読み込めませんでした。";
-      $("content").innerHTML = `<div class="empty">発車情報を読み込めませんでした。</div>`;
+      if (viewMode === "ranking") render();
+      else $("content").innerHTML = `<div class="empty">発車情報を読み込めませんでした。</div>`;
     }
   }
   async function loadRt() {
@@ -2060,7 +2595,7 @@ if (typeof document !== "undefined") {
   function setDebugMode(on) {
     debugMode = on;
     syncDebugUi();
-    pendingAnchor = currentTab !== "summary";
+    pendingAnchor = viewMode === "stop" && currentTab !== "summary";
     render();
   }
 
@@ -2083,8 +2618,27 @@ if (typeof document !== "undefined") {
       const open = lg.classList.toggle("open");
       $("legend-toggle").textContent = open ? "凡例とデータについて △ 閉じる" : "凡例とデータについて ▽ 開く";
     };
-    $("refresh").onclick = () => loadRt();
+    $("refresh").onclick = () => {
+      loadRt();
+      if (viewMode === "ranking") loadRanking(true);
+    };
     $("content").addEventListener("click", (ev) => {
+      const dayBtn = ev.target.closest("[data-rank-day]");
+      if (dayBtn) {
+        rankingDay = dayBtn.getAttribute("data-rank-day") === "prev" ? "prev" : "today";
+        render();
+        return;
+      }
+      if (ev.target.closest("[data-rank-more]")) {
+        rankingShowCount[rankingDay] += RANKING_PAGE_SIZE;
+        render();
+        return;
+      }
+      if (ev.target.closest(".rank-explain-toggle")) {
+        rankingExplainOpen = !rankingExplainOpen;
+        render();
+        return;
+      }
       const el = ev.target.closest("[data-dep]");
       if (el) openDetail(el.getAttribute("data-dep"));
     });
@@ -2093,10 +2647,12 @@ if (typeof document !== "undefined") {
     });
     setupTabBar();
     window.addEventListener("resize", () => {
-      if (DATA && currentTab === "summary" &&
+      if (DATA && viewMode === "stop" && currentTab === "summary" &&
           lastSummaryColumns !== null &&
           summaryColumnCount() !== lastSummaryColumns) render();
     });
+    // 時刻表JSONの取得前から3択セグメントを出す（ランキング初期表示対応）
+    renderStopTabs(); renderTabs(); renderLegendTerminal(); render();
     await loadData();
     await loadRt();
     loadActuals(true);
@@ -2111,7 +2667,7 @@ if (typeof document !== "undefined") {
       }
       updateRotations();
       // 分境界で再描画（表示分と分単位判定をずらさない）
-      if (DATA && Math.floor(effectiveNowUnix() / 60) !== lastMinute) render();
+      if (Math.floor(effectiveNowUnix() / 60) !== lastMinute) render();
     }, 100);
   });
 }

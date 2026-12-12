@@ -69,6 +69,22 @@
   .chip.term { padding: 0.375rem 0.5rem; font-size: 0.8125rem; font-weight: 900; }
   @media (min-width: 1024px) { .chip.term { padding: 0.5rem 0.75rem; font-size: 0.9375rem; } }
   .chip.active { background: var(--accent-solid); color: var(--on-accent); border-color: var(--accent-solid); }
+  /* ヘッダー3択セグメント（桜町バスターミナル／熊本駅前／遅延ランキング）。
+     ラベル長に比例した配分にし、390px幅でも3ラベルが収まるようにする
+     （390px: 内容幅366px−隙間12px=354pxを1.35:0.8:1.05で分けると
+     約149/89/116px。最長ラベル「桜町バスターミナル」9文字は
+     0.75remで108px＋余白6px=114pxに収まる）。狭幅では一段小さくする */
+  #stop-tabs { overflow-x: visible; }
+  #stop-tabs .chip.term { flex: 1 1 0; min-width: 0; text-align: center; padding-left: 0.25rem; padding-right: 0.25rem; }
+  #stop-tabs .chip.term[data-stop="100002"] { flex: 1.35 1 0; }
+  #stop-tabs .chip.term[data-stop="100339"] { flex: 0.8 1 0; }
+  #stop-tabs .chip.term[data-ranking] { flex: 1.05 1 0; }
+  @media (max-width: 419px) {
+    #stop-tabs .chip.term { font-size: 0.75rem; padding-left: 0.125rem; padding-right: 0.125rem; }
+  }
+  @media (max-width: 359px) {
+    #stop-tabs .chip.term { font-size: 0.6875rem; }
+  }
 
   main { padding: 0.5rem 0.75rem 1.5rem; }
   .caution { background: var(--held-bg); border: 1px solid var(--accent); border-radius: var(--radius); padding: 0.5rem 0.625rem; font-size: 0.8125rem; margin-bottom: 0.625rem; }
@@ -427,6 +443,44 @@
   .ref-wm { position: absolute; inset: 0; display: flex; align-items: center; justify-content: center; font-size: 1.5rem; font-weight: 900; letter-spacing: 0.2em; color: var(--text); opacity: 0.07; pointer-events: none; white-space: nowrap; }
   .crow .ref-wm { font-size: 1.125rem; }
 
+  /* ===== 遅延実績ランキング ===== */
+  .rank-head { display: flex; align-items: center; gap: 0.75rem; flex-wrap: wrap; margin: 0.25rem 0 0.375rem; }
+  .rank-head h2 { font-size: 1.125rem; font-weight: 900; margin: 0; }
+  .rank-days { display: flex; gap: 0.375rem; margin-left: auto; }
+  .rank-date { color: var(--dim); font-size: 0.8125rem; font-weight: 700; margin-bottom: 0.375rem; }
+  /* 説明書きは初期折りたたみ（凡例の開閉と同形式）。日付・時点は常時表示 */
+  .rank-explain-toggle { background: var(--surface-raised); color: var(--text); border: 1px solid var(--border); border-radius: 0.375rem; padding: 0.25rem 0.625rem; font-size: 0.75rem; margin-bottom: 0.5rem; }
+  .rank-explain { border: 1px solid var(--border); border-radius: var(--radius); padding: 0.5rem 0.625rem; margin-bottom: 0.625rem; font-size: 0.8125rem; line-height: 1.7; color: var(--dim); }
+  .rank-explain p { margin: 0.25rem 0; }
+  .rank-count { color: var(--dim); font-size: 0.75rem; margin-bottom: 0.375rem; }
+  .rank-row { border-bottom: 1px solid var(--border); padding: 0.375rem 0.25rem; }
+  .rank-main { display: flex; align-items: center; gap: 0.375rem; min-width: 0; }
+  .rank-no { flex: 0 0 auto; min-width: 1.75rem; text-align: right; font-size: 1rem; font-weight: 900; color: var(--accent); }
+  .rank-route { max-width: 38%; overflow: hidden; text-overflow: ellipsis; }
+  .rank-line { flex: 1 1 0; min-width: 0; font-size: 0.8125rem; font-weight: 700; line-height: 1.25rem; }
+  @media (min-width: 640px) { .rank-line { font-size: 0.875rem; } }
+  .rank-delay { flex: 0 0 auto; }
+  .rank-sub { display: flex; flex-wrap: wrap; gap: 0.125rem 0.75rem; margin: 0.125rem 0 0 2.125rem; color: var(--dim); font-size: 0.75rem; line-height: 1.4; }
+  .rank-running { flex: 0 0 auto; border: 1px solid var(--accent); color: var(--accent); padding: 0 0.375rem; font-size: var(--badge-fs); font-weight: 900; line-height: 1rem; white-space: nowrap; }
+  .rank-more { display: block; width: 100%; margin: 0.625rem 0; background: var(--surface-raised); color: var(--text); border: 1px solid var(--border); border-radius: 0.375rem; padding: 0.5rem; font-size: 0.875rem; font-weight: 700; }
+  .rank-aggs { display: grid; grid-template-columns: minmax(0, 1fr); gap: 1rem 2rem; margin-top: 1rem; }
+  @media (min-width: 1280px) { .rank-aggs { grid-template-columns: minmax(0, 1fr) minmax(0, 1fr); } }
+  .rank-agg h3 { font-size: 1rem; font-weight: 900; margin: 0 0 0.375rem; }
+  .rank-agg-row { display: grid; grid-template-columns: minmax(0, 1fr) 3.25rem 4.5rem 4rem 3.5rem; gap: 0.375rem; align-items: center; padding: 0.3125rem 0.25rem; border-bottom: 1px solid var(--border); font-size: 0.8125rem; text-align: right; }
+  .rank-agg-row > :first-child { text-align: left; }
+  .rank-agg-head { color: var(--dim); font-size: 0.6875rem; font-weight: 700; }
+  .rank-agg-route { display: flex; align-items: center; gap: 0.375rem; min-width: 0; }
+  .rank-agg-name { min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; font-weight: 700; }
+  .rank-op-mini { flex: 0 0 auto; border: 1px solid var(--border); color: var(--dim); padding: 0 0.25rem; font-size: var(--badge-fs); font-weight: 700; line-height: 1rem; white-space: nowrap; }
+  .rank-worst { font-weight: 700; padding: 0 0.25rem; }
+  @media (max-width: 419px) {
+    .rank-main { gap: 0.25rem; }
+    .rank-no { min-width: 1.5rem; font-size: 0.9375rem; }
+    .rank-sub { margin-left: 1.75rem; }
+    .rank-agg-row { grid-template-columns: minmax(0, 1fr) 3.25rem 3.5rem 3.25rem 2.75rem; gap: 0.25rem; font-size: 0.75rem; }
+    .rank-agg-head { font-size: 0.5625rem; white-space: nowrap; }
+  }
+
   /* ===== タブバー・デバッグ ===== */
   .tabs-wrap { display: flex; align-items: center; gap: 0.25rem; }
   .tabs-wrap .chips { flex: 1 1 auto; min-width: 0; }
@@ -447,7 +501,7 @@
       <button id="refresh" type="button">更新</button>
     </div>
     <div class="chips" id="stop-tabs"></div>
-    <div class="tabs-wrap"><button id="tabs-prev" class="tab-scroll" type="button" aria-label="タブを左へスクロール" style="display:none">‹</button><div class="chips" id="tabs"></div><button id="tabs-next" class="tab-scroll" type="button" aria-label="タブを右へスクロール" style="display:none">›</button></div>
+    <div class="tabs-wrap" id="tabs-wrap"><button id="tabs-prev" class="tab-scroll" type="button" aria-label="タブを左へスクロール" style="display:none">‹</button><div class="chips" id="tabs"></div><button id="tabs-next" class="tab-scroll" type="button" aria-label="タブを右へスクロール" style="display:none">›</button></div>
   </div>
 </header>
 <main class="wrap">
@@ -543,7 +597,8 @@
           <p><strong>始発：</strong>このバス停が始発の便です。</p>
           <p><strong>○停前：</strong>接近中のバスの現在位置です（発車・停車中は区別しません）。最大199停前まで表示します。</p>
           <p><strong>実績：</strong>発車済みの便の実際の発車時刻です（記録がある場合のみ）。サーバーが1分間隔で観測して蓄積しているため、終点到着済みの便でも停車バス停詳細に各バス停の実績が表示されます。観測できなかったバス停は定刻のみ表示します。全便の運行終了後は翌日の始発前まで観測を止めます。</p>
-          <p><strong>○停先・終点到着：</strong>発車済みの便が今どこまで進んだかを表示します。</p>
+          <p><strong>定刻→実績：</strong>このバス停の発車実績が記録されている便は、停車バス停詳細のヘッダー・まとめ行・主な行先チャンクでも「定刻→実績」と表示し、遅れ分は表示時刻同士の差で数えます。実績が記録されていない便は従来どおり予測を表示し、実績を推測で作ることはしません。</p>
+          <p><strong>○停先・終点到着：</strong>発車済みの便が今どこまで進んだかを表示します。現在位置は、車両位置・記録済みの発車／到着実績・終点到着記録のうち最も進んだ位置で判定します。車両位置の情報が実績より遅れていても、実績の方が先に進んでいればそちらを表示します。</p>
           <p>すべて・のりば別タブでは発車済みの便も薄字で残り、上にスクロールして確認できます。</p>
         </div>
       </div>
@@ -635,6 +690,23 @@
           <p><strong>停車バス停詳細：</strong>便をタップすると路線図形式で表示します。各停留所の定刻と、その停留所自身のリアルタイム情報がある場合のみ実績（通過済み）・予測（これから先）、運賃（データがある場合のみ）、現在位置を表示します。開いたまま15秒ごとに更新されます。</p>
           <p><strong>降車不可：</strong>詳細で、乗車するバス停より後ろの降車できない停留所に表示します（乗車専用停留所など）。データに明記がある停留所のみです。</p>
           <p><strong>運賃：</strong>詳細の運賃は乗車するバス停からの大人運賃です。GTFS便はGTFSの運賃データ、RTなし（時刻表（予定））の便は事業者の運賃表に基づき、確認できない区間は表示しません。サンライズ号は期間制運賃のため表示なしです。</p>
+        </div>
+      </div>
+    </div>
+
+    <div class="legend-group">
+      <h4>遅延ランキング</h4>
+      <div class="legend-item wide">
+        <div class="legend-sample">
+          <div class="rank-row">
+            <div class="rank-main"><span class="rank-no tnum">1</span><span class="route-chip rank-route">T2-1</span><span class="mq rank-line"><span class="mq-inner">熊本駅前 07:35発 → 木山産交 08:20着</span></span><span class="op-chip compact">産交</span><span class="delay-chip tier-sm rank-delay">7分遅れ</span></div>
+            <div class="rank-sub"><span class="rank-running">運行中</span><span>最大遅れ：通町筋 定刻<span class="tnum">07:52</span>（発車）</span><span>最大増加：桜町バスターミナル→通町筋 <span class="tnum">+5分</span></span></div>
+          </div>
+        </div>
+        <div class="legend-desc">
+          <p>ヘッダーの「桜町バスターミナル／熊本駅前／遅延ランキング」の3択で切り替えます（選択は端末に保存され、元のバス停へ戻ると見ていたタブのまま表示します）。当日分・前日分を切り替えられ、日付と集計時点は常時表示します。対象範囲や定義などの説明書きは、ランキング画面の「ランキングの見方」をタップした時だけ表示します。</p>
+          <p>4事業者のフィード全便（桜町バスターミナル・熊本駅前を通らない便も含む）について、便ごとの最大遅れ（各バス停の到着・発車実績と定刻の差の最大）が1分以上の全便を、最大遅れの大きい順（同点は始発時刻順）に表示します。運行中の便は「運行中」と付けた途中経過です。最大遅れは観測できた範囲での最大で、未観測の区間の遅れは含みません。</p>
+          <p>各便には、順位・系統・始発地と始発時刻・行先と終着時刻・最大遅れ時のバス停とその定刻時刻・遅れ分数・運行会社を表示し、遅れが最も増えた区間（最大増加）と、始発地の発車時点で既に遅れていた便のその遅れも併記します。系統別・事業者別集計（便数・平均最大遅れ・5分以上の遅延便率・ワースト）は、定刻便を含む観測できた全便が母数です。デバッグモードではランキングに疑似データを表示しません。</p>
         </div>
       </div>
     </div>
