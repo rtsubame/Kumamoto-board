@@ -888,7 +888,11 @@ def main():
             # スラッシュ併記は解決せず併記のまま）、系統別集計用の生コード
             # rr はフィード表記そのまま（スペース版と同方式）。
             r_stops = []
+            r_no_pickup = []  # 降車専用（pickup_type=1）の seq。最大遅れ・
+            # 最大増加の代表実績を到着にする判定用（ranking.json の np）
             for r in entries:
+                if r.get("pickup_type") == "1":
+                    r_no_pickup.append(int(r["stop_sequence"]))
                 arr = parse_hms(r.get("arrival_time"))
                 dep = parse_hms(r.get("departure_time"))
                 r_stops.append([
@@ -908,6 +912,7 @@ def main():
                 "d": stops.get(entries[-1]["stop_id"], "") or trow.get("trip_headsign", ""),
                 "dt": r_stops[-1][2],
                 "s": r_stops,
+                **({"np": r_no_pickup} if r_no_pickup else {}),
             }
             parents_hit = {r["stop_id"].split("_")[0] for r in entries}
             hit = parents_hit & set(TARGET_PARENTS)

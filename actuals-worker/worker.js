@@ -40,8 +40,9 @@
 //   同じ1分間隔観測に相乗りし、4事業者フィードの全便（桜町BT・
 //   熊本駅前を通らない便も含む）について便単位の要約だけを蓄積する
 //   （各停の実績時刻はランキング側には保存しない）。便ごとの最大遅れ
-//   （始発発車〜終点到着の到着・発車実績の最大）、その停留所・定刻・
-//   種別、代表遅れ（発車、終点は到着）の隣接差の最大（最大増加区間）、
+//   （原則各停の発車実績、降車専用停留所と終点は到着実績、の最大）、
+//   その停留所・定刻・種別、代表遅れ（同基準）の隣接差の最大
+//   （最大増加区間）、
 //   始発発車遅れ、運行中かどうかを保持し、/ranking で当日分・前日分を
 //   返す。系統別・事業者別集計はフロント側で計算する。
 //   静的メタ情報（系統名・始発／行先・各停の定刻と名前）は前処理が
@@ -272,20 +273,27 @@ function ensureTrip(blob, id) {
 //                         （detectRankingAnomaly 参照。無ければ null）
 //   ab                    異常区間の終端 seq。この seq 以前の実績は
 //                         最大遅れ・最大増加の計算から除外する
+//   mv                    最大遅れ計算方式の版（2=発車原則・降車専用
+//                         と終点は到着）。旧方式で蓄積された到着最大が
+//                         新方式の候補外なら、フィードに残っている便は
+//                         初回再評価で無効化して作り直す
 //
 // 実績の採用はスペース版（参照実装）と同方式: 水位で固定せず、毎回の
 // 観測でフィード内の過去実績を全て再評価し、最大遅れ・最大増加だけを
 // 単調に更新する（フィードが過去停の時刻を後から上方修正すれば追随
 // する。下方修正には追随しない＝「観測できた範囲での最大」）。
-// - 対象は始発発車〜終点到着（始発到着・終点発車は除外）。中間停は
-//   到着・発車の両方。同停留所は発車を先に判定し、同点は発車ラベルを
-//   残す（到着が最大になるのは厳密に大きい場合と終点のみ）
+// - 最大遅れの候補は原則として各停留所の発車実績のみ。例外として
+//   降車専用停留所（pickup_type=1、メタの np）と終点では到着実績も
+//   候補とする（終点は到着のみ。始発到着・終点発車は除外）。
+//   降車専用停で到着・発車の両方がある場合は両方を候補とし、同点は
+//   発車ラベルを残す
 // - delay の無いイベントは数えない（定刻からの逆算はしない）
 // - 始発発車は、車両位置が始発を過ぎたか表示分の終了で確定するまで
 //   数えない（origin departed rule）
-// - 最大増加は代表遅れ（発車、終点は到着）の隣接 seq 差と、始発発車
-//   遅れ（定刻比）を候補として競わせ、最大の1件だけを保持する
-//   （同点は早い区間優先）。隣接でない seq 同士は区間を作らない
+// - 最大増加は代表遅れ（原則発車、降車専用停留所と終点は到着）の
+//   隣接 seq 差と、始発発車遅れ（定刻比）を候補として競わせ、最大の
+//   1件だけを保持する（同点は早い区間優先）。隣接でない seq 同士は
+//   区間を作らない
 function emptyRanking(serviceDate) {
   return { serviceDate, startedAt: null, updatedAt: null, totalTrips: null, entries: {} };
 }
@@ -294,7 +302,7 @@ function emptyRankingEntry(op) {
     md: null, ms: null, mn: null, msc: null, mk: null,
     iF: null, iT: null, iM: null, iO: false, iOrd: null,
     fin: false, canc: false, termObs: false, eta: null,
-    run: false, p: null, vs: null, an: null, ab: null };
+    run: false, p: null, vs: null, an: null, ab: null, mv: 2 };
 }
 
 // 旧形式（水位 ws/wk・始発遅れ od・直近代表 lr/pr）で蓄積済みの
@@ -321,6 +329,7 @@ function normalizeRankingEntry(e) {
   if (e.vs === undefined) e.vs = null;
   if (e.an === undefined) e.an = null;
   if (e.ab === undefined) e.ab = null;
+  if (e.mv === undefined) e.mv = null; // 旧方式（到着・発車両方）で蓄積済み
   delete e.od; delete e.lr; delete e.pr; delete e.ws; delete e.wk;
   e.run = !e.fin && !e.canc;
   return e;
@@ -416,6 +425,19 @@ function processRankingEvents(e, meta, mt, events, vehSeq, nowUnix) {
   if (!mt.s || !mt.s.length) return false;
   const originSeq = mt.s[0][0];
   const terminusSeq = mt.s[mt.s.length - 1][0];
+  // 降車専用停留所（pickup_type=1）の seq 集合。メタに np が無い
+  // （旧 ranking.json）場合は降車専用なしとして扱う
+  const noPickup = new Set(Array.isArray(mt.np) ? mt.np : []);
+  // 旧方式（到着・発車両方が候補）で蓄積された最大遅れが新方式の
+  // 候補外（通常停の到着）なら無効化し、この観測の実績から作り直す。
+  // フィードから消えた便は再評価されず旧値が残る
+  if (e.mv !== 2) {
+    if (e.md !== null && e.mk === "arr" && e.ms !== terminusSeq &&
+        !noPickup.has(e.ms)) {
+      e.md = null; e.ms = null; e.mn = null; e.msc = null; e.mk = null;
+    }
+    e.mv = 2;
+  }
   // 同停留所は発車を先に判定する（同点は発車ラベルを残す）
   const ordered = [...events].sort((a, b) =>
     a.seq - b.seq || (a.kind === "dep" ? 0 : 1) - (b.kind === "dep" ? 0 : 1));
@@ -481,8 +503,15 @@ function processRankingEvents(e, meta, mt, events, vehSeq, nowUnix) {
     if (!st) continue; // 静的データに無い seq は名前・定刻が引けないため対象外
     const schedSec = ev.kind === "arr" ? st[2] : st[3];
     const stopName = meta.names[st[1]] ?? "";
-    const min = applyRankingEvent(e, ev.seq, ev.kind, ev.delaySec, schedSec, stopName);
-    const isRep = ev.seq === terminusSeq ? ev.kind === "arr" : ev.kind === "dep";
+    const min = delayMinutes(schedSec, ev.delaySec);
+    // 最大遅れ候補: 原則発車実績のみ。降車専用停留所と終点では
+    // 到着実績も候補（終点発車・始発到着は上で除外済み）
+    if (ev.kind === "dep" || ev.seq === terminusSeq || noPickup.has(ev.seq)) {
+      applyRankingEvent(e, ev.seq, ev.kind, ev.delaySec, schedSec, stopName);
+    }
+    // 最大増加の代表遅れ: 原則発車、降車専用停留所と終点は到着
+    const isRep = (ev.seq === terminusSeq || noPickup.has(ev.seq))
+      ? ev.kind === "arr" : ev.kind === "dep";
     if (isRep) repBySeq.set(ev.seq, { name: stopName, min });
   }
   // 最大増加区間: 始発発車遅れ（定刻比）と隣接 seq の代表遅れ差を

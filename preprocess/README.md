@@ -39,7 +39,9 @@ python3 build_data.py --download --out ../site/data.json
   対象です。形式は `{serviceDate, generatedAt, names:[停留所名...],
   trips:{"<op>:<trip_id>":{r:系統表示名, o:始発地名, ot:始発発車秒,
   d:行先名, dt:終着到着秒, s:[[stop_sequence, namesのindex, 到着秒,
-  発車秒],...]}}}`。系統表示名はフィード表記そのまま（route_code。
+  発車秒],...], np:[降車専用（pickup_type=1）のstop_sequence...]
+  （ある便のみ）}}}`。np は最大遅れ・最大増加の代表実績を到着に
+  する停留所の判定に使います。系統表示名はフィード表記そのまま（route_code。
   スラッシュ併記の解決も愛称変換もしない）、到着秒は arrival_time
   （無ければ departure_time）、発車秒は departure_time（無ければ
   arrival_time）です。実績蓄積 Worker（`actuals-worker/`）が運行日ごとに

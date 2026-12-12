@@ -2187,8 +2187,8 @@ if (typeof document !== "undefined") {
       sub.push(`<span>${escapeHtml(a.from || "")}〜${escapeHtml(a.to || "")}の${a.count}停留所の通過実績が同一時刻（${fmtJstMonthDayTime(a.time * 1000)}）のため、その区間とそれ以前を除いて計算</span>`);
     }
     if (e.running) sub.push(`<span class="rank-running">運行中</span>`);
-    const kindLabel = e.maxKind === "arr" ? "到着" : "発車";
-    sub.push(`<span>最大遅れ：${escapeHtml(e.maxStop || "")} 定刻<span class="tnum">${fmtTime(e.maxStopSched)}</span>（${kindLabel}）</span>`);
+    const kindLabel = e.maxKind === "arr" ? "着" : "発";
+    sub.push(`<span>最大遅れ：${escapeHtml(e.maxStop || "")} 定刻<span class="tnum">${fmtTime(e.maxStopSched)}</span>${kindLabel}</span>`);
     // 最大増加は最大の1件だけ（始発発車遅れも候補として競わせ済み）
     if (Number.isFinite(e.incMin) && e.incMin > 0 && e.incTo) {
       if (e.incOrigin) {
@@ -2238,8 +2238,8 @@ if (typeof document !== "undefined") {
   function rankingExplainHtml(view) {
     const notes = [];
     notes.push("対象は4事業者（産交バス・熊本電鉄バス・熊本バス・熊本都市バス）のフィード全便で、桜町バスターミナル・熊本駅前を通らない便も含みます。実績を観測できた便だけが対象です。");
-    notes.push("最大遅れは、各バス停の到着・発車実績と定刻の差のうち最大のものです。観測できた範囲での最大であり、通信が途切れた区間や未観測のバス停の遅れは含みません。運行中の便は途中経過で、今後さらに増えることがあります。");
-    notes.push("最大増加は、遅れが最も増えた区間とその増加分です。始発地の発車時点で既に遅れていた場合は、その遅れ（定刻比）も候補として比べ、最大の1件だけを表示します。");
+    notes.push("最大遅れは、各バス停の発車実績と定刻の差のうち最大のものです（降車専用バス停と終点では到着実績で数えます）。観測できた範囲での最大であり、通信が途切れた区間や未観測のバス停の遅れは含みません。運行中の便は途中経過で、今後さらに増えることがあります。");
+    notes.push("最大増加は、遅れが最も増えた区間とその増加分です。各バス停の遅れは発車実績で数え、降車専用バス停と終点では到着実績で数えます。始発地の発車時点で既に遅れていた場合は、その遅れ（定刻比）も候補として比べ、最大の1件だけを表示します。");
     notes.push("便別一覧は最大遅れ1分以上の全便を、最大遅れの大きい順（同点は始発時刻順）に表示します。系統別・事業者別集計の平均最大遅れ・5分以上の遅延便率・ワーストは、定刻便を含む観測できた全便が母数です。");
     notes.push("連続する3停留所以上の通過実績時刻が同一で、その区間の定刻所要時間が合計3分以上ある区間は、車両側機器等の誤動作による実績異常区間とみなし、その区間とそれ以前の実績を最大遅れ・最大増加の計算から除外します。異常区間より後の正常な実績のみで計算し、通常どおり順位付けと集計に含めます（便行に「実績異常区間を除外」と注記します）。異常区間より後に正常な実績が無い便は、順位付けの対象になりません。");
     if (view) {
