@@ -2596,6 +2596,7 @@ if (typeof document !== "undefined") {
       `</div></div>`;
   }
   // 最大遅れ時間の頻度別積み上げ棒グラフ（系統別集計の手前）。
+  // 横軸ラベルは各binの上限「〜○分」、棒の上の便数は「○便」形式。
   // 横軸は最大遅れ分数、積み上げの色分けは最大増加区間の終点時刻の
   // 定刻基準・3時間ごとの時間帯（不明は灰色）。母数は定刻便含む
   // 全観測便、フィルター適用中はフィルター後の便。
@@ -2620,9 +2621,9 @@ if (typeof document !== "undefined") {
         return `<div class="rank-hist-seg" style="height:${pct.toFixed(1)}%;background:${band.color}" title="最大遅れ${range}・最大増加区間 ${band.label}（定刻基準）：${seg.count.toLocaleString("ja-JP")}便"></div>`;
       }).join("");
       return `<div class="rank-hist-col">` +
-        `<div class="rank-hist-count tnum">${showCounts && b.count ? b.count.toLocaleString("ja-JP") : ""}</div>` +
+        `<div class="rank-hist-count tnum">${showCounts && b.count ? `${b.count.toLocaleString("ja-JP")}便` : ""}</div>` +
         `<div class="rank-hist-bar-wrap">${segs}</div>` +
-        `<div class="rank-hist-label tnum">${i % labelStep === 0 ? b.from : ""}</div>` +
+        `<div class="rank-hist-label tnum">${i % labelStep === 0 ? `〜${b.to}分` : ""}</div>` +
         `</div>`;
     }).join("");
     // 凡例は時間帯順（不明は最後）。母数に無い時間帯は出さない

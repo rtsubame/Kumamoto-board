@@ -487,14 +487,14 @@
   .rank-hist h3 { font-size: 1rem; font-weight: 900; margin: 0 0 0.375rem; }
   .rank-hist-chart { display: flex; align-items: stretch; gap: 2px; border-bottom: 1px solid var(--border); }
   .rank-hist-col { flex: 1 1 0; min-width: 0; display: flex; flex-direction: column; }
-  .rank-hist-count { font-size: 0.5625rem; color: var(--dim); text-align: center; line-height: 1.2; min-height: 0.675rem; overflow: hidden; }
+  .rank-hist-count { font-size: 0.5625rem; color: var(--dim); text-align: center; line-height: 1.2; min-height: 0.675rem; overflow: hidden; white-space: nowrap; }
   /* 積み上げ: 下から不明→早い時間帯→遅い時間帯の順に積む */
   .rank-hist-bar-wrap { height: 7rem; display: flex; flex-direction: column-reverse; }
   .rank-hist-seg { width: 100%; min-height: 0; flex: 0 0 auto; }
   .rank-hist-legend { display: flex; flex-wrap: wrap; gap: 0.25rem 0.75rem; margin-top: 0.375rem; font-size: 0.75rem; color: var(--dim); }
   .rank-hist-legend-item { display: inline-flex; align-items: center; gap: 0.3125rem; }
   .rank-hist-swatch { width: 0.75rem; height: 0.75rem; border-radius: 2px; flex: 0 0 auto; }
-  .rank-hist-label { font-size: 0.5625rem; color: var(--dim); text-align: center; line-height: 1.4; min-height: 0.7875rem; overflow: hidden; }
+  .rank-hist-label { font-size: 0.5625rem; color: var(--dim); text-align: center; line-height: 1.4; min-height: 0.7875rem; overflow: hidden; white-space: nowrap; }
   .rank-aggs { display: grid; grid-template-columns: minmax(0, 1fr); gap: 1rem 2rem; margin-top: 1rem; }
   @media (min-width: 1280px) { .rank-aggs { grid-template-columns: minmax(0, 1fr) minmax(0, 1fr); } }
   .rank-agg h3 { font-size: 1rem; font-weight: 900; margin: 0 0 0.375rem; }
