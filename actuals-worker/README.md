@@ -26,9 +26,15 @@
   除外、降車専用停で両方ある場合は両方候補で同点は発車ラベル）と
   その停留所・定刻・種別（到着/発車）、最大増加（代表遅れ＝原則
   発車、降車専用停留所と終点は到着、の隣接差と始発発車遅れ＝
-  定刻比を候補として競わせた最大の1件）、運行中かどうか
+  定刻比を候補として競わせた最大の1件。区間の定刻所要秒も保持）、
+  運行中かどうか
   （終点到着の直接観測・消失推定・運休で終了。車両位置が残って
-  いても運行中にしない）を保持。降車専用判定は ranking.json の
+  いても運行中にしない）と、運行中便の次に停車するバス停名・現在の
+  遅れ分（直近観測の TripUpdate・車両位置から判定。現在の遅れは
+  次停留所の到着予測＝無ければ発車予測＝の公式 delay、無ければ
+  直近の通過済み停留所の実績 delay。終点到着済みで次停留所が無い
+  便は運行終了とし、消失・鮮度切れ時は位置を消す。アーカイブには
+  保持せず、過去日付・確定済み日では運行中・位置を出さない）を保持。降車専用判定は ranking.json の
   np（pickup_type=1 の seq 一覧）による。旧方式（到着・発車両方）
   で蓄積された最大遅れが新方式の候補外なら、フィードに残っている
   便は初回再評価で無効化して作り直す（消えた便は旧値が残る）
@@ -97,8 +103,11 @@
   `RankingDay = { serviceDate, startedAt, generatedAt, totalTrips,
   finalized, finalizedAt, health, entries }`、
   `Entry = { id, op, route, routeRaw, origin, originTime, dest, destTime,
-  maxDelayMin, maxStop, maxStopSched, maxKind, running,
-  incFrom, incTo, incMin, incOrigin, anomaly }` です（route は愛称変換済み
+  maxDelayMin, maxStop, maxStopSched, maxKind, running, nextStop,
+  currentDelayMin, incFrom, incTo, incMin, incOrigin, incSchedSec,
+  anomaly }` です（nextStop／currentDelayMin は当日分未確定時の
+  運行中便のみ、他は null。incSchedSec は最大増加区間の定刻所要秒で、
+  始発区間・旧蓄積分は null。route は愛称変換済み
   表示名、routeRaw は系統別集計用の生コード、incOrigin は最大増加が
   始発区間かどうか、anomaly は実績異常区間の詳細
   `{from, to, count, time, spanSec}` または null）。

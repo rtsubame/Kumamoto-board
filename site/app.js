@@ -1511,7 +1511,10 @@ function buildDetail(data, dep, rtByOp, dayStart, nowUnix, opts) {
 //   origin, originTime(運行日開始からの秒), dest, destTime(秒),
 //   maxDelayMin(整数、0以下含む), maxStop, maxStopSched(秒),
 //   maxKind:"arr"|"dep", running:bool,
+//   nextStop, currentDelayMin(運行中便の次停留所と現在の遅れ分。
+//     当日分未確定時のみ、他は null),
 //   incFrom, incTo, incMin, incOrigin(始発区間か),
+//   incSchedSec(最大増加区間の定刻所要秒。始発区間・旧蓄積分は null),
 //   anomaly:{from,to,count,time(unix秒),spanSec}|null（実績異常）}
 // 応答には feedHealth（フィード鮮度。stale が非空なら異常表示）も付く。
 // entries は実績を観測できた全便（定刻便含む）。便別一覧は
@@ -1626,6 +1629,14 @@ function rankingRouteOptions(delayedEntries) {
     String(a.label).localeCompare(String(b.label), "ja") ||
     String(a.op).localeCompare(String(b.op)));
 }
+// 最大増加区間の定刻所要時間の表示（秒→「○分」）。
+function fmtRankingSchedDuration(sec) {
+  if (!Number.isFinite(sec) || sec < 0) return null;
+  const min = sec / 60;
+  const text = Number.isInteger(min) ? String(min)
+    : String(Math.round(min * 10) / 10);
+  return `${text}分`;
+}
 function filterRankingEntries(entries, routeKey) {
   if (!routeKey) return entries;
   return entries.filter((e) => rankingRouteKey(e) === routeKey);
@@ -1677,7 +1688,7 @@ if (typeof module !== "undefined" && module.exports) {
     progressLabelFor, observedProgressFor,
     buildRankingView, sortRankingEntries, aggregateRanking, RANKING_PAGE_SIZE,
     rankingRouteKey, rankingRouteLabel, rankingRouteOptions, filterRankingEntries,
-    rankingDisplayRoute, rankingValidEntries,
+    rankingDisplayRoute, rankingValidEntries, fmtRankingSchedDuration,
     dayStartUnix, operatingDayStartUnix, isBeforeOperatingDay,
     fmtTime, fmtDayTime, FEATURED_DESTINATIONS,
   };
@@ -2305,6 +2316,11 @@ if (typeof document !== "undefined") {
       maxLine.push(`<span>${escapeHtml(a.from || "")}〜${escapeHtml(a.to || "")}の${a.count}停留所の通過実績が同一時刻（${fmtJstMonthDayTime(a.time * 1000)}）のため、その区間とそれ以前を除いて計算</span>`);
     }
     if (e.running) maxLine.push(`<span class="rank-running">運行中</span>`);
+    if (e.running && e.nextStop) {
+      const cur = Number.isFinite(e.currentDelayMin)
+        ? `・現在${delayLabel(e.currentDelayMin)}` : "";
+      maxLine.push(`<span>次は${escapeHtml(e.nextStop)}${cur}</span>`);
+    }
     const tc = tierClass(e.maxDelayMin);
     maxLine.push(`<span class="${tc ? "delay-chip " + tc : "delay-plain"} rank-delay">${delayLabel(e.maxDelayMin)}</span>`);
     const kindLabel = e.maxKind === "arr" ? "着" : "発";
@@ -2315,7 +2331,8 @@ if (typeof document !== "undefined") {
       if (e.incOrigin) {
         incLine = `<span>最大増加：始発${escapeHtml(e.incTo)}発車時点で<span class="tnum">+${e.incMin}分</span>（定刻比）</span>`;
       } else if (e.incFrom) {
-        incLine = `<span>最大増加：${escapeHtml(e.incFrom)}→${escapeHtml(e.incTo)} <span class="tnum">+${e.incMin}分</span></span>`;
+        const schedDur = fmtRankingSchedDuration(e.incSchedSec);
+        incLine = `<span>最大増加：${escapeHtml(e.incFrom)}→${escapeHtml(e.incTo)} <span class="tnum">+${e.incMin}分</span>${schedDur ? `（定刻<span class="tnum">${schedDur}</span>）` : ""}</span>`;
       }
     }
     return `<div class="rank-row">` +
@@ -2358,7 +2375,8 @@ if (typeof document !== "undefined") {
     const notes = [];
     notes.push("対象は4事業者（産交バス・熊本電鉄バス・熊本バス・熊本都市バス）のフィード全便で、桜町バスターミナル・熊本駅前を通らない便も含みます。実績を観測できた便だけが対象です。");
     notes.push("最大遅れは、各バス停の発車実績と定刻の差のうち最大のものです（降車専用バス停と終点では到着実績で数えます）。観測できた範囲での最大であり、通信が途切れた区間や未観測のバス停の遅れは含みません。運行中の便は途中経過で、今後さらに増えることがあります。");
-    notes.push("最大増加は、遅れが最も増えた区間とその増加分です。各バス停の遅れは発車実績で数え、降車専用バス停と終点では到着実績で数えます。始発地の発車時点で既に遅れていた場合は、その遅れ（定刻比）も候補として比べ、最大の1件だけを表示します。");
+    notes.push("最大増加は、遅れが最も増えた区間とその増加分です（区間の定刻所要時間も併記します）。各バス停の遅れは発車実績で数え、降車専用バス停と終点では到着実績で数えます。始発地の発車時点で既に遅れていた場合は、その遅れ（定刻比）も候補として比べ、最大の1件だけを表示します。");
+    notes.push("運行中の便には、次に停車するバス停と現在の遅れ分数も表示します（直近の公式予測・実績に基づきます。終点に到着済みの便は運行中とはみなしません）。過去日付・確定済みの日には表示しません。");
     notes.push("便別一覧は最大遅れ1分以上の全便を、最大遅れの大きい順（同点は始発時刻順）に表示します。系統別・事業者別集計の平均最大遅れ・5分以上の遅延便率・ワーストは、定刻便を含む観測できた全便が母数です。");
     notes.push("連続する3停留所以上の通過実績時刻が同一で、その区間の定刻所要時間が合計3分以上ある区間は、車両側機器等の誤動作による実績異常区間とみなし、その区間とそれ以前の実績を最大遅れ・最大増加の計算から除外します。異常区間より後の正常な実績のみで計算し、通常どおり順位付けと集計に含めます（便行に「実績異常区間を除外」と注記します）。異常区間より後に正常な実績が無い便は、順位付けの対象になりません。");
     notes.push("当日分・前日分のほか、2026年12月13日以降の過去日付を指定して表示できます（90日分保持し、それより古い分は削除します）。確定済みの日は「確定」と表示します。系統フィルターでは、選んだ系統の便だけを便別一覧に表示できます（系統別・事業者別集計は全便のままです）。");
