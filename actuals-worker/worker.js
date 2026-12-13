@@ -281,14 +281,19 @@ function ensureTrip(blob, id) {
 //                         （メタ取得前は null）
 //   md, ms, mn, msc, mk   最大遅れ分・その seq・停留所名・定刻秒・種別
 //                         ("arr"|"dep")。実績未観測なら md=null
-//   iF, iT, iM, iO, iOrd, iSched
+//   iF, iT, iM, iO, iOrd, iSched, iST, iAT
 //                         最大増加区間の始点名・終点名・増加分・
 //                         始発区間か（iO=true のとき iF=null、始発発車
 //                         遅れを定刻比で数えたもの）・終点側 seq
 //                         （同点は早い区間優先の判定キー）・区間の
 //                         定刻所要秒（代表時刻同士の差。始発区間と
 //                         旧蓄積分はメタから補完、
-//                         補完できない場合のみ null）
+//                         補完できない場合のみ null）・区間終点の
+//                         代表定刻秒と代表実績秒（いずれも運行日開始
+//                         00:00からの秒。時間帯フィルター用。始発区間は
+//                         始発発車の定刻・実績。旧蓄積分は定刻をメタ
+//                         から補完し、実績は始発区間のみ表示分から
+//                         補完、他はフィード再評価で付くまで null）
 //   nx, cd                運行中便の次に停車するバス停名と現在の
 //                         遅れ分（直近観測の公式予測／実績 delay 由来。
 //                         終了・消失・鮮度切れ時は null に戻す。
@@ -359,7 +364,7 @@ function archiveRankingState(state, nowUnix) {
       op: e.op, r: e.r, rr: e.rr, o: e.o, ot: e.ot, d: e.d, dt: e.dt,
       md: e.md, ms: e.ms, mn: e.mn, msc: e.msc, mk: e.mk,
       iF: e.iF, iT: e.iT, iM: e.iM, iO: !!e.iO, iOrd: e.iOrd,
-      iSched: e.iSched ?? null,
+      iSched: e.iSched ?? null, iST: e.iST ?? null, iAT: e.iAT ?? null,
       fin: true, canc: !!e.canc, termObs: !!e.termObs,
       run: false, an: e.an || null, ab: e.ab ?? null, mv: e.mv ?? null,
     };
@@ -379,6 +384,7 @@ function emptyRankingEntry(op) {
   return { op, r: null, rr: null, o: null, ot: null, d: null, dt: null,
     md: null, ms: null, mn: null, msc: null, mk: null,
     iF: null, iT: null, iM: null, iO: false, iOrd: null, iSched: null,
+    iST: null, iAT: null,
     nx: null, cd: null,
     fin: false, canc: false, termObs: false, eta: null,
     run: false, p: null, vs: null, an: null, ab: null, mv: 2 };
@@ -402,9 +408,12 @@ function normalizeRankingEntry(e) {
         (e.iM === null || e.iM === undefined || e.od >= e.iM)) {
       // 始発区間は最も早い区間なので同点でも始発側が勝つ
       e.iM = e.od; e.iF = null; e.iT = e.o; e.iO = true; e.iSched = null;
+      e.iST = null; e.iAT = null;
     }
   }
   if (e.iSched === undefined) e.iSched = null;
+  if (e.iST === undefined) e.iST = null;
+  if (e.iAT === undefined) e.iAT = null;
   if (e.nx === undefined) e.nx = null;
   if (e.cd === undefined) e.cd = null;
   if (e.rr === undefined) e.rr = null;
@@ -451,6 +460,13 @@ function rankingDisplayRoute(route, raw, origin, dest) {
 // ペア）から代表時刻同士の差（原則発車、降車専用停留所と終点は
 // 到着）を補完する。候補が一意に決まらない場合は推測せず null。
 function rankingIncSchedSecFromMeta(meta, mt, e) {
+  const info = rankingIncInfoFromMeta(meta, mt, e);
+  return info ? info.dur : null;
+}
+// 最大増加区間の定刻所要秒と区間終点の代表定刻秒をメタから引く。
+// 始発区間は所要時間なし（null）だが、終点＝始発地の発車定刻は
+// mt.ot で引けるため、ここでは通常区間のみを対象とする。
+function rankingIncInfoFromMeta(meta, mt, e) {
   if (!mt || !mt.s || !mt.s.length || !Array.isArray(meta.names)) return null;
   if (e.iO || !e.iF || !e.iT) return null; // 始発区間は所要時間なし
   const terminusSeq = mt.s[mt.s.length - 1][0];
@@ -471,12 +487,13 @@ function rankingIncSchedSecFromMeta(meta, mt, e) {
       if (nameOf(a) === e.iF && nameOf(b) === e.iT) pairs.push([a, b]);
     }
   }
-  const durations = new Set();
+  const infos = new Map();
   for (const [a, b] of pairs) {
     const sec = repSched(b) - repSched(a);
-    if (sec >= 0) durations.add(sec);
+    if (sec >= 0) infos.set(sec + "|" + repSched(b),
+      { dur: sec, schedTime: repSched(b) });
   }
-  return durations.size === 1 ? [...durations][0] : null;
+  return infos.size === 1 ? [...infos.values()][0] : null;
 }
 
 // 蓄積済み entry の表示用フィールドを現在のメタで上書きする。
@@ -499,10 +516,28 @@ function refreshRankingDisplayFields(state, meta) {
       e.r = mt.r; e.rr = rr; e.o = mt.o; e.ot = mt.ot; e.d = mt.d; e.dt = mt.dt;
       changed = true;
     }
-    if (e.iM !== null && e.iM !== undefined && !e.iO &&
-        (e.iSched === null || e.iSched === undefined)) {
-      const sec = rankingIncSchedSecFromMeta(meta, mt, e);
-      if (sec !== null) { e.iSched = sec; changed = true; }
+    if (e.iM !== null && e.iM !== undefined && e.iM > 0) {
+      if (e.iO) {
+        // 始発区間: 定刻は始発発車定刻、実績は表示分（定刻表示分＋
+        // 遅れ分）で分単位まで正確に補完できる
+        if ((e.iST === null || e.iST === undefined) &&
+            Number.isFinite(mt.ot)) { e.iST = mt.ot; changed = true; }
+        if ((e.iAT === null || e.iAT === undefined) &&
+            Number.isFinite(mt.ot)) {
+          e.iAT = (Math.floor(mt.ot / 60) + e.iM) * 60; changed = true;
+        }
+      } else if ((e.iSched === null || e.iSched === undefined) ||
+          (e.iST === null || e.iST === undefined)) {
+        const info = rankingIncInfoFromMeta(meta, mt, e);
+        if (info) {
+          if (e.iSched === null || e.iSched === undefined) {
+            e.iSched = info.dur; changed = true;
+          }
+          if (e.iST === null || e.iST === undefined) {
+            e.iST = info.schedTime; changed = true;
+          }
+        }
+      }
     }
     if (changed) refreshed++;
   }
@@ -653,7 +688,7 @@ function processRankingEvents(e, meta, mt, events, vehSeq, nowUnix) {
       }
       if (e.iM !== null && (e.iOrd === null || e.iOrd <= e.ab + 1)) {
         e.iM = null; e.iF = null; e.iT = null; e.iO = false; e.iOrd = null;
-        e.iSched = null;
+        e.iSched = null; e.iST = null; e.iAT = null;
       }
     }
   }
@@ -687,16 +722,23 @@ function processRankingEvents(e, meta, mt, events, vehSeq, nowUnix) {
     // 最大増加の代表遅れ: 原則発車、降車専用停留所と終点は到着
     const isRep = (ev.seq === terminusSeq || noPickup.has(ev.seq))
       ? ev.kind === "arr" : ev.kind === "dep";
-    if (isRep) repBySeq.set(ev.seq, { name: stopName, min, sched: schedSec });
+    if (isRep) repBySeq.set(ev.seq, { name: stopName, min, sched: schedSec,
+      time: (ev.time === null || ev.time === undefined) ? null : ev.time });
   }
   // 最大増加区間: 始発発車遅れ（定刻比）と隣接 seq の代表遅れ差を
   // 候補として競わせ、最大の1件だけを単調更新する（同点は早い区間）。
   if (repBySeq.size > 0 && originSeq < terminusSeq) {
+    const dayStart = meta && meta.serviceDate
+      ? dayStartUnix(meta.serviceDate) : null;
+    const actualSecOf = (rep) => (rep && rep.time !== null &&
+      rep.time !== undefined && dayStart !== null)
+      ? rep.time - dayStart : null;
     const candidates = [];
     const originRep = repBySeq.get(originSeq);
     if (originRep) {
       candidates.push({ inc: originRep.min, from: null, to: originRep.name,
-        origin: true, order: originSeq, schedSec: null });
+        origin: true, order: originSeq, schedSec: null,
+        schedTime: originRep.sched, actualTime: actualSecOf(originRep) });
     }
     const seqs = [...repBySeq.keys()].sort((a, b) => a - b);
     for (let i = 1; i < seqs.length; i++) {
@@ -706,7 +748,9 @@ function processRankingEvents(e, meta, mt, events, vehSeq, nowUnix) {
       candidates.push({ inc: repBySeq.get(b).min - repBySeq.get(a).min,
         from: repBySeq.get(a).name, to: repBySeq.get(b).name,
         origin: false, order: b,
-        schedSec: schedSec >= 0 ? schedSec : null });
+        schedSec: schedSec >= 0 ? schedSec : null,
+        schedTime: repBySeq.get(b).sched,
+        actualTime: actualSecOf(repBySeq.get(b)) });
     }
     for (const cand of candidates) {
       if (e.iM === null || cand.inc > e.iM ||
@@ -715,13 +759,17 @@ function processRankingEvents(e, meta, mt, events, vehSeq, nowUnix) {
               ? Number.MAX_SAFE_INTEGER : e.iOrd))) {
         e.iM = cand.inc; e.iF = cand.from; e.iT = cand.to;
         e.iO = cand.origin; e.iOrd = cand.order; e.iSched = cand.schedSec;
+        e.iST = cand.schedTime ?? null; e.iAT = cand.actualTime ?? null;
       } else if (cand.inc === e.iM && cand.order === e.iOrd &&
-          cand.origin === !!e.iO &&
-          (e.iSched === null || e.iSched === undefined) &&
-          cand.schedSec !== null) {
+          cand.origin === !!e.iO) {
         // 同じ最大増加区間の再評価では単調更新で上書きされないため、
-        // 定刻所要秒が無い旧蓄積分はここで補完する
-        e.iF = cand.from; e.iT = cand.to; e.iSched = cand.schedSec;
+        // 定刻所要秒・区間時刻が無い旧蓄積分はここで補完する
+        if ((e.iSched === null || e.iSched === undefined) &&
+            cand.schedSec !== null) {
+          e.iF = cand.from; e.iT = cand.to; e.iSched = cand.schedSec;
+        }
+        if (e.iST === null || e.iST === undefined) e.iST = cand.schedTime ?? null;
+        if (e.iAT === null || e.iAT === undefined) e.iAT = cand.actualTime ?? null;
       }
     }
   }
@@ -1013,6 +1061,10 @@ function rankingDayToApi(state, live) {
       incMin: e.iM,
       incOrigin: !!e.iO,
       incSchedSec: e.iM === null ? null : (e.iSched ?? null),
+      // 最大増加区間終点の代表定刻・実績（00:00からの秒）。
+      // 時間帯フィルター用。旧蓄積分は定刻のみ補完済みの場合がある
+      incSchedTime: e.iM === null ? null : (e.iST ?? null),
+      incActualTime: e.iM === null ? null : (e.iAT ?? null),
       // 実績異常区間（除外済み）。判定済みなら区間の詳細、無ければ null
       anomaly: e.an ? { from: e.an.f, to: e.an.t, count: e.an.n,
         time: e.an.tm, spanSec: e.an.sp } : null,

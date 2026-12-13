@@ -105,9 +105,14 @@
   `Entry = { id, op, route, routeRaw, origin, originTime, dest, destTime,
   maxDelayMin, maxStop, maxStopSched, maxKind, running, nextStop,
   currentDelayMin, incFrom, incTo, incMin, incOrigin, incSchedSec,
-  anomaly }` です（nextStop／currentDelayMin は当日分未確定時の
+  incSchedTime, incActualTime, anomaly }` です（nextStop／currentDelayMin は当日分未確定時の
   運行中便のみ、他は null。incSchedSec は最大増加区間の定刻所要秒で、
-  始発区間は null。旧蓄積分はメタから補完。route は愛称変換済み
+  始発区間は null。旧蓄積分はメタから補完。incSchedTime／
+  incActualTime は最大増加区間終点の代表定刻・実績（00:00からの秒。
+  始発区間は始発発車の定刻・実績）で、フロントの時間帯フィルター
+  （定刻基準／実績時刻基準）用。旧蓄積分は定刻をメタから補完し、
+  実績は始発区間のみ表示分から補完、他は再評価で付くまで null。
+  route は愛称変換済み
   表示名、routeRaw は系統別集計用の生コード、incOrigin は最大増加が
   始発区間かどうか、anomaly は実績異常区間の詳細
   `{from, to, count, time, spanSec}` または null）。

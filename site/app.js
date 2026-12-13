@@ -1516,6 +1516,10 @@ function buildDetail(data, dep, rtByOp, dayStart, nowUnix, opts) {
 //   incFrom, incTo, incMin, incOrigin(始発区間か),
 //   incSchedSec(最大増加区間の定刻所要秒。始発区間は null。
 //     旧蓄積分は蓄積側がメタから補完する),
+//   incSchedTime, incActualTime(最大増加区間終点の代表定刻・実績。
+//     00:00からの秒、24時以降は86400超。時間帯フィルター用。
+//     旧蓄積分は定刻のみ補完済みの場合があり、実績が無い便は
+//     実績時刻基準の時間帯フィルター対象外),
 //   anomaly:{from,to,count,time(unix秒),spanSec}|null（実績異常）}
 // 応答には feedHealth（フィード鮮度。stale が非空なら異常表示）も付く。
 // entries は実績を観測できた全便（定刻便含む）。便別一覧は
@@ -1642,6 +1646,64 @@ function filterRankingEntries(entries, routeKey) {
   if (!routeKey) return entries;
   return entries.filter((e) => rankingRouteKey(e) === routeKey);
 }
+// 時間帯フィルター: 最大増加区間の終点時刻（始発区間は始発発車時刻）が
+// 選択した時間帯（1時間刻み、複数選択可）に入る便を抜き出す。
+// 基準は定刻（incSchedTime）か実績（incActualTime）かを選択できる。
+// 最大増加が無い・0以下の便と、基準側の時刻が記録されていない便
+// （旧蓄積分の実績時刻など）は、時間帯フィルター適用時は対象外。
+// 時刻は00:00からの秒で、24時以降は24・25…時台として扱う。
+function rankingIncHour(e, basis) {
+  if (!e || !Number.isFinite(e.incMin) || e.incMin <= 0) return null;
+  const t = basis === "actual" ? e.incActualTime : e.incSchedTime;
+  if (!Number.isFinite(t) || t < 0) return null;
+  return Math.floor(t / 3600);
+}
+function filterRankingByHours(entries, hours, basis) {
+  if (!hours || !hours.size) return entries;
+  return entries.filter((e) => {
+    const h = rankingIncHour(e, basis);
+    return h !== null && hours.has(h);
+  });
+}
+// 時間帯の選択肢（便別一覧に出る便の時間帯別件数、時間帯順）。
+function rankingHourOptions(delayedEntries, basis) {
+  const map = new Map();
+  for (const e of delayedEntries) {
+    const h = rankingIncHour(e, basis);
+    if (h === null) continue;
+    map.set(h, (map.get(h) || 0) + 1);
+  }
+  return [...map.entries()].sort((a, b) => a[0] - b[0])
+    .map(([hour, count]) => ({ hour, count }));
+}
+function rankingHourLabel(hour) {
+  return hour < 24 ? `${hour}時台` : `${hour}時台（翌${hour - 24}時台）`;
+}
+// 最大遅れ時間の頻度分布。母数は渡された entries（定刻便含む全観測便、
+// フィルター適用時はフィルター後の便）。刻み幅はウィンドウ幅に応じて
+// 自動変更する（狭いと粗く、広いと細かく）。定刻・早着は0分として
+// 数える。bin は [from, to]（分、両端含む）。
+function rankingHistogram(entries, widthPx) {
+  const values = (entries || []).map((e) => Math.max(0, e.maxDelayMin || 0));
+  const total = values.length;
+  const maxDelay = total ? Math.max(...values) : 0;
+  const targetBins = widthPx < 480 ? 10
+    : widthPx < 768 ? 14
+    : widthPx < 1024 ? 18
+    : widthPx < 1440 ? 24 : 32;
+  const niceWidths = [1, 2, 3, 5, 10, 15, 20, 30, 60, 120];
+  let binWidth = niceWidths[niceWidths.length - 1];
+  for (const w of niceWidths) {
+    if (Math.floor(maxDelay / w) + 1 <= targetBins) { binWidth = w; break; }
+  }
+  const binCount = Math.floor(maxDelay / binWidth) + 1;
+  const bins = Array.from({ length: binCount }, (_, i) => ({
+    from: i * binWidth, to: (i + 1) * binWidth - 1, count: 0,
+  }));
+  for (const v of values) bins[Math.floor(v / binWidth)].count += 1;
+  return { binWidth, bins, total, maxDelay,
+    maxCount: bins.reduce((m, b) => Math.max(m, b.count), 0) };
+}
 // 1日分のランキング表示モデル。day が null なら null。
 function buildRankingView(day) {
   if (!day || typeof day !== "object") return null;
@@ -1666,6 +1728,7 @@ function buildRankingView(day) {
     finalizedAt: Number.isFinite(day.finalizedAt) ? day.finalizedAt : null,
     health: day.health && typeof day.health === "object" ? day.health : null,
     entries: delayed,
+    allEntries: entries, // 定刻便含む全観測便（頻度グラフの母数）
     routes: rankingRouteOptions(delayed),
     // 系統別は事業者が違えば別系統として集計し、表示は生コード
     // （愛称は便行のみ。スペース版と同方式）
@@ -1690,6 +1753,8 @@ if (typeof module !== "undefined" && module.exports) {
     buildRankingView, sortRankingEntries, aggregateRanking, RANKING_PAGE_SIZE,
     rankingRouteKey, rankingRouteLabel, rankingRouteOptions, filterRankingEntries,
     rankingDisplayRoute, rankingValidEntries, fmtRankingSchedDuration,
+    rankingIncHour, filterRankingByHours, rankingHourOptions,
+    rankingHourLabel, rankingHistogram,
     dayStartUnix, operatingDayStartUnix, isBeforeOperatingDay,
     fmtTime, fmtDayTime, FEATURED_DESTINATIONS,
   };
@@ -1764,6 +1829,12 @@ if (typeof document !== "undefined") {
   let rankingRouteFilter = null; // {key, label, op}
   let rankingFilterOpen = false;
   let rankingFilterQuery = "";
+  // 時間帯フィルター: 最大増加区間の終点時刻が選択時間帯に入る便のみ。
+  // 基準は定刻（sched）／実績（actual）を選択でき、時間帯は複数選択可
+  let rankingHourBasis = "sched";
+  let rankingHours = new Set(); // 選択中の時間帯（時の数値、24以降含む）
+  let rankingHourFilterOpen = false;
+  let lastRankingHistBucket = null; // 頻度グラフ刻み幅の幅帯（resize再描画用）
   async function loadRanking(force) {
     if (debugMode || rankingLoading) return;
     if (!force && Date.now() - rankingFetchedAtMs < 60 * 1000) return;
@@ -2400,6 +2471,8 @@ if (typeof document !== "undefined") {
     notes.push("便別一覧は最大遅れ1分以上の全便を、最大遅れの大きい順（同点は始発時刻順）に表示します。系統別・事業者別集計の平均最大遅れ・5分以上の遅延便率・ワーストは、定刻便を含む観測できた全便が母数です。");
     notes.push("連続する3停留所以上の通過実績時刻が同一で、その区間の定刻所要時間が合計3分以上ある区間は、車両側機器等の誤動作による実績異常区間とみなし、その区間とそれ以前の実績を最大遅れ・最大増加の計算から除外します。異常区間より後の正常な実績のみで計算し、通常どおり順位付けと集計に含めます（便行に「実績異常区間を除外」バッジを付け、詳細はバッジをタップした時だけ表示します）。異常区間より後に正常な実績が無い便は、順位付けの対象になりません。");
     notes.push("当日分・前日分のほか、2026年12月13日以降の過去日付を指定して表示できます（90日分保持し、それより古い分は削除します）。確定済みの日は「確定」と表示します。系統フィルターでは、選んだ系統の便だけを便別一覧に表示できます（系統別・事業者別集計は全便のままです）。");
+    notes.push("時間帯フィルターでは、最大増加区間の終点時刻（始発発車時点で最大の便は始発発車時刻）が、選んだ時間帯（1時間刻み、複数選択可）に入る便だけを便別一覧に表示できます。時刻の基準は定刻と実績のどちらかを選択できます。最大増加が無い便と、基準側の時刻が記録されていない便（この機能の追加前に蓄積された便の実績時刻など）は、時間帯フィルター適用時の対象になりません。");
+    notes.push("系統別集計の手前には、最大遅れ時間の頻度を表す棒グラフを表示します。母数は定刻便を含む観測できた全便で、系統・時間帯フィルター適用中はフィルター後の便が母数になります（時間帯フィルター適用時は、最大増加区間の時刻が無い便は母数に入りません）。刻み幅は画面の横幅に応じて自動で変わります（狭いと粗く、広いと細かくなります）。");
     if (view) {
       if (view.health && view.health.staleObservations > 0) {
         notes.push(`この日は運行情報フィードの更新が止まっていた可能性がある時間帯がありました（鮮度異常の観測${view.health.staleObservations.toLocaleString("ja-JP")}回、最大${view.health.maxStaleFeeds}件）。その時間帯の実績は観測できていない場合があります。`);
@@ -2444,6 +2517,68 @@ if (typeof document !== "undefined") {
         : "") +
       `<div class="rank-filter-list">${rows || `<div class="empty">表示できる系統がありません。</div>`}</div>` +
       `</div></div>`;
+  }
+  function rankingHourFilterHtml(view) {
+    const active = rankingHours.size > 0;
+    const toggle = `<button class="chip${active ? " active" : ""}" data-rank-hour-toggle="1" type="button">時間帯フィルター${active ? "：適用中" : ""} ${rankingHourFilterOpen ? "△" : "▽"}</button>`;
+    if (!rankingHourFilterOpen) return `<div class="rank-filter">${toggle}</div>`;
+    const options = view ? rankingHourOptions(view.entries, rankingHourBasis) : [];
+    const counts = new Map(options.map((o) => [o.hour, o.count]));
+    // 選択中の時間帯は、この日・この基準で0件でも解除できるよう残す
+    for (const h of rankingHours) if (!counts.has(h)) counts.set(h, 0);
+    const hours = [...counts.keys()].sort((a, b) => a - b);
+    const chips = hours.map((h) =>
+      `<button class="chip rank-hour-chip${rankingHours.has(h) ? " active" : ""}" data-rank-hour="${h}" type="button" aria-pressed="${rankingHours.has(h)}">${rankingHourLabel(h)} <span class="tnum">${counts.get(h).toLocaleString("ja-JP")}件</span></button>`
+    ).join("");
+    const unknown = view
+      ? view.entries.filter((e) => rankingIncHour(e, rankingHourBasis) === null).length
+      : 0;
+    return `<div class="rank-filter">${toggle}` +
+      `<div class="rank-filter-panel">` +
+      `<div class="rank-hour-basis">最大増加区間の時刻の基準：` +
+      `<button class="chip${rankingHourBasis === "sched" ? " active" : ""}" data-rank-hour-basis="sched" type="button">定刻基準</button>` +
+      `<button class="chip${rankingHourBasis === "actual" ? " active" : ""}" data-rank-hour-basis="actual" type="button">実績時刻基準</button></div>` +
+      (chips
+        ? `<div class="rank-hour-chips">${chips}</div>`
+        : `<div class="empty">選択できる時間帯がありません。</div>`) +
+      (unknown > 0
+        ? `<div class="rank-count">最大増加区間が無い・時刻が記録されていない便 ${unknown.toLocaleString("ja-JP")}件は、時間帯フィルター適用時の対象になりません。</div>`
+        : "") +
+      (active
+        ? `<button class="rank-filter-option" data-rank-hour-clear="1" type="button">フィルターを解除して全時間帯を表示</button>`
+        : "") +
+      `</div></div>`;
+  }
+  // 最大遅れ時間の頻度別棒グラフ（系統別集計の手前）。
+  // 母数は定刻便含む全観測便、フィルター適用中はフィルター後の便。
+  function rankingHistogramHtml(view) {
+    const width = window.innerWidth || 390;
+    lastRankingHistBucket = width < 480 ? 0 : width < 768 ? 1
+      : width < 1024 ? 2 : width < 1440 ? 3 : 4;
+    let population = view.allEntries || [];
+    population = filterRankingEntries(population,
+      rankingRouteFilter ? rankingRouteFilter.key : null);
+    population = filterRankingByHours(population, rankingHours, rankingHourBasis);
+    if (!population.length) return "";
+    const hist = rankingHistogram(population, width);
+    const labelStep = hist.bins.length <= 12 ? 1
+      : hist.bins.length <= 24 ? 2 : 4;
+    const showCounts = hist.bins.length <= 20;
+    const cols = hist.bins.map((b, i) => {
+      const pct = hist.maxCount ? (b.count / hist.maxCount) * 100 : 0;
+      const range = hist.binWidth === 1 ? `${b.from}分` : `${b.from}〜${b.to}分`;
+      return `<div class="rank-hist-col" title="最大遅れ${range}：${b.count.toLocaleString("ja-JP")}便">` +
+        `<div class="rank-hist-count tnum">${showCounts && b.count ? b.count.toLocaleString("ja-JP") : ""}</div>` +
+        `<div class="rank-hist-bar-wrap"><div class="rank-hist-bar" style="height:${pct.toFixed(1)}%"></div></div>` +
+        `<div class="rank-hist-label tnum">${i % labelStep === 0 ? b.from : ""}</div>` +
+        `</div>`;
+    }).join("");
+    const filteredNote = (rankingRouteFilter || rankingHours.size)
+      ? "フィルター適用中のため、フィルター後の便が母数です。"
+      : "定刻便を含む観測できた全便が母数です。";
+    return `<div class="rank-hist"><h3>最大遅れ時間の頻度</h3>` +
+      `<div class="rank-count">母数 ${hist.total.toLocaleString("ja-JP")}便・刻み ${hist.binWidth}分（横軸は最大遅れ分、縦軸は便数）。${filteredNote}</div>` +
+      `<div class="rank-hist-chart">${cols}</div></div>`;
   }
   function renderRanking() {
     // 表示を開いた時・表示中の定期更新で取得（60秒スロットル。
@@ -2490,8 +2625,10 @@ if (typeof document !== "undefined") {
     } else if (view.observedCount === 0) {
       body = `<div class="empty">まだ実績を観測できた便がありません。</div>`;
     } else {
-      const filtered = filterRankingEntries(view.entries,
-        rankingRouteFilter ? rankingRouteFilter.key : null);
+      const filtered = filterRankingByHours(
+        filterRankingEntries(view.entries,
+          rankingRouteFilter ? rankingRouteFilter.key : null),
+        rankingHours, rankingHourBasis);
       const showCount = rankingShowCount[showKey] || RANKING_PAGE_SIZE;
       const show = Math.min(showCount, filtered.length);
       const rows = filtered.slice(0, show)
@@ -2500,16 +2637,20 @@ if (typeof document !== "undefined") {
         ? `<button class="rank-more" data-rank-more="1" type="button">もっと表示（残り${(filtered.length - show).toLocaleString("ja-JP")}件）</button>`
         : "";
       const filterLine = rankingRouteFilter
-        ? `<div class="rank-count">系統フィルター適用中：${escapeHtml(rankingRouteFilter.label)}（${escapeHtml(opShort(rankingRouteFilter.op))}） ${filtered.length.toLocaleString("ja-JP")}件／全${view.delayedCount.toLocaleString("ja-JP")}件 <button class="chip" data-rank-route-clear="1" type="button">解除</button></div>`
+        ? `<div class="rank-count">系統フィルター適用中：${escapeHtml(rankingRouteFilter.label)}（${escapeHtml(opShort(rankingRouteFilter.op))}） <button class="chip" data-rank-route-clear="1" type="button">解除</button></div>`
+        : "";
+      const hourLine = rankingHours.size
+        ? `<div class="rank-count">時間帯フィルター適用中：最大増加区間が${[...rankingHours].sort((a, b) => a - b).map(rankingHourLabel).join("・")}（${rankingHourBasis === "actual" ? "実績時刻" : "定刻"}基準） ${filtered.length.toLocaleString("ja-JP")}件／全${view.delayedCount.toLocaleString("ja-JP")}件 <button class="chip" data-rank-hour-clear="1" type="button">解除</button></div>`
         : "";
       body =
-        filterLine +
+        filterLine + hourLine +
         `<div class="rank-count">最大遅れ1分以上 ${filtered.length.toLocaleString("ja-JP")}件中 ${show.toLocaleString("ja-JP")}件を表示</div>` +
         (filtered.length
           ? `<div class="rank-list">${rows}</div>${more}`
-          : `<div class="empty">${rankingRouteFilter
-              ? "この系統で最大遅れ1分以上の便はありませんでした。"
+          : `<div class="empty">${(rankingRouteFilter || rankingHours.size)
+              ? "フィルター条件に合う、最大遅れ1分以上の便はありませんでした。"
               : "最大遅れ1分以上の便はありませんでした。"}</div>`) +
+        rankingHistogramHtml(view) +
         `<div class="rank-aggs">` +
           rankingAggHtml("系統別集計", view.byRoute, true) +
           rankingAggHtml("事業者別集計", view.byOperator, false) +
@@ -2526,7 +2667,8 @@ if (typeof document !== "undefined") {
       : "";
     return `<div class="rank-head"><h2>遅延ランキング</h2>${dayButtons}</div>` +
       dateLine + healthLine + pastHealthLine +
-      rankingFilterHtml(view) + rankingExplainHtml(view) + body;
+      rankingFilterHtml(view) + rankingHourFilterHtml(view) +
+      rankingExplainHtml(view) + body;
   }
 
   // 系統検索・日付入力中は分境界再描画で入力を消さない
@@ -2923,6 +3065,34 @@ if (typeof document !== "undefined") {
         render();
         return;
       }
+      if (ev.target.closest("[data-rank-hour-toggle]")) {
+        rankingHourFilterOpen = !rankingHourFilterOpen;
+        render();
+        return;
+      }
+      const basisBtn = ev.target.closest("[data-rank-hour-basis]");
+      if (basisBtn) {
+        rankingHourBasis = basisBtn.getAttribute("data-rank-hour-basis") === "actual"
+          ? "actual" : "sched";
+        rankingShowCount = {};
+        render();
+        return;
+      }
+      if (ev.target.closest("[data-rank-hour-clear]")) {
+        rankingHours = new Set();
+        rankingShowCount = {};
+        render();
+        return;
+      }
+      const hourBtn = ev.target.closest("[data-rank-hour]");
+      if (hourBtn) {
+        const h = Number(hourBtn.getAttribute("data-rank-hour"));
+        if (rankingHours.has(h)) rankingHours.delete(h);
+        else rankingHours.add(h);
+        rankingShowCount = {};
+        render();
+        return;
+      }
       if (ev.target.closest("[data-rank-more]")) {
         const key = rankingDay === "date" ? rankingDateStr : rankingDay;
         rankingShowCount[key] = (rankingShowCount[key] || RANKING_PAGE_SIZE) + RANKING_PAGE_SIZE;
@@ -2975,6 +3145,14 @@ if (typeof document !== "undefined") {
       if (DATA && viewMode === "stop" && currentTab === "summary" &&
           lastSummaryColumns !== null &&
           summaryColumnCount() !== lastSummaryColumns) render();
+      // 頻度グラフの刻み幅はウィンドウ幅で変わるため、幅帯が
+      // 変わったらランキングを再描画する
+      if (viewMode === "ranking" && lastRankingHistBucket !== null) {
+        const w = window.innerWidth || 390;
+        const bucket = w < 480 ? 0 : w < 768 ? 1 : w < 1024 ? 2
+          : w < 1440 ? 3 : 4;
+        if (bucket !== lastRankingHistBucket) render();
+      }
     });
     // 時刻表JSONの取得前から3択セグメントを出す（ランキング初期表示対応）
     renderStopTabs(); renderTabs(); renderLegendTerminal(); render();
