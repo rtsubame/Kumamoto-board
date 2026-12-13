@@ -1520,13 +1520,18 @@ function buildDetail(data, dep, rtByOp, dayStart, nowUnix, opts) {
 //     00:00からの秒、24時以降は86400超。時間帯フィルター用。
 //     旧蓄積分は定刻のみ補完済みの場合があり、実績が無い便は
 //     実績時刻基準の時間帯フィルター対象外),
-//   anomaly:{from,to,count,time(unix秒),spanSec}|null（実績異常）}
+//   anomalies:[{from,to,count,time(unix秒),spanSec}]（実績異常区間。
+//     複数あり得る）、anomaly は先頭区間（旧形式互換）、
+//     terminusInvalid（終点到着実績を無効化したか）}
+// RankingDay には anomalyExcludedCount（異常区間除外後に残る実績が
+// 無くランキング・集計の対象外となった便数。注記カウントのみ）も付く。
 // 応答には feedHealth（フィード鮮度。stale が非空なら異常表示）も付く。
 // entries は実績を観測できた全便（定刻便含む）。便別一覧は
 // maxDelayMin>=1 のみ、集計は観測できた全便が母数。実績異常区間が
-// あった便（anomaly あり）は、異常区間とそれ以前を除外した後の
-// 正常な実績で計算済みの値が入っており、通常どおり順位付け・集計に
-// 含める（便行に注記を付ける）。
+// あった便（anomalies あり）は、異常区間そのものだけを除外し、
+// 区間の前後の実績で計算済みの値が入っており、通常どおり順位付け・
+// 集計に含める（便行に注記を付ける）。異常区間が終点直前まで及んだ
+// 場合等は終点到着実績も無効化済み（terminusInvalid）。
 // 便別一覧の段階表示: 初期50件、「もっと表示」で50件ずつ増やす
 // （当日分・前日分とも同じ。スペース版と同方式）
 const RANKING_PAGE_SIZE = 50;
@@ -1760,11 +1765,16 @@ function buildRankingView(day) {
     observedCount: entries.length,
     delayedCount: delayed.length,
     onTimeCount,
-    anomalyCount: entries.filter((e) => e.anomaly).length,
+    anomalyCount: entries.filter((e) =>
+      (Array.isArray(e.anomalies) && e.anomalies.length) || e.anomaly).length,
+    anomalyExcludedCount: Number.isFinite(day.anomalyExcludedCount)
+      ? day.anomalyExcludedCount : 0,
     runningCount: entries.filter((e) => e.running).length,
     // 未観測便数（totalTrips が無ければ注記を出さない）
     unobservedCount: totalTrips === null
-      ? null : Math.max(0, totalTrips - entries.length),
+      ? null : Math.max(0, totalTrips - entries.length -
+          (Number.isFinite(day.anomalyExcludedCount)
+            ? day.anomalyExcludedCount : 0)),
     finalized: !!day.finalized,
     finalizedAt: Number.isFinite(day.finalizedAt) ? day.finalizedAt : null,
     health: day.health && typeof day.health === "object" ? day.health : null,
@@ -2428,16 +2438,23 @@ if (typeof document !== "undefined") {
     const headLine = [];
     const maxLine = [];
     let anomalyHtml = "";
-    if (e.anomaly) {
-      const a = e.anomaly;
+    const anomalies = (Array.isArray(e.anomalies) && e.anomalies.length)
+      ? e.anomalies : (e.anomaly ? [e.anomaly] : []);
+    if (anomalies.length) {
       const key = `${serviceDate || ""}|${e.id || ""}`;
       const open = rankingAnomalyOpen.has(key);
+      const details = anomalies.map((a) =>
+        `${a.from || ""}〜${a.to || ""}の${a.count}停留所の通過実績が同一時刻（${fmtJstMonthDayTime(a.time * 1000)}）のため、その区間だけを除いて計算（区間の前後の実績は通常どおり数えます）`
+      ).join("。");
+      const termNote = e.terminusInvalid
+        ? "。終点到着実績も異常区間の影響を受けた可能性があるため除外しています"
+        : "";
       anomalyHtml =
         `<div class="rank-sub">` +
         `<button class="rank-ref-badge" data-rank-anomaly="${escapeHtml(key)}" type="button" aria-expanded="${open}">実績異常区間を除外 ${open ? "△" : "▽"}</button>` +
         `</div>` +
         (open
-          ? `<div class="rank-sub"><span>${escapeHtml(a.from || "")}〜${escapeHtml(a.to || "")}の${a.count}停留所の通過実績が同一時刻（${fmtJstMonthDayTime(a.time * 1000)}）のため、その区間とそれ以前を除いて計算</span></div>`
+          ? `<div class="rank-sub"><span>${escapeHtml(details + termNote)}</span></div>`
           : "");
     }
     if (e.running) headLine.push(`<span class="rank-running">運行中</span>`);
@@ -2509,7 +2526,7 @@ if (typeof document !== "undefined") {
     notes.push("最大増加は、遅れが最も増えた区間とその増加分です（区間の定刻所要時間も併記します）。各バス停の遅れは発車実績で数え、降車専用バス停と終点では到着実績で数えます。始発地の発車時点で既に遅れていた場合は、その遅れ（定刻比）も候補として比べ、最大の1件だけを表示します。");
     notes.push("運行中の便には、次に停車するバス停と現在の遅れ分数も表示します（現在の遅れは直近の通過済みバス停の実績に基づきます。終点に到着済みの便は運行中とはみなしません）。過去日付・確定済みの日には表示しません。");
     notes.push("便別一覧は最大遅れ1分以上の全便を、最大遅れの大きい順（同点は始発時刻順）に表示します。系統別・事業者別集計の平均最大遅れ・5分以上の遅延便率・ワーストは、定刻便を含む観測できた全便が母数です。");
-    notes.push("連続する3停留所以上の通過実績時刻が同一で、その区間の定刻所要時間が合計3分以上ある区間は、車両側機器等の誤動作による実績異常区間とみなし、その区間とそれ以前の実績を最大遅れ・最大増加の計算から除外します。異常区間より後の正常な実績のみで計算し、通常どおり順位付けと集計に含めます（便行に「実績異常区間を除外」バッジを付け、詳細はバッジをタップした時だけ表示します）。異常区間より後に正常な実績が無い便は、順位付けの対象になりません。");
+    notes.push("連続する3停留所以上の通過実績時刻が同一で、その区間の定刻所要時間が合計3分以上ある区間は、車両側機器等の誤動作による実績異常区間とみなし、その区間そのものだけを最大遅れ・最大増加の計算から除外します（区間より前の実績は実際の遅延として数え、区間より後の実績も通常どおり数えます。最大増加は異常区間をまたぐ区間では判定しません）。異常区間が終点の直前停留所まで及んだ場合と、終点到着時刻が異常区間の同一時刻から3分以内の場合は、終点到着実績も除外します。除外後に残る実績がある便は通常どおり順位付けと集計に含め（便行に「実績異常区間を除外」バッジを付け、詳細はバッジをタップした時だけ表示します）、残る実績が無い便はランキング・集計の対象外として件数だけ注記します。なお、既に蓄積済みでフィードから消えた便は遡って再計算できないため、変更前の計算のまま残る場合があります（フィードに残っている便は次回観測で新しいルールで再計算します）。");
     notes.push("当日分・前日分のほか、2026年12月13日以降の過去日付を指定して表示できます（90日分保持し、それより古い分は削除します）。確定済みの日は「確定」と表示します。系統フィルターでは、選んだ系統の便だけを便別一覧に表示できます（系統別・事業者別集計は全便のままです）。");
     notes.push("時間帯フィルターでは、最大増加区間の終点時刻（始発発車時点で最大の便は始発発車時刻）が、選んだ時間帯（1時間刻み、複数選択可）に入る便だけを便別一覧に表示できます。時刻の基準は定刻と実績のどちらかを選択できます。最大増加が無い便と、基準側の時刻が記録されていない便（この機能の追加前に蓄積された便の実績時刻など）は、時間帯フィルター適用時の対象になりません。");
     notes.push("系統別集計の手前には、最大遅れ時間の頻度を表す円グラフを表示します。区分は0〜2分（遅延なしを含み、実績が1度も取れなかった便は除きます）、3〜5分、以降は5分ずつで、末尾の割合の小さい区分は、残りの合計が2%未満になる範囲を「○分以上」としてまとめます。母数は定刻便を含む観測できた全便で、系統・時間帯フィルター適用中はフィルター後の便が母数になります（時間帯フィルター適用時は、最大増加区間の時刻が無い便は母数に入りません）。");
@@ -2519,6 +2536,7 @@ if (typeof document !== "undefined") {
       }
       let counts = `観測できた便は${view.observedCount.toLocaleString("ja-JP")}便（うち最大遅れ1分以上が${view.delayedCount.toLocaleString("ja-JP")}便、定刻便が${view.onTimeCount.toLocaleString("ja-JP")}便`;
       if (view.anomalyCount > 0) counts += `、実績異常区間を除外した便が${view.anomalyCount.toLocaleString("ja-JP")}便`;
+      if (view.anomalyExcludedCount > 0) counts += `、異常区間除外後に残る実績が無く対象外となった便が${view.anomalyExcludedCount.toLocaleString("ja-JP")}便`;
       if (view.runningCount > 0) counts += `、運行中が${view.runningCount.toLocaleString("ja-JP")}便`;
       counts += "）です。";
       if (view.unobservedCount !== null) {

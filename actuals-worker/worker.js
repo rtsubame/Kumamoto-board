@@ -310,10 +310,20 @@ function ensureTrip(blob, id) {
 //                         補完して null に戻す
 //   vs                    最後に観測した車両の current_stop_sequence
 //                         （メタ未取得時の始発発車判定用）
-//   an                    実績異常区間の判定結果 {f,t,n,tm,sp}
-//                         （detectRankingAnomaly 参照。無ければ null）
-//   ab                    異常区間の終端 seq。この seq 以前の実績は
-//                         最大遅れ・最大増加の計算から除外する
+//   ans                   実績異常区間の判定結果の配列
+//                         [{fs,ts,f,t,n,tm,sp}]（開始・終了 seq、
+//                         開始・終了停名、停留所数、同一表示分の
+//                         開始 unix 秒、定刻所要秒。無ければ []。
+//                         detectRankingAnomalies 参照）。除外するのは
+//                         異常区間の範囲内の実績だけ（区間の前後の
+//                         実績は通常どおり数える。2026-12-14 変更）
+//   tb                    終点到着実績を無効化したか（異常区間が終点の
+//                         直前停留所まで及んだ、または終点到着の
+//                         表示時刻が異常区間の同一時刻から3分以内）
+//   av                    異常区間除外ルールの版（2=区間のみ除外＋
+//                         終点無効化）。旧ルール（区間とそれ以前を
+//                         除外、an/ab）で蓄積された便は、フィードに
+//                         残っていれば初回再評価で作り直す
 //   mv                    最大遅れ計算方式の版（2=発車原則・降車専用
 //                         と終点は到着）。旧方式で蓄積された到着最大が
 //                         新方式の候補外なら、フィードに残っている便は
@@ -357,8 +367,14 @@ function noteRankingHealth(state, feedHealth, nowUnix) {
 // 前提: アーカイブ前に collapsePendingRanking でメタ補完を済ませること。
 function archiveRankingState(state, nowUnix) {
   const entries = {};
+  // 異常区間除外後に残る実績が無く対象外となった便は、注記カウント
+  // だけを日単位で残す（entry 自体はアーカイブに保持しない）
+  let anomalyExcludedCount = state.anomalyExcludedCount || 0;
   for (const [id, e] of Object.entries(state.entries)) {
     normalizeRankingEntry(e);
+    if (e.md === null && ((e.ans && e.ans.length) || e.an)) {
+      anomalyExcludedCount += 1;
+    }
     if (e.md === null || e.r === null) continue;
     entries[id] = {
       op: e.op, r: e.r, rr: e.rr, o: e.o, ot: e.ot, d: e.d, dt: e.dt,
@@ -366,7 +382,8 @@ function archiveRankingState(state, nowUnix) {
       iF: e.iF, iT: e.iT, iM: e.iM, iO: !!e.iO, iOrd: e.iOrd,
       iSched: e.iSched ?? null, iST: e.iST ?? null, iAT: e.iAT ?? null,
       fin: true, canc: !!e.canc, termObs: !!e.termObs,
-      run: false, an: e.an || null, ab: e.ab ?? null, mv: e.mv ?? null,
+      run: false, ans: e.ans || [], tb: !!e.tb, av: e.av ?? null,
+      an: e.an || null, ab: e.ab ?? null, mv: e.mv ?? null,
     };
   }
   return {
@@ -376,6 +393,7 @@ function archiveRankingState(state, nowUnix) {
     totalTrips: state.totalTrips ?? null,
     entries,
     health: state.health || null,
+    anomalyExcludedCount,
     finalized: true,
     finalizedAt: nowUnix,
   };
@@ -387,7 +405,7 @@ function emptyRankingEntry(op) {
     iST: null, iAT: null,
     nx: null, cd: null,
     fin: false, canc: false, termObs: false, eta: null,
-    run: false, p: null, vs: null, an: null, ab: null, mv: 2 };
+    run: false, p: null, vs: null, ans: [], tb: false, av: 2, mv: 2 };
 }
 
 // 旧形式（水位 ws/wk・始発遅れ od・直近代表 lr/pr）で蓄積済みの
@@ -418,6 +436,10 @@ function normalizeRankingEntry(e) {
   if (e.cd === undefined) e.cd = null;
   if (e.rr === undefined) e.rr = null;
   if (e.vs === undefined) e.vs = null;
+  if (e.ans === undefined) e.ans = [];
+  if (e.tb === undefined) e.tb = false;
+  // av が無いのは旧ルール（an/ab）で蓄積された entry。an/ab は
+  // フィードに残っている便の初回再評価で新ルールへ移行するまで残す
   if (e.an === undefined) e.an = null;
   if (e.ab === undefined) e.ab = null;
   if (e.mv === undefined) e.mv = null; // 旧方式（到着・発車両方）で蓄積済み
@@ -589,27 +611,37 @@ function applyRankingEvent(e, seq, kind, delaySec, schedSec, stopName) {
 // のランは13件あったが、定刻表示分3分以上の条件で3件に絞れた
 // （報告のAP-3便、始発3停が完全同一秒の産交便、同一分内に22秒で
 // 3停・定刻3分の便）。残り10件は定刻1〜2分で通常の速い運行。
-// 異常区間とそれ以前の実績は最大遅れ・最大増加の計算から除外し、
-// 異常区間より後の正常な実績のみで計算して通常どおり順位付け・
-// 集計に含める。複数の異常区間がある場合は最後の区間の終端までを
-// 除外する。判定は観測のたびに再評価し、除外境界（ab）は後退しない
-// （フィードが後から修正しても、一度信用できないと判定した区間は
-// 除外したままにする）。
+// 除外するのは異常区間そのもの（同一時刻ランの停留所範囲）だけとし、
+// 区間より前の実績は実際の遅延として最大遅れ・最大増加の計算対象に
+// 戻す。区間より後の実績も従来どおり対象。最大増加区間は異常区間を
+// またぐ区間は判定しない（隣接 seq の代表遅れ差で作るため、除外された
+// 停留所を挟む区間は自動的に作られない）。始発発車時点の増加は、
+// 始発が異常区間より前（区間内ではない）なら候補にする。
+// （2026-12-14 変更。従来は「異常区間とそれ以前」を除外していたが、
+// 2026-12-13 下田温泉17:10発・本渡バスセンター行きで迫公民館前〜
+// 太田町の21停が全部18:17通過として記録され、位置情報の途切れ前に
+// 観測できていた手前区間の実績まで捨てられていた。加えて復旧が
+// 終点到着後で終点実績18:19（25分遅れ）まで刻印に汚染されていた
+// ため、終点到着実績の無効化条件を追加した。processRankingEvents
+// 参照。）
+// 複数の異常区間が検知された場合はそれぞれの範囲を除外する。判定は
+// 観測のたびに再評価し、記録した区間は当日内に後退しない（フィードが
+// 後から修正しても、一度信用できないと判定した区間は除外したままに
+// する）。
 // reps: seq昇順 [{seq, time(unix秒), sched(運行日開始からの秒), name}]
-// 該当すれば {boundary: 最後の異常区間の終端seq,
-//   run: {f: 開始停名, t: 終了停名, n: 停留所数, tm: 表示分の開始unix秒,
-//         sp: 定刻所要秒}} を、しなければ null を返す。
-function detectRankingAnomaly(reps) {
+// 異常区間の配列 [{fs, ts, f, t, n, tm, sp}]（fs/ts は開始・終了 seq、
+// tm は同一表示分の開始 unix 秒、sp は定刻所要秒）を返す。
+function detectRankingAnomalies(reps) {
   const dispMin = (sec) => Math.floor(sec / 60);
+  const hits = [];
   let run = [];
-  let hit = null;
   const check = () => {
     if (run.length < 3) return;
     const first = run[0], last = run[run.length - 1];
     if (dispMin(last.sched) - dispMin(first.sched) < 3) return;
-    hit = { boundary: last.seq,
-      run: { f: first.name, t: last.name, n: run.length,
-        tm: dispMin(first.time) * 60, sp: last.sched - first.sched } };
+    hits.push({ fs: first.seq, ts: last.seq, f: first.name, t: last.name,
+      n: run.length, tm: dispMin(first.time) * 60,
+      sp: last.sched - first.sched });
   };
   for (const rep of reps) {
     if (run.length &&
@@ -621,7 +653,7 @@ function detectRankingAnomaly(reps) {
     run.push(rep);
   }
   check();
-  return hit;
+  return hits;
 }
 
 // 実績イベント列を要約へ反映する（毎回全件再評価）。
@@ -651,9 +683,28 @@ function processRankingEvents(e, meta, mt, events, vehSeq, nowUnix) {
   const ordered = [...events].sort((a, b) =>
     a.seq - b.seq || (a.kind === "dep" ? 0 : 1) - (b.kind === "dep" ? 0 : 1));
   const repBySeq = new Map(); // seq -> { name, min }（代表遅れ）
-  // 実績異常区間の検出と除外境界の更新（観測のたびに再評価）。
+  // 旧ルール（異常区間とそれ以前を除外）で蓄積された便は、新ルール
+  // （区間のみ除外＋終点無効化）で作り直す。旧ルールで捨てられていた
+  // 区間より前の実績や、汚染された終点実績が最大値・最大増加に残って
+  // いる可能性があるため、異常区間があった便は最大値・最大増加を
+  // 無効化してこの観測の実績から再計算する。フィードから消えた便は
+  // ここを通らず旧値が残る（遡って再計算できない）。
+  if (e.av !== 2) {
+    if (e.an || (e.ab !== null && e.ab !== undefined)) {
+      e.md = null; e.ms = null; e.mn = null; e.msc = null; e.mk = null;
+      e.iM = null; e.iF = null; e.iT = null; e.iO = false; e.iOrd = null;
+      e.iSched = null; e.iST = null; e.iAT = null;
+    }
+    e.ans = [];
+    e.tb = false;
+    delete e.an;
+    delete e.ab;
+    e.av = 2;
+  }
+  // 実績異常区間の検出と除外範囲の更新（観測のたびに再評価）。
   // 代表実績（発車、終点は到着）が取れていない停留所はランを切る
   // （スペース版と同方式。始発発車の確定待ちも同じく適用する）。
+  // 記録した区間は当日内に後退しない（粘着性）。
   {
     const repTimeBySeq = new Map(); // seq -> {seq, time, sched, name}
     for (const ev of ordered) {
@@ -675,18 +726,64 @@ function processRankingEvents(e, meta, mt, events, vehSeq, nowUnix) {
       });
     }
     const reps = [...repTimeBySeq.values()].sort((a, b) => a.seq - b.seq);
-    const hit = detectRankingAnomaly(reps);
-    if (hit && (e.ab === null || hit.boundary > e.ab)) {
-      e.ab = hit.boundary;
-      e.an = hit.run;
-      // 除外境界以前（最大増加は境界をまたぐ区間も）の実績で作られた
-      // 蓄積済みの最大値・最大増加は無効化し、この観測の除外範囲外の
-      // 実績から作り直す（異常区間が確定する前の観測で汚染された分
-      // の自己修復。境界より後の実績で作られた分はそのまま保持する）
-      if (e.md !== null && (e.ms === null || e.ms <= e.ab)) {
-        e.md = null; e.ms = null; e.mn = null; e.msc = null; e.mk = null;
+    const repSchedOf = (seq) => {
+      const st = metaStopOf(mt, seq);
+      if (!st) return null;
+      return seq === terminusSeq ? st[2] : st[3];
+    };
+    const nameOfSeq = (seq) => {
+      const st = metaStopOf(mt, seq);
+      return st ? (meta.names[st[1]] ?? "") : "";
+    };
+    for (const hit of detectRankingAnomalies(reps)) {
+      // 既記録の区間に包含される検知は粘着性によりそのまま。
+      // 同一時刻で重なる区間は範囲を広げて1区間にまとめる。
+      // 時刻の違う重なりは別の刻印として両方残す。
+      if (e.ans.some((r) => hit.fs >= r.fs && hit.ts <= r.ts)) continue;
+      const same = e.ans.find((r) => r.tm === hit.tm &&
+        hit.fs <= r.ts && hit.ts >= r.fs);
+      if (same) {
+        same.fs = Math.min(same.fs, hit.fs);
+        same.ts = Math.max(same.ts, hit.ts);
+        same.f = nameOfSeq(same.fs);
+        same.t = nameOfSeq(same.ts);
+        same.n = same.ts - same.fs + 1;
+        const spFrom = repSchedOf(same.fs), spTo = repSchedOf(same.ts);
+        if (spFrom !== null && spTo !== null) same.sp = spTo - spFrom;
+      } else {
+        e.ans.push(hit);
       }
-      if (e.iM !== null && (e.iOrd === null || e.iOrd <= e.ab + 1)) {
+    }
+    e.ans.sort((a, b) => a.fs - b.fs || a.tm - b.tm);
+    // 終点到着実績の無効化（粘着性あり）:
+    // - 異常区間が終点の一つ前（終点の直前停留所）まで及んだ場合
+    // - 終点到着実績の表示時刻が異常区間の同一時刻から3分以内の場合
+    // 復旧が終点到着後で、終点実績まで同一時刻の刻印に汚染される
+    // ケース（2026-12-13 下田温泉発）への対応。
+    if (!e.tb && e.ans.length) {
+      const termRep = repTimeBySeq.get(terminusSeq);
+      const dispMin = (sec) => Math.floor(sec / 60);
+      e.tb = e.ans.some((r) => r.ts >= terminusSeq - 1 ||
+        (termRep && Math.abs(dispMin(termRep.time) - dispMin(r.tm)) <= 3));
+    }
+    // 除外範囲内（または無効化した終点）の実績で作られた蓄積済みの
+    // 最大値・最大増加は無効化し、この観測の除外範囲外の実績から
+    // 作り直す（異常区間が確定する前の観測で汚染された分の自己修復。
+    // 区間より前・後の実績で作られた分はそのまま保持する）
+    const inAnomaly = (seq) => seq !== null && seq !== undefined &&
+      e.ans.some((r) => seq >= r.fs && seq <= r.ts);
+    if (e.md !== null && (inAnomaly(e.ms) ||
+        (e.tb && e.ms === terminusSeq) ||
+        (e.ms === null && e.ans.length))) {
+      e.md = null; e.ms = null; e.mn = null; e.msc = null; e.mk = null;
+    }
+    if (e.iM !== null && e.ans.length) {
+      const segEnd = e.iOrd;
+      const segStart = e.iO ? originSeq
+        : (segEnd === null || segEnd === undefined ? null : segEnd - 1);
+      if (segEnd === null || segEnd === undefined ||
+          inAnomaly(segStart) || inAnomaly(segEnd) ||
+          (e.tb && segEnd === terminusSeq)) {
         e.iM = null; e.iF = null; e.iT = null; e.iO = false; e.iOrd = null;
         e.iSched = null; e.iST = null; e.iAT = null;
       }
@@ -706,9 +803,11 @@ function processRankingEvents(e, meta, mt, events, vehSeq, nowUnix) {
       if (!proven) continue;
     }
     if (ev.seq === terminusSeq && ev.kind === "arr") termObs = true;
-    // 異常区間とそれ以前の実績は最大遅れ・最大増加の計算から除外する
-    // （終点到着の観測自体は運行終了判定のため上記で拾う）
-    if (e.ab !== null && ev.seq <= e.ab) continue;
+    // 異常区間の範囲内の実績だけを最大遅れ・最大増加の計算から除外
+    // する（区間の前後は通常どおり数える。終点到着の観測自体は
+    // 運行終了判定のため上記で拾う）。無効化した終点到着実績も除外。
+    if (e.ans.some((r) => ev.seq >= r.fs && ev.seq <= r.ts)) continue;
+    if (e.tb && ev.seq === terminusSeq && ev.kind === "arr") continue;
     const st = metaStopOf(mt, ev.seq);
     if (!st) continue; // 静的データに無い seq は名前・定刻が引けないため対象外
     const schedSec = ev.kind === "arr" ? st[2] : st[3];
@@ -1040,8 +1139,14 @@ function rankingDayToApi(state, live) {
   if (!state) return null;
   const isLive = live !== undefined ? !!live : !state.finalized;
   const entries = [];
+  // 異常区間除外後に残る実績が無く対象外となった便の注記カウント
+  // （アーカイブ済み分は日単位で保持した分を足す）
+  let anomalyExcludedCount = state.anomalyExcludedCount || 0;
   for (const [id, e] of Object.entries(state.entries)) {
     normalizeRankingEntry(e);
+    if (e.md === null && ((e.ans && e.ans.length) || e.an)) {
+      anomalyExcludedCount += 1;
+    }
     if (e.md === null || e.r === null) continue;
     entries.push({
       id, op: e.op,
@@ -1065,9 +1170,21 @@ function rankingDayToApi(state, live) {
       // 時間帯フィルター用。旧蓄積分は定刻のみ補完済みの場合がある
       incSchedTime: e.iM === null ? null : (e.iST ?? null),
       incActualTime: e.iM === null ? null : (e.iAT ?? null),
-      // 実績異常区間（除外済み）。判定済みなら区間の詳細、無ければ null
-      anomaly: e.an ? { from: e.an.f, to: e.an.t, count: e.an.n,
-        time: e.an.tm, spanSec: e.an.sp } : null,
+      // 実績異常区間（除外済み）。anomalies が全区間、anomaly は
+      // 先頭区間（旧形式互換）。旧ルールで蓄積されフィードから消えた
+      // 便は an の単一区間だけが残る。terminusInvalid は終点到着
+      // 実績を無効化したか
+      anomalies: (e.ans && e.ans.length)
+        ? e.ans.map((r) => ({ from: r.f, to: r.t, count: r.n,
+            time: r.tm, spanSec: r.sp }))
+        : (e.an ? [{ from: e.an.f, to: e.an.t, count: e.an.n,
+            time: e.an.tm, spanSec: e.an.sp }] : []),
+      anomaly: (e.ans && e.ans.length)
+        ? { from: e.ans[0].f, to: e.ans[0].t, count: e.ans[0].n,
+            time: e.ans[0].tm, spanSec: e.ans[0].sp }
+        : (e.an ? { from: e.an.f, to: e.an.t, count: e.an.n,
+            time: e.an.tm, spanSec: e.an.sp } : null),
+      terminusInvalid: !!e.tb,
     });
   }
   entries.sort((a, b) => b.maxDelayMin - a.maxDelayMin ||
@@ -1080,6 +1197,7 @@ function rankingDayToApi(state, live) {
     finalized: !!state.finalized,
     finalizedAt: state.finalizedAt ?? null,
     health: state.health || null,
+    anomalyExcludedCount,
     entries,
   };
 }
@@ -1590,7 +1708,7 @@ export const __test = {
   accumulateRanking, emptyRanking, collapsePendingRanking,
   rankingDayToApi, selectRankingDays, delayMinutes, prevDateStr,
   feedHealthOf, normalizeRankingEntry, processRankingEvents,
-  detectRankingAnomaly, emptyRankingEntry,
+  detectRankingAnomalies, emptyRankingEntry,
   archiveRankingState, noteRankingHealth, rankingDateRetained, addDaysStr,
   rankingDisplayRoute, refreshRankingDisplayFields, updateRankingPosition,
   rankingIncSchedSecFromMeta,
