@@ -682,9 +682,8 @@ function processRankingEvents(e, meta, mt, events, vehSeq, nowUnix) {
 //   車両位置より手前の停留所は通過済み、到着済みで発車前の停留所
 //   （停車中）と車両が停車中の停留所は「次」ではなくその次を指す。
 //   通過（scheduleRelationship=1）停留所は飛ばす
-// - 現在の遅れ分: 次停留所の到着予測（無ければ発車予測）の公式 delay。
-//   次停留所に delay が無ければ直近の通過済み停留所の実績 delay を使う
-//   （推測はしない。どちらも無ければ null）
+// - 現在の遅れ分: 直近の通過済み停留所の実績 delay のみ（予測は使わない。
+//   実績が無ければ null で遅れ分数を出さない）
 // - 終点に到着済みで次停留所が無い場合は terminusArrived=true を返し、
 //   呼び出し側で運行終了（運行中バッジなし）にする
 function clearRankingPosition(e) { e.nx = null; e.cd = null; }
@@ -718,23 +717,21 @@ function updateRankingPosition(e, meta, mt, tu, veh, nowUnix, dayStart) {
     const passed = departed || (vehSeq !== null &&
       (seq < vehSeq || (seq === vehSeq && vehStopped && seq !== originSeq)));
     if (passed || (arrived && plausible(dep) && dep > nowUnix)) {
-      // 通過済み／停車中: 実績 delay を直近値として控える
-      if (depDelay !== null && depDelay !== undefined && Math.abs(depDelay) <= 6 * 3600) {
+      // 通過済み／停車中: 実績 delay を直近値として控える。
+      // 時刻が現在以前のものだけが実績（車両位置だけで通過と判定した
+      // 停留所の未来時刻は予測なので使わない）。始発地の到着は実績に
+      // しない（発車実績のみ）
+      if (departed && depDelay !== null && depDelay !== undefined && Math.abs(depDelay) <= 6 * 3600) {
         lastDelayMin = delayMinutes(st[3], depDelay);
-      } else if (arrDelay !== null && arrDelay !== undefined && Math.abs(arrDelay) <= 6 * 3600) {
+      } else if (arrived && seq !== originSeq &&
+          arrDelay !== null && arrDelay !== undefined && Math.abs(arrDelay) <= 6 * 3600) {
         lastDelayMin = delayMinutes(st[2], arrDelay);
       }
       continue;
     }
-    // ここが次に停車するバス停
+    // ここが次に停車するバス停。現在の遅れ分は直近の実績のみ
     e.nx = meta.names[st[1]] ?? "";
-    if (arrDelay !== null && arrDelay !== undefined && Math.abs(arrDelay) <= 6 * 3600) {
-      e.cd = delayMinutes(st[2], arrDelay);
-    } else if (depDelay !== null && depDelay !== undefined && Math.abs(depDelay) <= 6 * 3600) {
-      e.cd = delayMinutes(st[3], depDelay);
-    } else {
-      e.cd = lastDelayMin;
-    }
+    e.cd = lastDelayMin;
     return { terminusArrived: false };
   }
   // 次停留所が無い。終点到着が確認できた場合だけ運行終了とみなす
