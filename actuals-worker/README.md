@@ -107,7 +107,7 @@
   currentDelayMin, incFrom, incTo, incMin, incOrigin, incSchedSec,
   anomaly }` です（nextStop／currentDelayMin は当日分未確定時の
   運行中便のみ、他は null。incSchedSec は最大増加区間の定刻所要秒で、
-  始発区間・旧蓄積分は null。route は愛称変換済み
+  始発区間は null。旧蓄積分はメタから補完。route は愛称変換済み
   表示名、routeRaw は系統別集計用の生コード、incOrigin は最大増加が
   始発区間かどうか、anomaly は実績異常区間の詳細
   `{from, to, count, time, spanSec}` または null）。

@@ -287,7 +287,8 @@ function ensureTrip(blob, id) {
 //                         遅れを定刻比で数えたもの）・終点側 seq
 //                         （同点は早い区間優先の判定キー）・区間の
 //                         定刻所要秒（代表時刻同士の差。始発区間と
-//                         旧蓄積分は null）
+//                         旧蓄積分はメタから補完、
+//                         補完できない場合のみ null）
 //   nx, cd                運行中便の次に停車するバス停名と現在の
 //                         遅れ分（直近観測の公式予測／実績 delay 由来。
 //                         終了・消失・鮮度切れ時は null に戻す。
@@ -443,22 +444,67 @@ function rankingDisplayRoute(route, raw, origin, dest) {
   return route || code;
 }
 
+// 最大増加区間の定刻所要秒をメタから引く。定刻所要時間の併記を
+// 入れる前に蓄積された entry は iSched が null のまま残る（最大増加は
+// 単調更新で、同点の再評価では上書きされず、終了済み便は再評価自体
+// されない）ため、区間（iOrd の前後停留所、無ければ停留所名の隣接
+// ペア）から代表時刻同士の差（原則発車、降車専用停留所と終点は
+// 到着）を補完する。候補が一意に決まらない場合は推測せず null。
+function rankingIncSchedSecFromMeta(meta, mt, e) {
+  if (!mt || !mt.s || !mt.s.length || !Array.isArray(meta.names)) return null;
+  if (e.iO || !e.iF || !e.iT) return null; // 始発区間は所要時間なし
+  const terminusSeq = mt.s[mt.s.length - 1][0];
+  const noPickup = new Set(Array.isArray(mt.np) ? mt.np : []);
+  const repSched = (st) =>
+    (st[0] === terminusSeq || noPickup.has(st[0])) ? st[2] : st[3];
+  const nameOf = (st) => meta.names[st[1]] ?? "";
+  const pairs = [];
+  if (Number.isFinite(e.iOrd)) {
+    const a = metaStopOf(mt, e.iOrd - 1);
+    const b = metaStopOf(mt, e.iOrd);
+    if (a && b && nameOf(a) === e.iF && nameOf(b) === e.iT) pairs.push([a, b]);
+  }
+  if (!pairs.length) {
+    for (let i = 1; i < mt.s.length; i++) {
+      const a = mt.s[i - 1], b = mt.s[i];
+      if (b[0] !== a[0] + 1) continue;
+      if (nameOf(a) === e.iF && nameOf(b) === e.iT) pairs.push([a, b]);
+    }
+  }
+  const durations = new Set();
+  for (const [a, b] of pairs) {
+    const sec = repSched(b) - repSched(a);
+    if (sec >= 0) durations.add(sec);
+  }
+  return durations.size === 1 ? [...durations][0] : null;
+}
+
 // 蓄積済み entry の表示用フィールドを現在のメタで上書きする。
 // フィードから消えた終了済み便は processRankingEvents が呼ばれない
 // ため、ここで直さないと古いメタ由来の表示名（愛称変換前の
-// 「産交」等）が残り続ける。更新した便数を返す。
+// 「産交」等）が残り続ける。最大増加区間の定刻所要秒（iSched）が
+// 無い旧蓄積分も、運行中・終了済みを問わずここで補完する。
+// 更新した便数を返す。
 function refreshRankingDisplayFields(state, meta) {
   if (!meta || meta.serviceDate !== state.serviceDate || !meta.trips) return 0;
   let refreshed = 0;
   for (const [id, e] of Object.entries(state.entries)) {
     const mt = meta.trips[id];
     if (!mt) continue;
+    normalizeRankingEntry(e);
+    let changed = false;
     const rr = mt.rr !== undefined ? mt.rr : null;
     if (e.r !== mt.r || e.rr !== rr || e.o !== mt.o || e.ot !== mt.ot ||
         e.d !== mt.d || e.dt !== mt.dt) {
       e.r = mt.r; e.rr = rr; e.o = mt.o; e.ot = mt.ot; e.d = mt.d; e.dt = mt.dt;
-      refreshed++;
+      changed = true;
     }
+    if (e.iM !== null && e.iM !== undefined && !e.iO &&
+        (e.iSched === null || e.iSched === undefined)) {
+      const sec = rankingIncSchedSecFromMeta(meta, mt, e);
+      if (sec !== null) { e.iSched = sec; changed = true; }
+    }
+    if (changed) refreshed++;
   }
   return refreshed;
 }
@@ -669,6 +715,13 @@ function processRankingEvents(e, meta, mt, events, vehSeq, nowUnix) {
               ? Number.MAX_SAFE_INTEGER : e.iOrd))) {
         e.iM = cand.inc; e.iF = cand.from; e.iT = cand.to;
         e.iO = cand.origin; e.iOrd = cand.order; e.iSched = cand.schedSec;
+      } else if (cand.inc === e.iM && cand.order === e.iOrd &&
+          cand.origin === !!e.iO &&
+          (e.iSched === null || e.iSched === undefined) &&
+          cand.schedSec !== null) {
+        // 同じ最大増加区間の再評価では単調更新で上書きされないため、
+        // 定刻所要秒が無い旧蓄積分はここで補完する
+        e.iF = cand.from; e.iT = cand.to; e.iSched = cand.schedSec;
       }
     }
   }
@@ -1488,5 +1541,6 @@ export const __test = {
   detectRankingAnomaly, emptyRankingEntry,
   archiveRankingState, noteRankingHealth, rankingDateRetained, addDaysStr,
   rankingDisplayRoute, refreshRankingDisplayFields, updateRankingPosition,
+  rankingIncSchedSecFromMeta,
   RANKING_EARLIEST_DATE, RANKING_RETENTION_DAYS,
 };

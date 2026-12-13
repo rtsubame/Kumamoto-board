@@ -1514,7 +1514,8 @@ function buildDetail(data, dep, rtByOp, dayStart, nowUnix, opts) {
 //   nextStop, currentDelayMin(運行中便の次停留所と現在の遅れ分。
 //     当日分未確定時のみ、他は null),
 //   incFrom, incTo, incMin, incOrigin(始発区間か),
-//   incSchedSec(最大増加区間の定刻所要秒。始発区間・旧蓄積分は null),
+//   incSchedSec(最大増加区間の定刻所要秒。始発区間は null。
+//     旧蓄積分は蓄積側がメタから補完する),
 //   anomaly:{from,to,count,time(unix秒),spanSec}|null（実績異常）}
 // 応答には feedHealth（フィード鮮度。stale が非空なら異常表示）も付く。
 // entries は実績を観測できた全便（定刻便含む）。便別一覧は
@@ -1748,6 +1749,9 @@ if (typeof document !== "undefined") {
   let rankingDay = "today"; // today | prev | date（日付指定）
   let rankingShowCount = {}; // 表示キー（today/prev/日付）ごとの段階表示件数
   let rankingExplainOpen = false; // 説明書きは初期折りたたみ、タップで開く
+  // 実績異常区間除外の詳細を開いている便（"運行日|便ID"）。
+  // 再描画（定期更新等）でも開閉状態を保つため描画外に保持する
+  let rankingAnomalyOpen = new Set();
   let rankingFeedHealth = null; // 蓄積側のフィード鮮度（異常時のみ表示）
   // 日付指定表示（90日保持。2026-12-13以降・当日まで）
   const RANKING_EARLIEST_DATE = "2026-12-13";
@@ -2304,18 +2308,26 @@ if (typeof document !== "undefined") {
       new Date(Date.UTC(+m[1], +m[2] - 1, +m[3])).getUTCDay()];
     return `${+m[1]}年${+m[2]}月${+m[3]}日（${dow}）`;
   }
-  function rankingEntryHtml(e, rank) {
+  function rankingEntryHtml(e, rank, serviceDate) {
     // 3行構成: 1行目 順位・運行会社・系統番号・始発→終点（マーキーなし、
-    // 横幅が足りなければ改行）／2行目 遅れ分数＋最大遅れ地点（バッジも
-    // ここ）／3行目 最大増加（ある場合のみ）。運行中便は現在の遅れ分数の
-    // 後で必ず改行し、遅れ分数＋最大遅れ地点は次の行から始める
+    // 横幅が足りなければ改行）／2行目 遅れ分数＋最大遅れ地点／3行目
+    // 最大増加（ある場合のみ）。運行中便は現在の遅れ分数の後で必ず
+    // 改行し、遅れ分数＋最大遅れ地点は次の行から始める。
+    // 実績異常区間除外の詳細は初期非表示で、バッジのタップで開閉する
     const headLine = [];
     const maxLine = [];
+    let anomalyHtml = "";
     if (e.anomaly) {
-      // 実績異常区間を除外して計算した便: 理由を注記する
       const a = e.anomaly;
-      headLine.push(`<span class="rank-ref-badge">実績異常区間を除外</span>`);
-      headLine.push(`<span>${escapeHtml(a.from || "")}〜${escapeHtml(a.to || "")}の${a.count}停留所の通過実績が同一時刻（${fmtJstMonthDayTime(a.time * 1000)}）のため、その区間とそれ以前を除いて計算</span>`);
+      const key = `${serviceDate || ""}|${e.id || ""}`;
+      const open = rankingAnomalyOpen.has(key);
+      anomalyHtml =
+        `<div class="rank-sub">` +
+        `<button class="rank-ref-badge" data-rank-anomaly="${escapeHtml(key)}" type="button" aria-expanded="${open}">実績異常区間を除外 ${open ? "△" : "▽"}</button>` +
+        `</div>` +
+        (open
+          ? `<div class="rank-sub"><span>${escapeHtml(a.from || "")}〜${escapeHtml(a.to || "")}の${a.count}停留所の通過実績が同一時刻（${fmtJstMonthDayTime(a.time * 1000)}）のため、その区間とそれ以前を除いて計算</span></div>`
+          : "");
     }
     if (e.running) headLine.push(`<span class="rank-running">運行中</span>`);
     if (e.running && e.nextStop) {
@@ -2348,6 +2360,7 @@ if (typeof document !== "undefined") {
         `<span class="rank-stop">${escapeHtml(e.dest || "")}</span> <span class="tnum">${fmtTime(e.destTime)}</span>着` +
         `</span>` +
       `</div>` +
+      anomalyHtml +
       // 運行中便は現在の遅れ分数の後で改行（headLine と maxLine を別行に）。
       // 運行中でない便は従来どおり1行にまとめる
       (e.running
@@ -2385,7 +2398,7 @@ if (typeof document !== "undefined") {
     notes.push("最大増加は、遅れが最も増えた区間とその増加分です（区間の定刻所要時間も併記します）。各バス停の遅れは発車実績で数え、降車専用バス停と終点では到着実績で数えます。始発地の発車時点で既に遅れていた場合は、その遅れ（定刻比）も候補として比べ、最大の1件だけを表示します。");
     notes.push("運行中の便には、次に停車するバス停と現在の遅れ分数も表示します（現在の遅れは直近の通過済みバス停の実績に基づきます。終点に到着済みの便は運行中とはみなしません）。過去日付・確定済みの日には表示しません。");
     notes.push("便別一覧は最大遅れ1分以上の全便を、最大遅れの大きい順（同点は始発時刻順）に表示します。系統別・事業者別集計の平均最大遅れ・5分以上の遅延便率・ワーストは、定刻便を含む観測できた全便が母数です。");
-    notes.push("連続する3停留所以上の通過実績時刻が同一で、その区間の定刻所要時間が合計3分以上ある区間は、車両側機器等の誤動作による実績異常区間とみなし、その区間とそれ以前の実績を最大遅れ・最大増加の計算から除外します。異常区間より後の正常な実績のみで計算し、通常どおり順位付けと集計に含めます（便行に「実績異常区間を除外」と注記します）。異常区間より後に正常な実績が無い便は、順位付けの対象になりません。");
+    notes.push("連続する3停留所以上の通過実績時刻が同一で、その区間の定刻所要時間が合計3分以上ある区間は、車両側機器等の誤動作による実績異常区間とみなし、その区間とそれ以前の実績を最大遅れ・最大増加の計算から除外します。異常区間より後の正常な実績のみで計算し、通常どおり順位付けと集計に含めます（便行に「実績異常区間を除外」バッジを付け、詳細はバッジをタップした時だけ表示します）。異常区間より後に正常な実績が無い便は、順位付けの対象になりません。");
     notes.push("当日分・前日分のほか、2026年12月13日以降の過去日付を指定して表示できます（90日分保持し、それより古い分は削除します）。確定済みの日は「確定」と表示します。系統フィルターでは、選んだ系統の便だけを便別一覧に表示できます（系統別・事業者別集計は全便のままです）。");
     if (view) {
       if (view.health && view.health.staleObservations > 0) {
@@ -2482,7 +2495,7 @@ if (typeof document !== "undefined") {
       const showCount = rankingShowCount[showKey] || RANKING_PAGE_SIZE;
       const show = Math.min(showCount, filtered.length);
       const rows = filtered.slice(0, show)
-        .map((e, i) => rankingEntryHtml(e, i + 1)).join("");
+        .map((e, i) => rankingEntryHtml(e, i + 1, view.serviceDate)).join("");
       const more = show < filtered.length
         ? `<button class="rank-more" data-rank-more="1" type="button">もっと表示（残り${(filtered.length - show).toLocaleString("ja-JP")}件）</button>`
         : "";
@@ -2918,6 +2931,14 @@ if (typeof document !== "undefined") {
       }
       if (ev.target.closest(".rank-explain-toggle")) {
         rankingExplainOpen = !rankingExplainOpen;
+        render();
+        return;
+      }
+      const anomalyBtn = ev.target.closest("[data-rank-anomaly]");
+      if (anomalyBtn) {
+        const key = anomalyBtn.getAttribute("data-rank-anomaly");
+        if (rankingAnomalyOpen.has(key)) rankingAnomalyOpen.delete(key);
+        else rankingAnomalyOpen.add(key);
         render();
         return;
       }
