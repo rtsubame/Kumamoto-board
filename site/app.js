@@ -2307,19 +2307,21 @@ if (typeof document !== "undefined") {
   function rankingEntryHtml(e, rank) {
     // 3行構成: 1行目 順位・運行会社・系統番号・始発→終点（マーキーなし、
     // 横幅が足りなければ改行）／2行目 遅れ分数＋最大遅れ地点（バッジも
-    // ここ）／3行目 最大増加（ある場合のみ）
+    // ここ）／3行目 最大増加（ある場合のみ）。運行中便は現在の遅れ分数の
+    // 後で必ず改行し、遅れ分数＋最大遅れ地点は次の行から始める
+    const headLine = [];
     const maxLine = [];
     if (e.anomaly) {
       // 実績異常区間を除外して計算した便: 理由を注記する
       const a = e.anomaly;
-      maxLine.push(`<span class="rank-ref-badge">実績異常区間を除外</span>`);
-      maxLine.push(`<span>${escapeHtml(a.from || "")}〜${escapeHtml(a.to || "")}の${a.count}停留所の通過実績が同一時刻（${fmtJstMonthDayTime(a.time * 1000)}）のため、その区間とそれ以前を除いて計算</span>`);
+      headLine.push(`<span class="rank-ref-badge">実績異常区間を除外</span>`);
+      headLine.push(`<span>${escapeHtml(a.from || "")}〜${escapeHtml(a.to || "")}の${a.count}停留所の通過実績が同一時刻（${fmtJstMonthDayTime(a.time * 1000)}）のため、その区間とそれ以前を除いて計算</span>`);
     }
-    if (e.running) maxLine.push(`<span class="rank-running">運行中</span>`);
+    if (e.running) headLine.push(`<span class="rank-running">運行中</span>`);
     if (e.running && e.nextStop) {
       const cur = Number.isFinite(e.currentDelayMin)
         ? `・現在${delayLabel(e.currentDelayMin)}` : "";
-      maxLine.push(`<span>次は${escapeHtml(e.nextStop)}${cur}</span>`);
+      headLine.push(`<span>次は${escapeHtml(e.nextStop)}${cur}</span>`);
     }
     const tc = tierClass(e.maxDelayMin);
     maxLine.push(`<span class="${tc ? "delay-chip " + tc : "delay-plain"} rank-delay">${delayLabel(e.maxDelayMin)}</span>`);
@@ -2346,7 +2348,12 @@ if (typeof document !== "undefined") {
         `<span class="rank-stop">${escapeHtml(e.dest || "")}</span> <span class="tnum">${fmtTime(e.destTime)}</span>着` +
         `</span>` +
       `</div>` +
-      `<div class="rank-sub">${maxLine.join("")}</div>` +
+      // 運行中便は現在の遅れ分数の後で改行（headLine と maxLine を別行に）。
+      // 運行中でない便は従来どおり1行にまとめる
+      (e.running
+        ? `<div class="rank-sub">${headLine.join("")}</div>` +
+          `<div class="rank-sub">${maxLine.join("")}</div>`
+        : `<div class="rank-sub">${headLine.concat(maxLine).join("")}</div>`) +
       (incLine ? `<div class="rank-sub">${incLine}</div>` : "") +
     `</div>`;
   }
