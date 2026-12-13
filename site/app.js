@@ -1679,75 +1679,38 @@ function rankingHourOptions(delayedEntries, basis) {
 function rankingHourLabel(hour) {
   return hour < 24 ? `${hour}時台` : `${hour}時台（翌${hour - 24}時台）`;
 }
-// 最大遅れ時間の頻度分布（積み上げ棒グラフ用）。母数は渡された
-// entries（定刻便含む全観測便、フィルター適用時はフィルター後の便）。
-// 横軸の刻み幅はウィンドウ幅に応じて自動変更する（狭いと粗く、
-// 広いと細かく）。積み上げの色分けは最大増加区間の終点時刻
-// （始発区間は始発発車時刻）の定刻基準で、1時間ごとでは色数が
-// 多くなるため3時間ごとの時間帯に粗くまとめる。最大増加が無い・
-// 定刻時刻が記録されていない便は「不明」として灰色で積む。
-// 定刻・早着は0分として数える。bin は [from, to]（分、両端含む）、
-// segments は時間帯順の {band, count}（count>0 のみ）。
-const RANKING_HIST_BANDS = [
-  { from: 4, to: 6, color: "#4e79a7" },
-  { from: 7, to: 9, color: "#f28e2b" },
-  { from: 10, to: 12, color: "#e15759" },
-  { from: 13, to: 15, color: "#76b7b2" },
-  { from: 16, to: 18, color: "#59a14f" },
-  { from: 19, to: 21, color: "#edc948" },
-  { from: 22, to: 24, color: "#b07aa1" },
-  { from: 25, to: 27, color: "#ff9da7" },
+// 最大遅れ時間の頻度分布（円グラフ用）。母数は渡された entries
+// （定刻便含む全観測便、フィルター適用時はフィルター後の便）。
+// 実績が1度も取れなかった便は entries に含まれないため母数に入らない。
+// 区分は0〜2分（遅延なし・早着含む）、3〜5分、以降は5分ずつ
+// （6〜10分、11〜15分、…）で、最大値に応じて伸ばす。
+// 少なくとも0〜2分と3〜5分の2区分は表示する。
+const RANKING_PIE_COLORS = [
+  "#59a14f", "#edc948", "#f28e2b", "#e15759", "#b07aa1",
+  "#4e79a7", "#76b7b2", "#ff9da7", "#9c755f", "#8a8a8a",
 ];
-const RANKING_HIST_UNKNOWN = { from: null, to: null, color: "#8a8a8a",
-  label: "最大増加なし・時刻不明" };
-function rankingHistBandLabel(band) {
-  if (band.from === null) return band.label;
-  return `${band.from}〜${band.to}時台`;
-}
-// 最大増加区間の定刻時間帯（3時間ごとの帯index。不明は -1）。
-function rankingHistBandIndex(e) {
-  const h = rankingIncHour(e, "sched");
-  if (h === null) return -1;
-  const i = RANKING_HIST_BANDS.findIndex((b) => h >= b.from && h <= b.to);
-  return i;
-}
-function rankingHistogram(entries, widthPx) {
-  const list = entries || [];
-  const values = list.map((e) => Math.max(0, e.maxDelayMin || 0));
+function rankingDelayPie(entries) {
+  const list = (entries || []).filter((e) => Number.isFinite(e.maxDelayMin));
+  const values = list.map((e) => Math.max(0, e.maxDelayMin));
   const total = values.length;
   const maxDelay = total ? Math.max(...values) : 0;
-  const targetBins = widthPx < 480 ? 10
-    : widthPx < 768 ? 14
-    : widthPx < 1024 ? 18
-    : widthPx < 1440 ? 24 : 32;
-  const niceWidths = [1, 2, 3, 5, 10, 15, 20, 30, 60, 120];
-  let binWidth = niceWidths[niceWidths.length - 1];
-  for (const w of niceWidths) {
-    if (Math.floor(maxDelay / w) + 1 <= targetBins) { binWidth = w; break; }
+  const ranges = [{ from: 0, to: 2 }, { from: 3, to: 5 }];
+  while (ranges[ranges.length - 1].to < maxDelay) {
+    const from = ranges[ranges.length - 1].to + 1;
+    ranges.push({ from, to: from + 4 });
   }
-  const binCount = Math.floor(maxDelay / binWidth) + 1;
-  // bandCounts[bin][bandIndex+1]（0=不明、1..=時間帯順）
-  const bandCounts = Array.from({ length: binCount },
-    () => new Array(RANKING_HIST_BANDS.length + 1).fill(0));
-  const bandTotals = new Array(RANKING_HIST_BANDS.length + 1).fill(0);
-  list.forEach((e, i) => {
-    const bi = Math.floor(values[i] / binWidth);
-    const band = rankingHistBandIndex(e) + 1;
-    bandCounts[bi][band] += 1;
-    bandTotals[band] += 1;
-  });
-  const bands = [RANKING_HIST_UNKNOWN, ...RANKING_HIST_BANDS]
-    .map((b, i) => ({ ...b, label: rankingHistBandLabel(b),
-      count: bandTotals[i] }));
-  const bins = bandCounts.map((counts, i) => ({
-    from: i * binWidth, to: (i + 1) * binWidth - 1,
-    count: counts.reduce((a, c) => a + c, 0),
-    segments: counts
-      .map((count, band) => ({ band, count }))
-      .filter((seg) => seg.count > 0),
+  const bins = ranges.map((r, i) => ({
+    ...r,
+    label: `${r.from}〜${r.to}分`,
+    color: RANKING_PIE_COLORS[i % RANKING_PIE_COLORS.length],
+    count: 0,
   }));
-  return { binWidth, bins, bands, total, maxDelay,
-    maxCount: bins.reduce((m, b) => Math.max(m, b.count), 0) };
+  for (const v of values) {
+    const bin = bins.find((b) => v >= b.from && v <= b.to);
+    if (bin) bin.count += 1;
+  }
+  for (const b of bins) b.percent = total ? (b.count / total) * 100 : 0;
+  return { bins, total, maxDelay };
 }
 // 1日分のランキング表示モデル。day が null なら null。
 function buildRankingView(day) {
@@ -1799,8 +1762,7 @@ if (typeof module !== "undefined" && module.exports) {
     rankingRouteKey, rankingRouteLabel, rankingRouteOptions, filterRankingEntries,
     rankingDisplayRoute, rankingValidEntries, fmtRankingSchedDuration,
     rankingIncHour, filterRankingByHours, rankingHourOptions,
-    rankingHourLabel, rankingHistogram, rankingHistBandIndex,
-    RANKING_HIST_BANDS, RANKING_HIST_UNKNOWN, rankingHistBandLabel,
+    rankingHourLabel, rankingDelayPie, RANKING_PIE_COLORS,
     dayStartUnix, operatingDayStartUnix, isBeforeOperatingDay,
     fmtTime, fmtDayTime, FEATURED_DESTINATIONS,
   };
@@ -1880,7 +1842,6 @@ if (typeof document !== "undefined") {
   let rankingHourBasis = "sched";
   let rankingHours = new Set(); // 選択中の時間帯（時の数値、24以降含む）
   let rankingHourFilterOpen = false;
-  let lastRankingHistBucket = null; // 頻度グラフ刻み幅の幅帯（resize再描画用）
   async function loadRanking(force) {
     if (debugMode || rankingLoading) return;
     if (!force && Date.now() - rankingFetchedAtMs < 60 * 1000) return;
@@ -2518,7 +2479,7 @@ if (typeof document !== "undefined") {
     notes.push("連続する3停留所以上の通過実績時刻が同一で、その区間の定刻所要時間が合計3分以上ある区間は、車両側機器等の誤動作による実績異常区間とみなし、その区間とそれ以前の実績を最大遅れ・最大増加の計算から除外します。異常区間より後の正常な実績のみで計算し、通常どおり順位付けと集計に含めます（便行に「実績異常区間を除外」バッジを付け、詳細はバッジをタップした時だけ表示します）。異常区間より後に正常な実績が無い便は、順位付けの対象になりません。");
     notes.push("当日分・前日分のほか、2026年12月13日以降の過去日付を指定して表示できます（90日分保持し、それより古い分は削除します）。確定済みの日は「確定」と表示します。系統フィルターでは、選んだ系統の便だけを便別一覧に表示できます（系統別・事業者別集計は全便のままです）。");
     notes.push("時間帯フィルターでは、最大増加区間の終点時刻（始発発車時点で最大の便は始発発車時刻）が、選んだ時間帯（1時間刻み、複数選択可）に入る便だけを便別一覧に表示できます。時刻の基準は定刻と実績のどちらかを選択できます。最大増加が無い便と、基準側の時刻が記録されていない便（この機能の追加前に蓄積された便の実績時刻など）は、時間帯フィルター適用時の対象になりません。");
-    notes.push("系統別集計の手前には、最大遅れ時間の頻度を表す積み上げ棒グラフを表示します（横軸は最大遅れ分数）。積み上げの色分けは最大増加区間の終点時刻の定刻基準で、3時間ごとの時間帯にまとめています（最大増加が無い・時刻が記録されていない便は灰色です）。母数は定刻便を含む観測できた全便で、系統・時間帯フィルター適用中はフィルター後の便が母数になります（時間帯フィルター適用時は、最大増加区間の時刻が無い便は母数に入りません）。横軸の刻み幅は画面の横幅に応じて自動で変わります（狭いと粗く、広いと細かくなります）。");
+    notes.push("系統別集計の手前には、最大遅れ時間の頻度を表す円グラフを表示します。区分は0〜2分（遅延なしを含み、実績が1度も取れなかった便は除きます）、3〜5分、以降は5分ずつです。母数は定刻便を含む観測できた全便で、系統・時間帯フィルター適用中はフィルター後の便が母数になります（時間帯フィルター適用時は、最大増加区間の時刻が無い便は母数に入りません）。");
     if (view) {
       if (view.health && view.health.staleObservations > 0) {
         notes.push(`この日は運行情報フィードの更新が止まっていた可能性がある時間帯がありました（鮮度異常の観測${view.health.staleObservations.toLocaleString("ja-JP")}回、最大${view.health.maxStaleFeeds}件）。その時間帯の実績は観測できていない場合があります。`);
@@ -2595,52 +2556,42 @@ if (typeof document !== "undefined") {
         : "") +
       `</div></div>`;
   }
-  // 最大遅れ時間の頻度別積み上げ棒グラフ（系統別集計の手前）。
-  // 横軸ラベルは各binの上限「〜○分」、棒の上の便数は「○便」形式。
-  // 横軸は最大遅れ分数、積み上げの色分けは最大増加区間の終点時刻の
-  // 定刻基準・3時間ごとの時間帯（不明は灰色）。母数は定刻便含む
-  // 全観測便、フィルター適用中はフィルター後の便。
-  function rankingHistogramHtml(view) {
-    const width = window.innerWidth || 390;
-    lastRankingHistBucket = width < 480 ? 0 : width < 768 ? 1
-      : width < 1024 ? 2 : width < 1440 ? 3 : 4;
+  // 最大遅れ時間の頻度別円グラフ（系統別集計の手前）。
+  // 区分は0〜2分（遅延なし含む）、3〜5分、以降5分ずつ。
+  // 母数は定刻便含む全観測便、フィルター適用中はフィルター後の便。
+  function rankingDelayPieHtml(view) {
     let population = view.allEntries || [];
     population = filterRankingEntries(population,
       rankingRouteFilter ? rankingRouteFilter.key : null);
     population = filterRankingByHours(population, rankingHours, rankingHourBasis);
     if (!population.length) return "";
-    const hist = rankingHistogram(population, width);
-    const labelStep = hist.bins.length <= 12 ? 1
-      : hist.bins.length <= 24 ? 2 : 4;
-    const showCounts = hist.bins.length <= 20;
-    const cols = hist.bins.map((b, i) => {
-      const range = hist.binWidth === 1 ? `${b.from}分` : `${b.from}〜${b.to}分`;
-      const segs = b.segments.map((seg) => {
-        const band = hist.bands[seg.band];
-        const pct = hist.maxCount ? (seg.count / hist.maxCount) * 100 : 0;
-        return `<div class="rank-hist-seg" style="height:${pct.toFixed(1)}%;background:${band.color}" title="最大遅れ${range}・最大増加区間 ${band.label}（定刻基準）：${seg.count.toLocaleString("ja-JP")}便"></div>`;
-      }).join("");
-      return `<div class="rank-hist-col">` +
-        `<div class="rank-hist-count tnum">${showCounts && b.count ? `${b.count.toLocaleString("ja-JP")}便` : ""}</div>` +
-        `<div class="rank-hist-bar-wrap">${segs}</div>` +
-        `<div class="rank-hist-label tnum">${i % labelStep === 0 ? `〜${b.to}分` : ""}</div>` +
-        `</div>`;
+    const pie = rankingDelayPie(population);
+    if (!pie.total) return "";
+    const cx = 100, cy = 100, r = 92;
+    let angle = -Math.PI / 2;
+    const slices = pie.bins.filter((b) => b.count > 0).map((b) => {
+      const title = `<title>最大遅れ${b.label}：${b.count.toLocaleString("ja-JP")}便（${b.percent.toFixed(1)}%）</title>`;
+      if (b.count === pie.total) {
+        return `<circle cx="${cx}" cy="${cy}" r="${r}" fill="${b.color}">${title}</circle>`;
+      }
+      const sweep = (b.count / pie.total) * Math.PI * 2;
+      const x1 = cx + r * Math.cos(angle), y1 = cy + r * Math.sin(angle);
+      angle += sweep;
+      const x2 = cx + r * Math.cos(angle), y2 = cy + r * Math.sin(angle);
+      const large = sweep > Math.PI ? 1 : 0;
+      return `<path d="M ${cx} ${cy} L ${x1.toFixed(2)} ${y1.toFixed(2)} A ${r} ${r} 0 ${large} 1 ${x2.toFixed(2)} ${y2.toFixed(2)} Z" fill="${b.color}">${title}</path>`;
     }).join("");
-    // 凡例は時間帯順（不明は最後）。母数に無い時間帯は出さない
-    const legendBands = hist.bands
-      .map((band, i) => ({ band, i }))
-      .filter(({ band }) => band.count > 0)
-      .sort((a, b) => (a.i === 0 ? 1 : 0) - (b.i === 0 ? 1 : 0) || a.i - b.i);
-    const legend = legendBands.map(({ band }) =>
-      `<span class="rank-hist-legend-item"><span class="rank-hist-swatch" style="background:${band.color}"></span>${escapeHtml(band.label)} <span class="tnum">${band.count.toLocaleString("ja-JP")}便</span></span>`
+    const legend = pie.bins.map((b) =>
+      `<span class="rank-pie-legend-item"><span class="rank-pie-swatch" style="background:${b.color}"></span>${escapeHtml(b.label)} <span class="tnum">${b.count.toLocaleString("ja-JP")}便（${b.percent.toFixed(1)}%）</span></span>`
     ).join("");
     const filteredNote = (rankingRouteFilter || rankingHours.size)
       ? "フィルター適用中のため、フィルター後の便が母数です。"
       : "定刻便を含む観測できた全便が母数です。";
-    return `<div class="rank-hist"><h3>最大遅れ時間の頻度</h3>` +
-      `<div class="rank-count">母数 ${hist.total.toLocaleString("ja-JP")}便・刻み ${hist.binWidth}分（横軸は最大遅れ分、縦軸は便数）。色分けは最大増加区間の時間帯（定刻基準、3時間ごと）です。${filteredNote}</div>` +
-      `<div class="rank-hist-chart">${cols}</div>` +
-      `<div class="rank-hist-legend">${legend}</div></div>`;
+    return `<div class="rank-pie"><h3>最大遅れ時間の頻度</h3>` +
+      `<div class="rank-count">母数 ${pie.total.toLocaleString("ja-JP")}便。区分は0〜2分（遅延なし含む）、3〜5分、以降5分ずつです。実績が1度も取れなかった便は含みません。${filteredNote}</div>` +
+      `<div class="rank-pie-body">` +
+      `<svg class="rank-pie-chart" viewBox="0 0 200 200" role="img" aria-label="最大遅れ時間の頻度円グラフ">${slices}</svg>` +
+      `<div class="rank-pie-legend">${legend}</div></div></div>`;
   }
   function renderRanking() {
     // 表示を開いた時・表示中の定期更新で取得（60秒スロットル。
@@ -2712,7 +2663,7 @@ if (typeof document !== "undefined") {
           : `<div class="empty">${(rankingRouteFilter || rankingHours.size)
               ? "フィルター条件に合う、最大遅れ1分以上の便はありませんでした。"
               : "最大遅れ1分以上の便はありませんでした。"}</div>`) +
-        rankingHistogramHtml(view) +
+        rankingDelayPieHtml(view) +
         `<div class="rank-aggs">` +
           rankingAggHtml("系統別集計", view.byRoute, true) +
           rankingAggHtml("事業者別集計", view.byOperator, false) +
@@ -3207,14 +3158,6 @@ if (typeof document !== "undefined") {
       if (DATA && viewMode === "stop" && currentTab === "summary" &&
           lastSummaryColumns !== null &&
           summaryColumnCount() !== lastSummaryColumns) render();
-      // 頻度グラフの刻み幅はウィンドウ幅で変わるため、幅帯が
-      // 変わったらランキングを再描画する
-      if (viewMode === "ranking" && lastRankingHistBucket !== null) {
-        const w = window.innerWidth || 390;
-        const bucket = w < 480 ? 0 : w < 768 ? 1 : w < 1024 ? 2
-          : w < 1440 ? 3 : 4;
-        if (bucket !== lastRankingHistBucket) render();
-      }
     });
     // 時刻表JSONの取得前から3択セグメントを出す（ランキング初期表示対応）
     renderStopTabs(); renderTabs(); renderLegendTerminal(); render();

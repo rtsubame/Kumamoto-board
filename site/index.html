@@ -482,19 +482,14 @@
   .rank-hour-basis { display: flex; align-items: center; gap: 0.375rem; flex-wrap: wrap; font-size: 0.8125rem; font-weight: 700; color: var(--dim); margin-bottom: 0.5rem; }
   .rank-hour-chips { display: flex; gap: 0.375rem; flex-wrap: wrap; margin-bottom: 0.375rem; }
   .rank-hour-chip .tnum { opacity: 0.75; font-weight: 400; }
-  /* 最大遅れ時間の頻度別棒グラフ（系統別集計の手前） */
-  .rank-hist { margin-top: 1rem; }
-  .rank-hist h3 { font-size: 1rem; font-weight: 900; margin: 0 0 0.375rem; }
-  .rank-hist-chart { display: flex; align-items: stretch; gap: 2px; border-bottom: 1px solid var(--border); }
-  .rank-hist-col { flex: 1 1 0; min-width: 0; display: flex; flex-direction: column; }
-  .rank-hist-count { font-size: 0.5625rem; color: var(--dim); text-align: center; line-height: 1.2; min-height: 0.675rem; overflow: hidden; white-space: nowrap; }
-  /* 積み上げ: 下から不明→早い時間帯→遅い時間帯の順に積む */
-  .rank-hist-bar-wrap { height: 7rem; display: flex; flex-direction: column-reverse; }
-  .rank-hist-seg { width: 100%; min-height: 0; flex: 0 0 auto; }
-  .rank-hist-legend { display: flex; flex-wrap: wrap; gap: 0.25rem 0.75rem; margin-top: 0.375rem; font-size: 0.75rem; color: var(--dim); }
-  .rank-hist-legend-item { display: inline-flex; align-items: center; gap: 0.3125rem; }
-  .rank-hist-swatch { width: 0.75rem; height: 0.75rem; border-radius: 2px; flex: 0 0 auto; }
-  .rank-hist-label { font-size: 0.5625rem; color: var(--dim); text-align: center; line-height: 1.4; min-height: 0.7875rem; overflow: hidden; white-space: nowrap; }
+  /* 最大遅れ時間の頻度別円グラフ（系統別集計の手前） */
+  .rank-pie { margin-top: 1rem; }
+  .rank-pie h3 { font-size: 1rem; font-weight: 900; margin: 0 0 0.375rem; }
+  .rank-pie-body { display: flex; align-items: center; gap: 1rem; flex-wrap: wrap; }
+  .rank-pie-chart { width: min(11.25rem, 55vw); height: auto; flex: 0 0 auto; }
+  .rank-pie-legend { display: flex; flex-direction: column; gap: 0.25rem; font-size: 0.8125rem; color: var(--dim); min-width: min(14rem, 100%); }
+  .rank-pie-legend-item { display: inline-flex; align-items: center; gap: 0.375rem; white-space: nowrap; }
+  .rank-pie-swatch { width: 0.75rem; height: 0.75rem; border-radius: 2px; flex: 0 0 auto; }
   .rank-aggs { display: grid; grid-template-columns: minmax(0, 1fr); gap: 1rem 2rem; margin-top: 1rem; }
   @media (min-width: 1280px) { .rank-aggs { grid-template-columns: minmax(0, 1fr) minmax(0, 1fr); } }
   .rank-agg h3 { font-size: 1rem; font-weight: 900; margin: 0 0 0.375rem; }
@@ -740,7 +735,7 @@
         <div class="legend-desc">
           <p>ヘッダーの「桜町バスターミナル／熊本駅前／遅延ランキング」の3択で切り替えます（選択は端末に保存され、元のバス停へ戻ると見ていたタブのまま表示します）。当日分・前日分のほか、2026年12月13日以降の過去日付を指定して表示できます（90日分保持し、それより古い分は削除します。確定済みの日は「確定」と表示します）。系統フィルターでは検索して選んだ系統の便だけを便別一覧に表示でき、解除で全系統に戻ります。時間帯フィルターでは、最大増加区間の終点時刻（始発発車時点で最大の便は始発発車時刻）が選んだ時間帯（1時間刻み、複数選択可）に入る便だけを表示でき、時刻の基準は定刻と実績のどちらかを選択できます（最大増加が無い便と、基準側の時刻が記録されていない便は対象になりません）。日付と集計時点は常時表示します。対象範囲や定義などの説明書きは、ランキング画面の「ランキングの見方」をタップした時だけ表示します。</p>
           <p>4事業者のフィード全便（桜町バスターミナル・熊本駅前を通らない便も含む）について、便ごとの最大遅れ（各バス停の発車実績と定刻の差の最大。降車専用バス停と終点では到着実績で数えます）が1分以上の全便を、最大遅れの大きい順（同点は始発時刻順）に表示します。運行中の便は「運行中」と付けた途中経過で、次に停車するバス停と現在の遅れ分数（直近の通過済みバス停の実績に基づきます）も表示します（終点に到着済みの便は運行中とはみなさず、過去日付・確定済みの日には表示しません）。最大遅れは観測できた範囲での最大で、未観測の区間の遅れは含みません。</p>
-          <p>各便には、順位・系統・始発地と始発時刻・行先と終着時刻・最大遅れ時のバス停とその定刻時刻・遅れ分数・運行会社を表示し、遅れが最も増えた区間（最大増加。区間の定刻所要時間も併記）と、始発地の発車時点で既に遅れていた便のその遅れも併記します。系統別集計の手前には最大遅れ時間の頻度を表す積み上げ棒グラフを表示します（横軸は最大遅れ分数。積み上げの色分けは最大増加区間の終点時刻の定刻基準で3時間ごとの時間帯にまとめ、最大増加が無い・時刻が記録されていない便は灰色です。凡例で時間帯と色の対応が分かります。母数は定刻便を含む観測できた全便で、フィルター適用中はフィルター後の便です。横軸の刻み幅は画面の横幅に応じて自動で変わります）。系統別・事業者別集計（便数・平均最大遅れ・5分以上の遅延便率・ワースト）は、定刻便を含む観測できた全便が母数です。連続する3停留所以上の通過実績時刻が同一で定刻所要時間が合計3分以上ある区間は実績異常区間とみなし、その区間とそれ以前の実績を除外して、後の正常な実績のみで計算します（便行に「実績異常区間を除外」バッジを付け、詳細はバッジをタップした時だけ表示します）。デバッグモードではランキングに疑似データを表示しません。</p>
+          <p>各便には、順位・系統・始発地と始発時刻・行先と終着時刻・最大遅れ時のバス停とその定刻時刻・遅れ分数・運行会社を表示し、遅れが最も増えた区間（最大増加。区間の定刻所要時間も併記）と、始発地の発車時点で既に遅れていた便のその遅れも併記します。系統別集計の手前には最大遅れ時間の頻度を表す円グラフを表示します（区分は0〜2分＝遅延なし含む・実績が1度も取れなかった便は除く、3〜5分、以降5分ずつ。凡例で各区分の便数と割合が分かります。母数は定刻便を含む観測できた全便で、フィルター適用中はフィルター後の便です）。系統別・事業者別集計（便数・平均最大遅れ・5分以上の遅延便率・ワースト）は、定刻便を含む観測できた全便が母数です。連続する3停留所以上の通過実績時刻が同一で定刻所要時間が合計3分以上ある区間は実績異常区間とみなし、その区間とそれ以前の実績を除外して、後の正常な実績のみで計算します（便行に「実績異常区間を除外」バッジを付け、詳細はバッジをタップした時だけ表示します）。デバッグモードではランキングに疑似データを表示しません。</p>
         </div>
       </div>
     </div>
