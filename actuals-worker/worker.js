@@ -1780,6 +1780,28 @@ function rankingDetailRecordToApi(serviceDate, id, record, names) {
       rollback: !!((record.f[i] || 0) & 8),
     })),
   };
+  // 巻き戻り対策前に保存されたアーカイブ詳細（flags にビット8が無い）
+  // でも、通過時刻から検出して注記し、最大遅れ強調から外す
+  const rollbackSeqs = detectRollbackSeqs(
+    core.stops.filter((st) => st.actual !== null && !st.pseudo)
+      .map((st) => ({ seq: st.seq, time: st.actual })),
+    core.stops.length ? core.stops[0].seq : null);
+  for (const st of core.stops) {
+    if (rollbackSeqs.has(st.seq)) st.rollback = true;
+  }
+  if (core.maxSeq !== null && rollbackSeqs.has(core.maxSeq)) {
+    core.maxSeq = null;
+    core.maxDelayMin = null;
+    for (const st of core.stops) {
+      if (st.actual === null || st.rollback || st.anomaly ||
+          (st.invalid && !st.pseudo)) continue;
+      const min = delayMinutes(st.sched, st.actual - st.sched);
+      if (core.maxDelayMin === null || min > core.maxDelayMin) {
+        core.maxDelayMin = min;
+        core.maxSeq = st.seq;
+      }
+    }
+  }
   return rankingDetailToApi(serviceDate, id, record, core, true);
 }
 
