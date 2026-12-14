@@ -2627,7 +2627,7 @@ if (typeof document !== "undefined") {
     // 円を大きくし、凡例は各スライスの外周にラベルとして置く
     // （2026-12-13 ユーザー指示）。ラベルは引き出し線付きで
     // 左右に振り分け、同側で重ならないよう縦位置をずらす。
-    const W = 640, H = 420, cx = W / 2, cy = H / 2, r = 152;
+    const W = 680, H = 420, cx = W / 2, cy = H / 2, r = 152;
     let angle = -Math.PI / 2;
     const drawn = pie.bins.filter((b) => b.count > 0).map((b) => {
       const sweep = (b.count / pie.total) * Math.PI * 2;
@@ -2652,7 +2652,7 @@ if (typeof document !== "undefined") {
       return {
         b, side,
         px: cx + r * Math.cos(mid), py: cy + r * Math.sin(mid),
-        lx: cx + side * (r + 34),
+        lx: cx + side * (r + 26),
         ly: cy + (r + 18) * Math.sin(mid),
       };
     });
@@ -2671,10 +2671,13 @@ if (typeof document !== "undefined") {
     }
     const labelHtml = labels.map(({ b, side, px, py, lx, ly }) => {
       const anchor = side > 0 ? "start" : "end";
-      const tx = lx + side * 6;
+      const tx = lx + side * 4;
+      // 1行目=区分、2行目=便数（割合）。1行にまとめると左右の
+      // ラベルが viewBox 端からはみ出し、先頭文字が切れて円に
+      // 重なって見える（2026-12-14 実機確認）ため2行に分ける。
       return `<polyline class="rank-pie-leader" points="${px.toFixed(1)},${py.toFixed(1)} ${(cx + side * (r + 16)).toFixed(1)},${ly.toFixed(1)} ${lx.toFixed(1)},${ly.toFixed(1)}" fill="none"/>` +
-        `<text class="rank-pie-label" x="${tx.toFixed(1)}" y="${(ly - 3).toFixed(1)}" text-anchor="${anchor}">${escapeHtml(b.label)}（${b.percent.toFixed(1)}%）</text>` +
-        `<text class="rank-pie-label-sub" x="${tx.toFixed(1)}" y="${(ly + 16).toFixed(1)}" text-anchor="${anchor}">${b.count.toLocaleString("ja-JP")}便</text>`;
+        `<text class="rank-pie-label" x="${tx.toFixed(1)}" y="${(ly - 3).toFixed(1)}" text-anchor="${anchor}">${escapeHtml(b.label)}</text>` +
+        `<text class="rank-pie-label-sub" x="${tx.toFixed(1)}" y="${(ly + 16).toFixed(1)}" text-anchor="${anchor}">${b.count.toLocaleString("ja-JP")}便（${b.percent.toFixed(1)}%）</text>`;
     }).join("");
     const filteredNote = (rankingRouteFilter || rankingHours.size)
       ? "フィルター適用中のため、フィルター後の便が母数です。"
