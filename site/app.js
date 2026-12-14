@@ -1681,6 +1681,13 @@ function rankingHourOptions(delayedEntries, basis) {
   return [...map.entries()].sort((a, b) => a[0] - b[0])
     .map(([hour, count]) => ({ hour, count }));
 }
+// 運行中フィルター: 運行中の便のみに絞り込む（2026-12-14 ユーザー指示）。
+// 系統・時間帯フィルターと併用できる。過去日付・確定済みの日には
+// 運行中便が存在しないため、表示側で無効化する。
+function filterRankingRunning(entries, runningOnly) {
+  if (!runningOnly) return entries;
+  return entries.filter((e) => e.running);
+}
 function rankingHourLabel(hour) {
   return hour < 24 ? `${hour}時台` : `${hour}時台（翌${hour - 24}時台）`;
 }
@@ -1805,7 +1812,7 @@ if (typeof module !== "undefined" && module.exports) {
     rankingRouteKey, rankingRouteLabel, rankingRouteOptions, filterRankingEntries,
     rankingDisplayRoute, rankingValidEntries, fmtRankingSchedDuration,
     rankingIncHour, filterRankingByHours, rankingHourOptions,
-    rankingHourLabel, rankingDelayPie, RANKING_PIE_COLORS,
+    rankingHourLabel, filterRankingRunning, rankingDelayPie, RANKING_PIE_COLORS,
     dayStartUnix, operatingDayStartUnix, isBeforeOperatingDay,
     fmtTime, fmtDayTime, FEATURED_DESTINATIONS,
   };
@@ -1885,6 +1892,10 @@ if (typeof document !== "undefined") {
   let rankingHourBasis = "sched";
   let rankingHours = new Set(); // 選択中の時間帯（時の数値、24以降含む）
   let rankingHourFilterOpen = false;
+  // 運行中フィルター: 運行中の便のみ表示。系統・時間帯フィルターと
+  // 併用可。過去日付・確定済みの日では無効（トグルも無効化し、
+  // 前日分・過去日付へ切り替えた時点で解除する）
+  let rankingRunningOnly = false;
   async function loadRanking(force) {
     if (debugMode || rankingLoading) return;
     if (!force && Date.now() - rankingFetchedAtMs < 60 * 1000) return;
@@ -2529,7 +2540,8 @@ if (typeof document !== "undefined") {
     notes.push("連続する3停留所以上の通過実績時刻が同一で、その区間の定刻所要時間が合計3分以上ある区間は、車両側機器等の誤動作による実績異常区間とみなし、その区間そのものだけを最大遅れ・最大増加の計算から除外します（区間より前の実績は実際の遅延として数え、区間より後の実績も通常どおり数えます。最大増加は異常区間をまたぐ区間では判定しません）。異常区間が終点の直前停留所まで及んだ場合と、終点到着時刻が異常区間の同一時刻から3分以内の場合は、終点到着実績も除外します。除外後に残る実績がある便は通常どおり順位付けと集計に含め（便行に「実績異常区間を除外」バッジを付け、詳細はバッジをタップした時だけ表示します）、残る実績が無い便はランキング・集計の対象外として件数だけ注記します。なお、既に蓄積済みでフィードから消えた便は遡って再計算できないため、変更前の計算のまま残る場合があります（フィードに残っている便は次回観測で新しいルールで再計算します）。");
     notes.push("当日分・前日分のほか、2026年12月13日以降の過去日付を指定して表示できます（90日分保持し、それより古い分は削除します）。確定済みの日は「確定」と表示します。系統フィルターでは、選んだ系統の便だけを便別一覧に表示できます（系統別・事業者別集計は全便のままです）。");
     notes.push("時間帯フィルターでは、最大増加区間の終点時刻（始発発車時点で最大の便は始発発車時刻）が、選んだ時間帯（1時間刻み、複数選択可）に入る便だけを便別一覧に表示できます。時刻の基準は定刻と実績のどちらかを選択できます。最大増加が無い便と、基準側の時刻が記録されていない便（この機能の追加前に蓄積された便の実績時刻など）は、時間帯フィルター適用時の対象になりません。");
-    notes.push("系統別集計の手前には、最大遅れ時間の頻度を表す円グラフを表示します。区分は0〜2分（遅延なしを含み、実績が1度も取れなかった便は除きます）、3〜5分、以降は5分ずつで、末尾の割合の小さい区分は、残りの合計が2%未満になる範囲を「○分以上」としてまとめます。母数は定刻便を含む観測できた全便で、系統・時間帯フィルター適用中はフィルター後の便が母数になります（時間帯フィルター適用時は、最大増加区間の時刻が無い便は母数に入りません）。");
+    notes.push("運行中フィルターでは、現在運行中の便だけを便別一覧に表示できます。系統フィルター・時間帯フィルターと併用できます。過去日付・確定済みの日には運行中の便が無いため使えません（前日分・過去日付へ切り替えると自動で解除されます）。");
+    notes.push("系統別集計の手前には、最大遅れ時間の頻度を表す円グラフを表示します。区分は0〜2分（遅延なしを含み、実績が1度も取れなかった便は除きます）、3〜5分、以降は5分ずつで、末尾の割合の小さい区分は、残りの合計が2%未満になる範囲を「○分以上」としてまとめます。母数は定刻便を含む観測できた全便で、系統・時間帯・運行中フィルター適用中はフィルター後の便が母数になります（時間帯フィルター適用時は、最大増加区間の時刻が無い便は母数に入りません）。系統別・事業者別集計はフィルターにかかわらず全便が母数です。");
     if (view) {
       if (view.health && view.health.staleObservations > 0) {
         notes.push(`この日は運行情報フィードの更新が止まっていた可能性がある時間帯がありました（鮮度異常の観測${view.health.staleObservations.toLocaleString("ja-JP")}回、最大${view.health.maxStaleFeeds}件）。その時間帯の実績は観測できていない場合があります。`);
@@ -2552,8 +2564,9 @@ if (typeof document !== "undefined") {
         ? `<div class="rank-explain">${notes.map((n) => `<p>${escapeHtml(n)}</p>`).join("")}</div>`
         : "");
   }
-  // 系統・時間帯フィルターはトグルを横並びにし、開いたパネルは
-  // 全幅で下に出す（2026-12-13 ユーザー指示。狭幅でも崩れない）
+  // 系統・時間帯・運行中フィルターはトグルを横並びにし、開いた
+  // パネルは全幅で下に出す（2026-12-13・12-14 ユーザー指示。
+  // 狭幅でも崩れない）
   function rankingFilterToggleHtml() {
     const active = rankingRouteFilter;
     return `<button class="chip rank-filter-toggle${active ? " active" : ""}" data-rank-filter-toggle="1" type="button">系統フィルター${active ? "：適用中" : ""} ${rankingFilterOpen ? "△" : "▽"}</button>`;
@@ -2613,6 +2626,14 @@ if (typeof document !== "undefined") {
         : "") +
       `</div>`;
   }
+  // 運行中フィルターのトグル。過去日付・確定済みの日（view.finalized）
+  // では運行中便が存在しないため無効化する。当日分でも運行終了が
+  // 確定した後は同じ扱い。
+  function rankingRunningFilterToggleHtml(view) {
+    const disabled = !!(view && view.finalized);
+    const active = rankingRunningOnly && !disabled;
+    return `<button class="chip rank-filter-toggle${active ? " active" : ""}" data-rank-running-toggle="1" type="button" aria-pressed="${active}"${disabled ? ` disabled title="過去日付・確定済みの日には運行中の便がありません"` : ""}>運行中のみ${active ? "：適用中" : ""}</button>`;
+  }
   // 最大遅れ時間の頻度別円グラフ（系統別集計の手前）。
   // 区分は0〜2分（遅延なし含む）、3〜5分、以降5分ずつ。
   // 母数は定刻便含む全観測便、フィルター適用中はフィルター後の便。
@@ -2621,6 +2642,8 @@ if (typeof document !== "undefined") {
     population = filterRankingEntries(population,
       rankingRouteFilter ? rankingRouteFilter.key : null);
     population = filterRankingByHours(population, rankingHours, rankingHourBasis);
+    population = filterRankingRunning(population,
+      rankingRunningOnly && !view.finalized);
     if (!population.length) return "";
     const pie = rankingDelayPie(population);
     if (!pie.total) return "";
@@ -2679,7 +2702,8 @@ if (typeof document !== "undefined") {
         `<text class="rank-pie-label" x="${tx.toFixed(1)}" y="${(ly - 3).toFixed(1)}" text-anchor="${anchor}">${escapeHtml(b.label)}</text>` +
         `<text class="rank-pie-label-sub" x="${tx.toFixed(1)}" y="${(ly + 16).toFixed(1)}" text-anchor="${anchor}">${b.count.toLocaleString("ja-JP")}便（${b.percent.toFixed(1)}%）</text>`;
     }).join("");
-    const filteredNote = (rankingRouteFilter || rankingHours.size)
+    const filteredNote = (rankingRouteFilter || rankingHours.size ||
+        (rankingRunningOnly && !view.finalized))
       ? "フィルター適用中のため、フィルター後の便が母数です。"
       : "定刻便を含む観測できた全便が母数です。";
     return `<div class="rank-pie" id="rank-distribution"><h3>最大遅れ時間の頻度</h3>` +
@@ -2731,10 +2755,11 @@ if (typeof document !== "undefined") {
     } else if (view.observedCount === 0) {
       body = `<div class="empty">まだ実績を観測できた便がありません。</div>`;
     } else {
-      const filtered = filterRankingByHours(
+      const runningOnlyActive = rankingRunningOnly && !view.finalized;
+      const filtered = filterRankingRunning(filterRankingByHours(
         filterRankingEntries(view.entries,
           rankingRouteFilter ? rankingRouteFilter.key : null),
-        rankingHours, rankingHourBasis);
+        rankingHours, rankingHourBasis), runningOnlyActive);
       const showCount = rankingShowCount[showKey] || RANKING_PAGE_SIZE;
       const show = Math.min(showCount, filtered.length);
       const rows = filtered.slice(0, show)
@@ -2748,12 +2773,15 @@ if (typeof document !== "undefined") {
       const hourLine = rankingHours.size
         ? `<div class="rank-count">時間帯フィルター適用中：最大増加区間が${[...rankingHours].sort((a, b) => a - b).map(rankingHourLabel).join("・")}（${rankingHourBasis === "actual" ? "実績時刻" : "定刻"}基準） ${filtered.length.toLocaleString("ja-JP")}件／全${view.delayedCount.toLocaleString("ja-JP")}件 <button class="chip" data-rank-hour-clear="1" type="button">解除</button></div>`
         : "";
+      const runningLine = runningOnlyActive
+        ? `<div class="rank-count">運行中フィルター適用中：運行中の便のみ ${filtered.length.toLocaleString("ja-JP")}件／全${view.delayedCount.toLocaleString("ja-JP")}件 <button class="chip" data-rank-running-clear="1" type="button">解除</button></div>`
+        : "";
       body =
-        filterLine + hourLine +
+        filterLine + hourLine + runningLine +
         `<div class="rank-count" id="rank-trips">最大遅れ1分以上 ${filtered.length.toLocaleString("ja-JP")}件中 ${show.toLocaleString("ja-JP")}件を表示</div>` +
         (filtered.length
           ? `<div class="rank-list">${rows}</div>${more}`
-          : `<div class="empty">${(rankingRouteFilter || rankingHours.size)
+          : `<div class="empty">${(rankingRouteFilter || rankingHours.size || runningOnlyActive)
               ? "フィルター条件に合う、最大遅れ1分以上の便はありませんでした。"
               : "最大遅れ1分以上の便はありませんでした。"}</div>`) +
         rankingDelayPieHtml(view) +
@@ -2783,7 +2811,7 @@ if (typeof document !== "undefined") {
       : "";
     return `<div class="rank-head"><h2>遅延ランキング</h2>${dayButtons}</div>` +
       dateLine + healthLine + pastHealthLine + jumpHtml +
-      `<div class="rank-filters">${rankingFilterToggleHtml()}${rankingHourFilterToggleHtml()}</div>` +
+      `<div class="rank-filters">${rankingFilterToggleHtml()}${rankingHourFilterToggleHtml()}${rankingRunningFilterToggleHtml(view)}</div>` +
       rankingFilterPanelHtml(view) + rankingHourFilterPanelHtml(view) +
       rankingExplainHtml(view) + body;
   }
@@ -3162,6 +3190,20 @@ if (typeof document !== "undefined") {
       const dayBtn = ev.target.closest("[data-rank-day]");
       if (dayBtn) {
         rankingDay = dayBtn.getAttribute("data-rank-day") === "prev" ? "prev" : "today";
+        // 前日分には運行中便が無いため運行中フィルターを解除する
+        if (rankingDay === "prev") rankingRunningOnly = false;
+        render();
+        return;
+      }
+      if (ev.target.closest("[data-rank-running-toggle]")) {
+        rankingRunningOnly = !rankingRunningOnly;
+        rankingShowCount = {};
+        render();
+        return;
+      }
+      if (ev.target.closest("[data-rank-running-clear]")) {
+        rankingRunningOnly = false;
+        rankingShowCount = {};
         render();
         return;
       }
@@ -3244,6 +3286,8 @@ if (typeof document !== "undefined") {
         if (v && v >= RANKING_EARLIEST_DATE && v <= currentServiceDateStr()) {
           rankingDateStr = v;
           rankingDay = "date";
+          // 過去日付には運行中便が無いため運行中フィルターを解除する
+          if (v !== currentServiceDateStr()) rankingRunningOnly = false;
           rankingShowCount = {};
           loadRankingDate(v);
           render();
