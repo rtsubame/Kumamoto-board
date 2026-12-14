@@ -38,6 +38,20 @@
   np（pickup_type=1 の seq 一覧）による。旧方式（到着・発車両方）
   で蓄積された最大遅れが新方式の候補外なら、フィードに残っている
   便は初回再評価で無効化して作り直す（消えた便は旧値が残る）
+- 終点到着の擬似実績（2026-12-14 ユーザー指示）: 終点到着を検知
+  できなかった便（消失推定で終了、または確定済み日で終点到着の
+  直接観測が無い便）は、最後に観測した運行中の時刻（`lo`。新鮮な
+  trip_update に便がいて終点到着予測より前だった最後の観測の
+  フィード生成時刻）を終点到着とみなして、最大遅れ・最大増加
+  （終点直前の代表遅れ `pv` との差）の候補に含めます。`lo` は実
+  到着より早い側の値なので遅れが過大評価されることはありません。
+  単調更新アキュムレータには混ぜず API 変換時に合成するため、
+  フィード再出現で消失推定が撤回されれば自動で外れます。同点処理は
+  従来どおり（同点では手前の停留所が残る）。運休便、終点無効化
+  （`tb`）便・異常区間が終点直前まで及んだ便、鮮度切れフィード
+  由来（`lo` を更新しない）は対象外です。`lo` はこの機能の追加前は
+  保存されていないため過去日への遡及はできず、実装した運行日の
+  観測分から有効です（アーカイブにも `lo`/`tsq`/`pv` を保持）
 - 遅れ（分）は表示時刻同士の差 `floor((定刻+遅れ秒)/60)-floor(定刻/60)`
 - 運休便・通過停留所は実績にせず、`start_date` が運行日と違う便は対象外。
   実績はスペース版と同方式で、毎回の観測でフィード内の過去実績を
@@ -118,8 +132,10 @@
   maxDelayMin, maxStop, maxStopSched, maxKind, running, nextStop,
   currentDelayMin, incFrom, incTo, incMin, incOrigin, incSchedSec,
   incSchedTime, incActualTime, anomalies, anomaly,
-  terminusInvalid }` です（RankingDay には anomalyExcludedCount も
-  付きます。nextStop／currentDelayMin は当日分未確定時の
+  terminusInvalid, terminusPseudo, maxPseudo, incPseudo }` です
+  （RankingDay には anomalyExcludedCount と pseudoTerminusCount も
+  付きます。terminusPseudo は終点到着の擬似実績を適用したか、
+  maxPseudo / incPseudo は最大遅れ・最大増加が擬似終点由来か。nextStop／currentDelayMin は当日分未確定時の
   運行中便のみ、他は null。incSchedSec は最大増加区間の定刻所要秒で、
   始発区間は null。旧蓄積分はメタから補完。incSchedTime／
   incActualTime は最大増加区間終点の代表定刻・実績（00:00からの秒。

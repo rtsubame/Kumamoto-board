@@ -1522,7 +1522,11 @@ function buildDetail(data, dep, rtByOp, dayStart, nowUnix, opts) {
 //     実績時刻基準の時間帯フィルター対象外),
 //   anomalies:[{from,to,count,time(unix秒),spanSec}]（実績異常区間。
 //     複数あり得る）、anomaly は先頭区間（旧形式互換）、
-//     terminusInvalid（終点到着実績を無効化したか）}
+//     terminusInvalid（終点到着実績を無効化したか）、
+//     terminusPseudo（終点到着を検知できず、最後に観測した運行中の
+//     時刻を終点到着とみなして計算したか。実到着より早い側の値
+//     なので遅れを過大評価しない）、maxPseudo / incPseudo
+//     （最大遅れ・最大増加がその擬似終点由来か）}
 // RankingDay には anomalyExcludedCount（異常区間除外後に残る実績が
 // 無くランキング・集計の対象外となった便数。注記カウントのみ）も付く。
 // 応答には feedHealth（フィード鮮度。stale が非空なら異常表示）も付く。
@@ -1776,6 +1780,8 @@ function buildRankingView(day) {
       (Array.isArray(e.anomalies) && e.anomalies.length) || e.anomaly).length,
     anomalyExcludedCount: Number.isFinite(day.anomalyExcludedCount)
       ? day.anomalyExcludedCount : 0,
+    pseudoTerminusCount: Number.isFinite(day.pseudoTerminusCount)
+      ? day.pseudoTerminusCount : 0,
     runningCount: entries.filter((e) => e.running).length,
     // 未観測便数（totalTrips が無ければ注記を出さない）
     unobservedCount: totalTrips === null
@@ -2477,7 +2483,7 @@ if (typeof document !== "undefined") {
     const tc = tierClass(e.maxDelayMin);
     maxLine.push(`<span class="${tc ? "delay-chip " + tc : "delay-plain"} rank-delay">${delayLabel(e.maxDelayMin)}</span>`);
     const kindLabel = e.maxKind === "arr" ? "着" : "発";
-    maxLine.push(`<span>最大遅れ：${escapeHtml(e.maxStop || "")} 定刻<span class="tnum">${fmtTime(e.maxStopSched)}</span>${kindLabel}</span>`);
+    maxLine.push(`<span>最大遅れ：${escapeHtml(e.maxStop || "")} 定刻<span class="tnum">${fmtTime(e.maxStopSched)}</span>${kindLabel}${e.maxPseudo ? "（最後に観測した運行中の時刻を到着とみなして計算）" : ""}</span>`);
     // 最大増加は最大の1件だけ（始発発車遅れも候補として競わせ済み）
     let incLine = "";
     if (Number.isFinite(e.incMin) && e.incMin > 0 && e.incTo) {
@@ -2485,7 +2491,7 @@ if (typeof document !== "undefined") {
         incLine = `<span>最大増加：始発${escapeHtml(e.incTo)}発車時点で<span class="tnum">+${e.incMin}分</span>（定刻比）</span>`;
       } else if (e.incFrom) {
         const schedDur = fmtRankingSchedDuration(e.incSchedSec);
-        incLine = `<span>最大増加：${escapeHtml(e.incFrom)}→${escapeHtml(e.incTo)} <span class="tnum">+${e.incMin}分</span>${schedDur ? `（定刻<span class="tnum">${schedDur}</span>）` : ""}</span>`;
+        incLine = `<span>最大増加：${escapeHtml(e.incFrom)}→${escapeHtml(e.incTo)} <span class="tnum">+${e.incMin}分</span>${schedDur ? `（定刻<span class="tnum">${schedDur}</span>）` : ""}${e.incPseudo && !e.maxPseudo ? "（終点は最後に観測した運行中の時刻を到着とみなして計算）" : ""}</span>`;
       }
     }
     return `<div class="rank-row">` +
@@ -2534,6 +2540,7 @@ if (typeof document !== "undefined") {
     const notes = [];
     notes.push("対象は4事業者（産交バス・熊本電鉄バス・熊本バス・熊本都市バス）のフィード全便で、桜町バスターミナル・熊本駅前を通らない便も含みます。実績を観測できた便だけが対象です。");
     notes.push("最大遅れは、各バス停の発車実績と定刻の差のうち最大のものです（降車専用バス停と終点では到着実績で数えます）。観測できた範囲での最大であり、通信が途切れた区間や未観測のバス停の遅れは含みません。運行中の便は途中経過で、今後さらに増えることがあります。");
+    notes.push("終点到着を検知できなかった便（終点に着く前に運行情報から消えた便）は、最後に観測した運行中の時刻を終点到着とみなして最大遅れ・最大増加の候補に含めます。この時刻は実際の到着より早い側の値なので、遅れが実運行より大きく出る（過大評価になる）ことはありません。運休便と、実績異常区間の影響で終点到着実績を除外した便には適用しません。この扱いの追加前に蓄積された便は、最後に観測した時刻が保存されていないため対象になりません。");
     notes.push("最大増加は、遅れが最も増えた区間とその増加分です（区間の定刻所要時間も併記します）。各バス停の遅れは発車実績で数え、降車専用バス停と終点では到着実績で数えます。始発地の発車時点で既に遅れていた場合は、その遅れ（定刻比）も候補として比べ、最大の1件だけを表示します。");
     notes.push("運行中の便には、次に停車するバス停と現在の遅れ分数も表示します（現在の遅れは直近の通過済みバス停の実績に基づきます。終点に到着済みの便は運行中とはみなしません）。過去日付・確定済みの日には表示しません。");
     notes.push("便別一覧は最大遅れ1分以上の全便を、最大遅れの大きい順（同点は始発時刻順）に表示します。系統別・事業者別集計の平均最大遅れ・5分以上の遅延便率・ワーストは、定刻便を含む観測できた全便が母数です。");
@@ -2549,6 +2556,7 @@ if (typeof document !== "undefined") {
       let counts = `観測できた便は${view.observedCount.toLocaleString("ja-JP")}便（うち最大遅れ1分以上が${view.delayedCount.toLocaleString("ja-JP")}便、定刻便が${view.onTimeCount.toLocaleString("ja-JP")}便`;
       if (view.anomalyCount > 0) counts += `、実績異常区間を除外した便が${view.anomalyCount.toLocaleString("ja-JP")}便`;
       if (view.anomalyExcludedCount > 0) counts += `、異常区間除外後に残る実績が無く対象外となった便が${view.anomalyExcludedCount.toLocaleString("ja-JP")}便`;
+      if (view.pseudoTerminusCount > 0) counts += `、終点到着を検知できず最後に観測した時刻を到着とみなした便が${view.pseudoTerminusCount.toLocaleString("ja-JP")}便`;
       if (view.runningCount > 0) counts += `、運行中が${view.runningCount.toLocaleString("ja-JP")}便`;
       counts += "）です。";
       if (view.unobservedCount !== null) {

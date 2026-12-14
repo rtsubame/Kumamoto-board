@@ -320,6 +320,22 @@ function ensureTrip(blob, id) {
 //   tb                    終点到着実績を無効化したか（異常区間が終点の
 //                         直前停留所まで及んだ、または終点到着の
 //                         表示時刻が異常区間の同一時刻から3分以内）
+//   lo, tsq, pv           終点到着の擬似実績用（2026-12-14 ユーザー指示）:
+//                         lo=最後に観測した運行中の時刻（unix秒。
+//                         新鮮な trip_update に便がいて、終点到着予測
+//                         より前だった最後の観測のフィード生成時刻）、
+//                         tsq=終点 seq、pv=終点直前停留所の代表遅れ
+//                         {seq,name,min,sched}（最大増加の終点区間用）。
+//                         終点到着を検知できなかった便（消失推定で終了）
+//                         は lo を終点到着とみなして最大遅れ・最大増加
+//                         の候補にする。lo は実到着より早い側の値なので
+//                         遅れが過大評価されることはない（安全側）。
+//                         単調更新アキュムレータ（md/iM）には混ぜず、
+//                         API 変換時に合成する（フィード再出現で消失
+//                         推定が撤回されれば自動で外れる）。運休便・
+//                         終点無効化（tb）便・鮮度切れフィード由来は
+//                         対象外。lo はこの機能の追加前は保存されて
+//                         いないため、過去日への遡及はできない
 //   av                    異常区間除外ルールの版（2=区間のみ除外＋
 //                         終点無効化）。旧ルール（区間とそれ以前を
 //                         除外、an/ab）で蓄積された便は、フィードに
@@ -382,6 +398,7 @@ function archiveRankingState(state, nowUnix) {
       iF: e.iF, iT: e.iT, iM: e.iM, iO: !!e.iO, iOrd: e.iOrd,
       iSched: e.iSched ?? null, iST: e.iST ?? null, iAT: e.iAT ?? null,
       fin: true, canc: !!e.canc, termObs: !!e.termObs,
+      lo: e.lo ?? null, tsq: e.tsq ?? null, pv: e.pv || null,
       run: false, ans: e.ans || [], tb: !!e.tb, av: e.av ?? null,
       an: e.an || null, ab: e.ab ?? null, mv: e.mv ?? null,
     };
@@ -405,6 +422,7 @@ function emptyRankingEntry(op) {
     iST: null, iAT: null,
     nx: null, cd: null,
     fin: false, canc: false, termObs: false, eta: null,
+    lo: null, tsq: null, pv: null,
     run: false, p: null, vs: null, ans: [], tb: false, av: 2, mv: 2 };
 }
 
@@ -438,6 +456,9 @@ function normalizeRankingEntry(e) {
   if (e.vs === undefined) e.vs = null;
   if (e.ans === undefined) e.ans = [];
   if (e.tb === undefined) e.tb = false;
+  if (e.lo === undefined) e.lo = null; // 擬似終点用。旧蓄積分には無い
+  if (e.tsq === undefined) e.tsq = null;
+  if (e.pv === undefined) e.pv = null;
   // av が無いのは旧ルール（an/ab）で蓄積された entry。an/ab は
   // フィードに残っている便の初回再評価で新ルールへ移行するまで残す
   if (e.an === undefined) e.an = null;
@@ -824,6 +845,21 @@ function processRankingEvents(e, meta, mt, events, vehSeq, nowUnix) {
     if (isRep) repBySeq.set(ev.seq, { name: stopName, min, sched: schedSec,
       time: (ev.time === null || ev.time === undefined) ? null : ev.time });
   }
+  // 終点到着の擬似実績用に、終点 seq と終点直前停留所の代表遅れを
+  // 保持する（消失推定で終了した便の最大増加・終点区間判定に使う。
+  // 異常区間内の代表は repBySeq に入らないため、区間が終点直前を
+  // 含むようになったら保持分も消す）
+  e.tsq = terminusSeq;
+  {
+    const prevRep = repBySeq.get(terminusSeq - 1);
+    if (prevRep) {
+      e.pv = { seq: terminusSeq - 1, name: prevRep.name,
+        min: prevRep.min, sched: prevRep.sched };
+    } else if (e.ans.some((r) => terminusSeq - 1 >= r.fs &&
+        terminusSeq - 1 <= r.ts)) {
+      e.pv = null;
+    }
+  }
   // 最大増加区間: 始発発車遅れ（定刻比）と隣接 seq の代表遅れ差を
   // 候補として競わせ、最大の1件だけを単調更新する（同点は早い区間）。
   if (repBySeq.size > 0 && originSeq < terminusSeq) {
@@ -1050,6 +1086,22 @@ function accumulateRanking(state, feeds, nowUnix, meta) {
         normalizeRankingEntry(e);
         if (vehSeq !== null) e.vs = vehSeq;
         if (eta !== null && (e.eta === null || Math.abs(eta - e.eta) >= 60)) e.eta = eta;
+        // 最後に観測した運行中の時刻（擬似終点用）。新鮮な
+        // trip_update（鮮度切れフィードはこのループ自体に入らない）に
+        // 便がいて、運休でなく、終点到着を直接観測しておらず、
+        // 終点到着予測より前だった観測だけを数える。時刻は観測時刻
+        // ではなくフィード生成時刻（ヘッダー）を使い、実到着より
+        // 後ろにならないようにする（遅れを過大評価しない安全側）。
+        // 終点到着予測を過ぎてフィードに残っている便では更新しない
+        // （到着後の残存を運行中と誤認しないため）。
+        if (!tu.canceled && !e.termObs &&
+            (eta === null || nowUnix < eta) &&
+            !events.some((ev) => terminusSeq !== null &&
+              ev.seq === terminusSeq && ev.kind === "arr")) {
+          const seenAt = Math.min(nowUnix,
+            Number.isFinite(feed.tuHeaderTs) ? feed.tuHeaderTs : nowUnix);
+          if (e.lo === null || seenAt > e.lo) e.lo = seenAt;
+        }
         if (tu.canceled) {
           e.canc = true;
           if (!e.termObs) e.fin = true;
@@ -1142,12 +1194,63 @@ function rankingDayToApi(state, live) {
   // 異常区間除外後に残る実績が無く対象外となった便の注記カウント
   // （アーカイブ済み分は日単位で保持した分を足す）
   let anomalyExcludedCount = state.anomalyExcludedCount || 0;
+  let pseudoTerminusCount = 0;
+  const dayStart = state.serviceDate ? dayStartUnix(state.serviceDate) : null;
   for (const [id, e] of Object.entries(state.entries)) {
     normalizeRankingEntry(e);
     if (e.md === null && ((e.ans && e.ans.length) || e.an)) {
       anomalyExcludedCount += 1;
     }
     if (e.md === null || e.r === null) continue;
+    // 終点到着の擬似実績（2026-12-14 ユーザー指示）: 終点到着を
+    // 検知できなかった便（消失推定で終了、または確定済み日で終点
+    // 到着の直接観測が無い便）は、最後に観測した運行中の時刻 lo を
+    // 終点到着とみなして最大遅れ・最大増加の候補にする。lo は実
+    // 到着より早い側の値なので、遅れが過大評価されることはない。
+    // 運休便、終点無効化（tb）便、異常区間が終点直前まで及んだ便、
+    // lo が保存されていない旧蓄積分は対象外。同点処理は従来どおり
+    // （同点では手前の停留所が最大遅れ地点として残る）。
+    let maxDelayMin = e.md, maxStop = e.mn, maxStopSched = e.msc,
+      maxKind = e.mk, maxPseudo = false;
+    let incFrom = e.iM === null ? null : e.iF;
+    let incTo = e.iM === null ? null : e.iT;
+    let incMin = e.iM, incOrigin = !!e.iO;
+    let incSchedSec = e.iM === null ? null : (e.iSched ?? null);
+    let incSchedTime = e.iM === null ? null : (e.iST ?? null);
+    let incActualTime = e.iM === null ? null : (e.iAT ?? null);
+    let incPseudo = false;
+    let terminusPseudo = false;
+    const ansRanges = (e.ans && e.ans.length) ? e.ans : [];
+    if ((e.fin || state.finalized) && !e.termObs && !e.canc && !e.tb &&
+        Number.isFinite(e.lo) && Number.isFinite(e.dt) && e.d &&
+        Number.isFinite(e.tsq) && dayStart !== null &&
+        e.lo >= dayStart - 3600 && e.lo <= dayStart + 28 * 3600 &&
+        !ansRanges.some((r) => r.ts >= e.tsq - 1)) {
+      terminusPseudo = true;
+      pseudoTerminusCount += 1;
+      const pseudoSec = e.lo - dayStart; // 00:00からの秒
+      const pseudoMin = delayMinutes(e.dt, pseudoSec - e.dt);
+      if (pseudoMin > maxDelayMin) {
+        maxDelayMin = pseudoMin; maxStop = e.d; maxStopSched = e.dt;
+        maxKind = "arr"; maxPseudo = true;
+      }
+      // 最大増加の終点区間（終点直前の代表遅れが取れている場合のみ。
+      // 隣接でない区間は従来どおり作らない）
+      const pr = e.pv;
+      if (pr && pr.seq === e.tsq - 1 && Number.isFinite(pr.min) &&
+          !ansRanges.some((r) => pr.seq >= r.fs && pr.seq <= r.ts)) {
+        const inc = pseudoMin - pr.min;
+        if (incMin === null || inc > incMin) {
+          incFrom = pr.name; incTo = e.d; incMin = inc;
+          incOrigin = false;
+          incSchedSec = Number.isFinite(pr.sched) && e.dt >= pr.sched
+            ? e.dt - pr.sched : null;
+          incSchedTime = e.dt;
+          incActualTime = pseudoSec;
+          incPseudo = true;
+        }
+      }
+    }
     entries.push({
       id, op: e.op,
       // 愛称変換前のメタで蓄積された分もここで表示名を直す。
@@ -1157,19 +1260,18 @@ function rankingDayToApi(state, live) {
       routeRaw: e.rr ?? e.r,
       origin: e.o, originTime: e.ot,
       dest: e.d, destTime: e.dt,
-      maxDelayMin: e.md, maxStop: e.mn, maxStopSched: e.msc, maxKind: e.mk,
+      maxDelayMin, maxStop, maxStopSched, maxKind,
+      // 終点到着の擬似実績（最後に観測した運行中の時刻を到着と
+      // みなしたか、最大遅れ・最大増加がそれ由来か）
+      terminusPseudo, maxPseudo, incPseudo,
       running: isLive && !e.fin && !e.canc,
       nextStop: isLive && !e.fin && !e.canc ? (e.nx ?? null) : null,
       currentDelayMin: isLive && !e.fin && !e.canc ? (e.cd ?? null) : null,
-      incFrom: e.iM === null ? null : e.iF,
-      incTo: e.iM === null ? null : e.iT,
-      incMin: e.iM,
-      incOrigin: !!e.iO,
-      incSchedSec: e.iM === null ? null : (e.iSched ?? null),
+      incFrom, incTo, incMin, incOrigin, incSchedSec,
       // 最大増加区間終点の代表定刻・実績（00:00からの秒）。
-      // 時間帯フィルター用。旧蓄積分は定刻のみ補完済みの場合がある
-      incSchedTime: e.iM === null ? null : (e.iST ?? null),
-      incActualTime: e.iM === null ? null : (e.iAT ?? null),
+      // 時間帯フィルター用。旧蓄積分は定刻のみ補完済みの場合がある。
+      // 擬似終点区間では実績時刻は最後に観測した時刻
+      incSchedTime, incActualTime,
       // 実績異常区間（除外済み）。anomalies が全区間、anomaly は
       // 先頭区間（旧形式互換）。旧ルールで蓄積されフィードから消えた
       // 便は an の単一区間だけが残る。terminusInvalid は終点到着
@@ -1198,6 +1300,7 @@ function rankingDayToApi(state, live) {
     finalizedAt: state.finalizedAt ?? null,
     health: state.health || null,
     anomalyExcludedCount,
+    pseudoTerminusCount,
     entries,
   };
 }

@@ -189,8 +189,8 @@ pages deploy が同梱しなかったため、この方式に切り替え済み�
   originTime, dest, destTime, maxDelayMin, maxStop, maxStopSched,
   maxKind, running, nextStop, currentDelayMin, incFrom, incTo, incMin,
   incOrigin, incSchedSec, incSchedTime, incActualTime, anomalies,
-  anomaly, terminusInvalid}、RankingDay には
-  anomalyExcludedCount も付く）。時刻は
+  anomaly, terminusInvalid, terminusPseudo, maxPseudo, incPseudo}、
+  RankingDay には anomalyExcludedCount と pseudoTerminusCount も付く）。時刻は
   運行日開始からの秒。feedHealth.stale が非空ならフィード鮮度異常
   として画面に注意表示する）。実績は毎回の観測で再評価して最大だけを
   単調更新し（スペース版と同方式）、運行中判定は終点到着の直接観測・
@@ -211,6 +211,14 @@ pages deploy が同梱しなかったため、この方式に切り替え済み�
   実績事例への対応で導入し、2026-12-14 に下田温泉発・本渡バス
   センター行きの事例（21停が同一時刻記録・終点実績まで汚染）を受けて
   除外範囲を区間のみに変更＋終点無効化を追加。スペース版と同仕様。
+  終点到着を検知できなかった便（消失推定で終了）は、最後に観測した
+  運行中の時刻を終点到着とみなして最大遅れ・最大増加の候補に含める
+  （実到着より早い側の値なので遅れを過大評価しない安全側の近似。
+  2026-12-14 ユーザー指示。同点では手前の停留所が残る。運休便・
+  終点無効化便・鮮度切れフィード由来は対象外。便行には擬似終点由来
+  の場合に注記し、説明書きに件数も出す。最後に観測した時刻はこの
+  機能の追加前は保存されていないため過去日へは遡及せず、実装した
+  運行日の観測分から有効。集計・円グラフにも合成後の値で含める）。
   既に蓄積済みでフィードから消えた便は遡って再計算できず変更前の
   計算のまま残る場合があり、フィードに残っている便は次回観測で
   新ルールで再計算する）。
