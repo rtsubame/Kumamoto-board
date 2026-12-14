@@ -193,6 +193,9 @@ const ACTUALS_CACHE_TTL_SECONDS = 90;
 // 当日まで、90日保持）の指定日1日分を返す。確定済み日付は不変なので
 // 日付ごとのキャッシュキーで長期キャッシュ（s-maxage=86400）し、
 // 当日分・未確定分は90秒キャッシュに留める。
+// GET /api/ranking/detail?date=YYYY-MM-DD&id=<便ID>: 便タップ詳細
+// （各停留所の定刻・通過時刻・遅れ、車両番号）。確定日は日付＋便ID
+// キーで長期キャッシュ、当日分は90秒キャッシュ。
 const RANKING_FINAL_CACHE_TTL_SECONDS = 86400;
 async function handleActuals(request, env, ctx) {
   return handleDoJson(env, ctx, "/actuals", ACTUALS_CACHE_KEY_URL,
@@ -213,6 +216,20 @@ async function handleRanking(request, env, ctx) {
     `${RANKING_CACHE_KEY_URL}?date=${date}`,
     "ranking not configured", { longCacheIfFinalized: true });
 }
+async function handleRankingDetail(request, env, ctx) {
+  const params = new URL(request.url).searchParams;
+  const date = params.get("date");
+  const id = params.get("id");
+  if (!date || !/^\d{4}-\d{2}-\d{2}$/.test(date) || !id) {
+    return new Response(JSON.stringify({ detail: null, error: "invalid date or id" }), {
+      status: 400, headers: { "Content-Type": "application/json" },
+    });
+  }
+  const q = `date=${encodeURIComponent(date)}&id=${encodeURIComponent(id)}`;
+  return handleDoJson(env, ctx, `/ranking/detail?${q}`,
+    `${RANKING_CACHE_KEY_URL}/detail?${q}`,
+    "ranking not configured", { longCacheIfFinalized: true });
+}
 async function handleDoJson(env, ctx, path, cacheKeyUrl, notConfiguredError, opts = {}) {
   if (!env.ACTUALS) {
     return new Response(JSON.stringify({ error: notConfiguredError }), {
@@ -231,7 +248,8 @@ async function handleDoJson(env, ctx, path, cacheKeyUrl, notConfiguredError, opt
   if (opts.longCacheIfFinalized && upstream.ok) {
     try {
       const json = JSON.parse(body);
-      if (json && json.day && json.day.finalized) {
+      if (json && ((json.day && json.day.finalized) ||
+          (json.detail && json.detail.finalized))) {
         ttl = RANKING_FINAL_CACHE_TTL_SECONDS;
       }
     } catch (_e) { /* 短期キャッシュのまま */ }
@@ -259,6 +277,16 @@ export default {
         });
       }
       return handleActuals(request, env, ctx);
+    }
+
+    if (url.pathname === "/api/ranking/detail") {
+      if (request.method !== "GET") {
+        return new Response("Not Found", {
+          status: 404,
+          headers: { "Content-Type": "text/plain; charset=utf-8" },
+        });
+      }
+      return handleRankingDetail(request, env, ctx);
     }
 
     if (url.pathname === "/api/ranking") {

@@ -67,6 +67,19 @@
 //   アーカイブ時は作業用フィールド（p/vs/eta 等）とメタ未補完・
 //   実績未観測の便を落とし、startedAt とフィード鮮度異常の要約
 //   （health）を日単位で残す。
+//
+// 便タップ詳細（各停留所の定刻・通過時刻・遅れ、2026-12-14 追加）:
+//   当日分は実績ブロブ＋当日メタ＋ランキング entry から便単位で生成し、
+//   確定アーカイブ時に停留所別詳細を圧縮形式（名前辞書＋並列配列）で
+//   便ごとの行 detailDay:<運行日>:<便ID>（＋名前辞書
+//   detailDay:<運行日>:__names）へ追加保存して90日保持する。
+//   代表実績は最大遅れと同基準（原則発車、降車専用停留所と終点は
+//   到着）。異常区間内の停留所・無効化した終点・みなし終点到着には
+//   注記フラグを付け、未観測停留所は定刻のみ（推定で埋めない）。
+//   車両番号（vehicleLabel）も観測できた便だけ保持する。
+//   2026-12-14 途中から記録開始のため、完全な各停実績は
+//   2026-12-15 運行日から。過去日への遡及はできない
+//   （各停実績が無い旨を返す）。
 
 import { parseFeed } from "./gtfsrt.js";
 
@@ -212,6 +225,7 @@ function accumulate(blob, feeds, nowUnix) {
       if (tripActive) activeTrips++;
       if (maxSeq !== null || veh) {
         const e = ensureTrip(blob, id);
+        if (veh && veh.vehicleLabel) e.vehLabel = veh.vehicleLabel;
         if (tripEta !== null) e.terminusEta = tripEta;
         if (maxSeq !== null) e.maxSeq = maxSeq;
         if (veh && veh.currentStopSequence !== null && veh.currentStopSequence !== undefined) {
@@ -265,7 +279,8 @@ function ensureTrip(blob, id) {
   let e = blob.trips[id];
   if (!e) {
     e = { actuals: {}, arrivals: {}, terminus: false, terminusInferred: false,
-      terminusEta: null, vehSeq: null, vehStatus: null, maxSeq: null };
+      terminusEta: null, vehSeq: null, vehStatus: null, maxSeq: null,
+      vehLabel: null };
     blob.trips[id] = e;
   }
   return e;
@@ -398,6 +413,7 @@ function archiveRankingState(state, nowUnix) {
       iF: e.iF, iT: e.iT, iM: e.iM, iO: !!e.iO, iOrd: e.iOrd,
       iSched: e.iSched ?? null, iST: e.iST ?? null, iAT: e.iAT ?? null,
       fin: true, canc: !!e.canc, termObs: !!e.termObs,
+      veh: e.veh ?? null,
       lo: e.lo ?? null, tsq: e.tsq ?? null, pv: e.pv || null,
       run: false, ans: e.ans || [], tb: !!e.tb, av: e.av ?? null,
       an: e.an || null, ab: e.ab ?? null, mv: e.mv ?? null,
@@ -421,7 +437,7 @@ function emptyRankingEntry(op) {
     iF: null, iT: null, iM: null, iO: false, iOrd: null, iSched: null,
     iST: null, iAT: null,
     nx: null, cd: null,
-    fin: false, canc: false, termObs: false, eta: null,
+    fin: false, canc: false, termObs: false, eta: null, veh: null,
     lo: null, tsq: null, pv: null,
     run: false, p: null, vs: null, ans: [], tb: false, av: 2, mv: 2 };
 }
@@ -456,6 +472,7 @@ function normalizeRankingEntry(e) {
   if (e.vs === undefined) e.vs = null;
   if (e.ans === undefined) e.ans = [];
   if (e.tb === undefined) e.tb = false;
+  if (e.veh === undefined) e.veh = null; // 車両番号。旧蓄積分には無い
   if (e.lo === undefined) e.lo = null; // 擬似終点用。旧蓄積分には無い
   if (e.tsq === undefined) e.tsq = null;
   if (e.pv === undefined) e.pv = null;
@@ -1085,6 +1102,7 @@ function accumulateRanking(state, feeds, nowUnix, meta) {
         if (!e) { e = emptyRankingEntry(op); state.entries[id] = e; }
         normalizeRankingEntry(e);
         if (vehSeq !== null) e.vs = vehSeq;
+        if (veh && veh.vehicleLabel) e.veh = veh.vehicleLabel;
         if (eta !== null && (e.eta === null || Math.abs(eta - e.eta) >= 60)) e.eta = eta;
         // 最後に観測した運行中の時刻（擬似終点用）。新鮮な
         // trip_update（鮮度切れフィードはこのループ自体に入らない）に
@@ -1151,6 +1169,8 @@ function accumulateRanking(state, feeds, nowUnix, meta) {
         const e = state.entries[id];
         if (e) {
           normalizeRankingEntry(e);
+          const vehOnly = feed.vehicles.get(rawId);
+          if (vehOnly && vehOnly.vehicleLabel) e.veh = vehOnly.vehicleLabel;
           clearRankingPosition(e); // TripUpdate が無い間は位置を出さない
           if (e.fin && !e.termObs && !e.canc) e.fin = false;
           e.run = !e.fin && !e.canc;
@@ -1303,6 +1323,149 @@ function rankingDayToApi(state, live) {
     pseudoTerminusCount,
     entries,
   };
+}
+
+// ---------- 便タップ詳細（各停留所の定刻・通過時刻・遅れ） ----------
+// 代表実績は最大遅れと同基準: 原則は発車実績、降車専用停留所
+// （pickup_type=1、メタの np）と終点は到着実績。表示では発／着の
+// 区別が分かる形にする。異常区間に含まれる停留所には注記フラグ
+// （anomaly）、無効化した終点到着には invalid、みなし終点到着
+// （最後に観測した運行中の時刻を到着とみなした便）の終点行には
+// pseudo を付ける。未観測停留所は actual=null（定刻のみ表示し、
+// 通過時刻・遅れは空欄。推定で埋めない）。運行中便は観測済みまで
+// 実績、未通過は定刻のみ（予測は出さない）。
+// 車両番号は観測できた便だけ（vehicleLabel）。この機能の追加前に
+// 終了した便・過去日は観測できていないため null。
+function rankingDetailCore(meta, mt, blobTrip, entry, finalized, dayStart) {
+  if (!meta || !mt || !mt.s || !mt.s.length || !Array.isArray(meta.names)) {
+    return null;
+  }
+  const e = entry ? normalizeRankingEntry({ ...entry }) : null;
+  const originSeq = mt.s[0][0];
+  const terminusSeq = mt.s[mt.s.length - 1][0];
+  const noPickup = new Set(Array.isArray(mt.np) ? mt.np : []);
+  const ansRanges = e && Array.isArray(e.ans) ? e.ans : [];
+  const inAnomaly = (seq) => ansRanges.some((r) => seq >= r.fs && seq <= r.ts);
+  // みなし終点到着（rankingDayToApi と同条件）
+  let pseudoSec = null;
+  if (e && (e.fin || finalized) && !e.termObs && !e.canc && !e.tb &&
+      Number.isFinite(e.lo) && Number.isFinite(e.dt) &&
+      Number.isFinite(e.tsq) && e.tsq === terminusSeq &&
+      e.lo >= dayStart - 3600 && e.lo <= dayStart + 28 * 3600 &&
+      !ansRanges.some((r) => r.ts >= terminusSeq - 1)) {
+    pseudoSec = e.lo - dayStart;
+  }
+  const stops = mt.s.map((st) => {
+    const seq = st[0];
+    const kind = (seq === terminusSeq || noPickup.has(seq)) ? "arr" : "dep";
+    const sched = kind === "arr" ? st[2] : st[3];
+    let actual = null;
+    const src = blobTrip
+      ? (kind === "arr" ? blobTrip.arrivals : blobTrip.actuals) : null;
+    const t = src ? src[String(seq)] : undefined;
+    if (Number.isFinite(t) && t >= dayStart - 3600 &&
+        t <= dayStart + 28 * 3600) {
+      actual = t - dayStart;
+    }
+    let pseudo = false;
+    if (seq === terminusSeq && actual === null && pseudoSec !== null) {
+      actual = pseudoSec;
+      pseudo = true;
+    }
+    return {
+      seq, nameIdx: st[1], name: meta.names[st[1]] ?? "",
+      sched, kind, actual,
+      anomaly: inAnomaly(seq),
+      invalid: !!(e && e.tb && seq === terminusSeq && !pseudo),
+      pseudo,
+    };
+  });
+  // 最大遅れ地点（強調表示用）。みなし終点が最大を上回る場合のみ
+  // 終点へ移る（同点では手前の停留所が残る従来処理）。
+  let maxSeq = e && Number.isFinite(e.md) ? e.ms : null;
+  let maxDelayMin = e && Number.isFinite(e.md) ? e.md : null;
+  if (pseudoSec !== null && Number.isFinite(e.dt)) {
+    const pseudoMin = delayMinutes(e.dt, pseudoSec - e.dt);
+    if (maxDelayMin === null || pseudoMin > maxDelayMin) {
+      maxSeq = terminusSeq;
+      maxDelayMin = pseudoMin;
+    }
+  }
+  return {
+    stops, maxSeq, maxDelayMin,
+    terminusPseudo: pseudoSec !== null,
+    vehicleLabel: (e && e.veh) ||
+      (blobTrip && blobTrip.vehLabel) || null,
+  };
+}
+// API 形式の便詳細。stops は定刻・通過時刻とも運行日開始00:00からの
+// 秒（24時以降は86400超）、delayMin は表示時刻同士の差（分）。
+function rankingDetailToApi(serviceDate, id, header, core, finalized) {
+  if (!core) return null;
+  return {
+    serviceDate, id,
+    op: header.op || (id.includes(":") ? id.split(":")[0] : ""),
+    route: rankingDisplayRoute(header.r, header.rr, header.o, header.d),
+    routeRaw: header.rr ?? header.r ?? null,
+    origin: header.o ?? null, originTime: header.ot ?? null,
+    dest: header.d ?? null, destTime: header.dt ?? null,
+    vehicleLabel: core.vehicleLabel || null,
+    finalized: !!finalized,
+    terminusPseudo: !!core.terminusPseudo,
+    maxSeq: core.maxSeq ?? null,
+    maxDelayMin: core.maxDelayMin ?? null,
+    stops: core.stops.map((st) => ({
+      seq: st.seq, name: st.name, sched: st.sched, kind: st.kind,
+      actual: st.actual,
+      delayMin: st.actual === null ? null
+        : delayMinutes(st.sched, st.actual - st.sched),
+      anomaly: !!st.anomaly, invalid: !!st.invalid, pseudo: !!st.pseudo,
+      max: core.maxSeq !== null && st.seq === core.maxSeq,
+    })),
+  };
+}
+// 確定アーカイブ用の圧縮レコード（自己完結型の並列配列）。
+// 名前は日ごとの名前辞書（detailDay:<日付>:__names）の index で持つ。
+// flags は停留所ごとのビット列（1=異常区間内、2=終点無効化、
+// 4=みなし終点）。kind は "d"/"a" の文字列。
+function rankingDetailArchiveRecord(header, core) {
+  if (!core) return null;
+  return {
+    v: 1,
+    op: header.op || null, r: header.r ?? null,
+    veh: core.vehicleLabel || null,
+    maxSeq: core.maxSeq ?? null, maxDelayMin: core.maxDelayMin ?? null,
+    terminusPseudo: !!core.terminusPseudo,
+    q: core.stops.map((st) => st.seq),
+    n: core.stops.map((st) => st.nameIdx),
+    s: core.stops.map((st) => st.sched),
+    k: core.stops.map((st) => (st.kind === "arr" ? "a" : "d")).join(""),
+    // 通過時刻は定刻との差（遅れ秒）で持つ（容量節約。未観測は null）
+    y: core.stops.map((st) =>
+      st.actual === null ? null : st.actual - st.sched),
+    f: core.stops.map((st) =>
+      (st.anomaly ? 1 : 0) | (st.invalid ? 2 : 0) | (st.pseudo ? 4 : 0)),
+  };
+}
+function rankingDetailRecordToApi(serviceDate, id, record, names) {
+  if (!record || !Array.isArray(record.q) || !Array.isArray(names)) return null;
+  const core = {
+    vehicleLabel: record.veh || null,
+    terminusPseudo: !!record.terminusPseudo,
+    maxSeq: record.maxSeq ?? null,
+    maxDelayMin: record.maxDelayMin ?? null,
+    stops: record.q.map((seq, i) => ({
+      seq, nameIdx: record.n[i], name: names[record.n[i]] ?? "",
+      sched: record.s[i],
+      kind: record.k && record.k[i] === "a" ? "arr" : "dep",
+      actual: record.y[i] === null || record.y[i] === undefined
+        ? null : record.s[i] + record.y[i],
+      anomaly: !!((record.f[i] || 0) & 1),
+      invalid: !!((record.f[i] || 0) & 2),
+      pseudo: !!((record.f[i] || 0) & 4),
+    })),
+  };
+  return rankingDetailToApi(serviceDate, id, record, core, true);
 }
 
 // 当日分の作業コピーと過去日付アーカイブから、現在の運行日に対する
@@ -1542,10 +1705,18 @@ export class ActualsStore {
   }
   // 確定アーカイブを保存する（保持範囲外の日は保存せず既存も消す）。
   // アーカイブ前に保持中メタで最後の補完を行う。
-  archiveRanking(state, nowUnix, todayStr) {
+  // blob（その運行日の各停実績ブロブ）が渡された場合は、便タップ
+  // 詳細用の停留所別実績も圧縮形式で便ごとの行へ追加保存する
+  // （detailDay:<運行日>:<便ID>＋名前辞書 detailDay:<運行日>:__names。
+  // 90日保持・削除は purgeAndMigrateRanking に相乗り）。
+  // ブロブが無い・メタが無い場合は詳細を書かず、既存の詳細行も
+  // 消さない（運行日切替でブロブをリセットした後に呼ばれても
+  // 先に保存した詳細が残る）。
+  archiveRanking(state, nowUnix, todayStr, blob = null) {
     if (!state || !state.serviceDate) return false;
     if (!rankingDateRetained(state.serviceDate, todayStr)) {
       this.deleteChunked(this.archiveKey(state.serviceDate));
+      this.deleteDetailDay(state.serviceDate);
       return false;
     }
     const meta = this.loadStoredRankingMeta(state.serviceDate);
@@ -1556,7 +1727,91 @@ export class ActualsStore {
     const archived = archiveRankingState(state, nowUnix);
     this.putJsonChunked(this.archiveKey(state.serviceDate), archived,
       { serviceDate: state.serviceDate, finalized: true });
+    if (meta && blob && blob.serviceDate === state.serviceDate && blob.trips) {
+      this.archiveRankingDetails(state, archived, meta, blob, nowUnix);
+    }
     return true;
+  }
+  detailNamesKey(dateStr) { return `detailDay:${dateStr}:__names`; }
+  detailKey(dateStr, id) { return `detailDay:${dateStr}:${id}`; }
+  deleteDetailDay(dateStr) {
+    this.sql.exec("DELETE FROM kv WHERE k LIKE ?", `detailDay:${dateStr}:%`);
+  }
+  // 停留所別詳細のアーカイブ。対象はランキングアーカイブに残る便
+  // （メタ補完済みで実績を観測できた便）。書き込みは確定時のみで、
+  // 同じブロブ生成時刻分が保存済みなら書き直さない
+  // （運行終了確認時と運行日切替時の二重書きを避ける）。
+  archiveRankingDetails(state, archived, meta, blob, nowUnix) {
+    const dateStr = state.serviceDate;
+    const existing = this.getJson(this.detailNamesKey(dateStr), null);
+    if (existing && Number.isFinite(existing.blobGeneratedAt) &&
+        existing.blobGeneratedAt >= (blob.generatedAt || 0)) {
+      return 0;
+    }
+    const dayStart = dayStartUnix(dateStr);
+    const rows = [];
+    for (const [id, e] of Object.entries(archived.entries)) {
+      const mt = meta.trips[id];
+      if (!mt) continue;
+      const core = rankingDetailCore(meta, mt, blob.trips[id] || null,
+        e, true, dayStart);
+      const record = rankingDetailArchiveRecord(e, core);
+      if (record) rows.push([this.detailKey(dateStr, id), record]);
+    }
+    const write = () => {
+      this.putJson(this.detailNamesKey(dateStr), {
+        names: meta.names, blobGeneratedAt: blob.generatedAt || 0,
+        archivedAt: nowUnix, count: rows.length,
+      });
+      for (const [key, record] of rows) this.putJson(key, record);
+    };
+    if (typeof this.ctx.storage.transactionSync === "function") {
+      this.ctx.storage.transactionSync(write);
+    } else {
+      write();
+    }
+    return rows.length;
+  }
+  // 便タップ詳細を1便分返す。確定日はアーカイブ行、当日分は
+  // ブロブ＋当日メタ＋作業コピーから生成する。過去日で詳細が
+  // 保存されていない場合（2026-12-14 以前等）は detail=null で
+  // 理由を返す（各停実績なしの旨を表示するため）。
+  rankingDetail(dateStr, id, nowUnix) {
+    const sd = serviceDateOf(nowUnix);
+    if (!/^\d{4}-\d{2}-\d{2}$/.test(dateStr || "") ||
+        !rankingDateRetained(dateStr, sd) || !id) {
+      return { detail: null, error: "date out of range", status: 400 };
+    }
+    // 確定アーカイブ済みの詳細があればそれを使う
+    const record = this.getJson(this.detailKey(dateStr, id), null);
+    if (record) {
+      const namesRow = this.getJson(this.detailNamesKey(dateStr), null);
+      const detail = rankingDetailRecordToApi(dateStr, id, record,
+        namesRow ? namesRow.names : null);
+      if (detail) return { detail, status: 200 };
+    }
+    if (dateStr === sd) {
+      const meta = this.loadStoredRankingMeta(sd);
+      const blob = this.getJson("blob", null);
+      const work = this.getJsonChunked("ranking", null);
+      const entry = work && work.serviceDate === sd
+        ? work.entries[id] : null;
+      const mt = meta ? meta.trips[id] : null;
+      if (meta && mt && blob && blob.serviceDate === sd) {
+        const header = entry && entry.r !== null ? entry
+          : { op: id.split(":")[0], r: mt.r, rr: mt.rr ?? null,
+              o: mt.o, ot: mt.ot, d: mt.d, dt: mt.dt };
+        const core = rankingDetailCore(meta, mt,
+          blob.trips ? blob.trips[id] || null : null,
+          entry, !!(work && work.finalized), dayStartUnix(sd));
+        const detail = rankingDetailToApi(sd, id, header, core,
+          !!(work && work.finalized));
+        if (detail) return { detail, status: 200 };
+      }
+      return { detail: null, error: "detail not available yet", status: 404 };
+    }
+    return { detail: null, error: "no stop-level actuals for this date",
+      status: 404 };
   }
   // 保持範囲外のアーカイブ削除と、旧スロット（rankingPrev/rankingFinal）
   // の移行。旧スロットは保持範囲内ならアーカイブへ移し、2026-12-12 等
@@ -1576,6 +1831,16 @@ export class ActualsStore {
     for (const dateStr of this.listArchiveDates()) {
       if (!rankingDateRetained(dateStr, todayStr)) {
         this.deleteChunked(this.archiveKey(dateStr));
+        this.deleteDetailDay(dateStr);
+      }
+    }
+    // ランキングアーカイブと対になっていない詳細行も保持範囲で掃除する
+    const detailDates = this.sql.exec(
+      "SELECT DISTINCT substr(k, 11, 10) AS d FROM kv WHERE k LIKE 'detailDay:%'")
+      .toArray().map((r) => r.d);
+    for (const dateStr of detailDates) {
+      if (!rankingDateRetained(dateStr, todayStr)) {
+        this.deleteDetailDay(dateStr);
       }
     }
     state.lastPurgeDate = todayStr;
@@ -1597,6 +1862,20 @@ export class ActualsStore {
       // 観測が止まっていたら起こす（停止状態では起こさない）
       await this.ensureAlarm(nowUnix);
       return new Response(JSON.stringify(blob), {
+        headers: { "Content-Type": "application/json" },
+      });
+    }
+    if (url.pathname === "/ranking/detail") {
+      const nowUnix = Math.floor(Date.now() / 1000);
+      const sd = serviceDateOf(nowUnix);
+      this.purgeAndMigrateRanking(nowUnix, sd);
+      const result = this.rankingDetail(
+        url.searchParams.get("date"), url.searchParams.get("id"), nowUnix);
+      await this.ensureAlarm(nowUnix);
+      return new Response(JSON.stringify(
+        result.detail ? { detail: result.detail }
+          : { detail: null, error: result.error }), {
+        status: result.status,
         headers: { "Content-Type": "application/json" },
       });
     }
@@ -1708,11 +1987,12 @@ export class ActualsStore {
 
     const sd = serviceDateOf(nowUnix);
     let blob = this.getJson("blob", null);
-    if (!blob || blob.serviceDate !== sd) blob = emptyBlob(sd); // 運行日リセット
 
     // 遅延ランキング当日分。運行日が切り替わっていたら、前日分を
     // ここで確定アーカイブ（90日保持）してから当日分を新規に始める
     // （運行終了確認時にもアーカイブするので、どちらでも漏れない）。
+    // 便タップ詳細の元データである各停実績ブロブは、リセットする
+    // 前にアーカイブへ渡すこと（先にリセットすると詳細が消える）。
     this.purgeAndMigrateRanking(nowUnix, sd);
     let ranking = this.getJsonChunked("ranking", null);
     if (!ranking || ranking.serviceDate !== sd) {
@@ -1721,7 +2001,8 @@ export class ActualsStore {
         // （ranking.json は既に当日分へ切り替わっている可能性があるため
         // ネットワーク取得はしない）。保持範囲外（2026-12-12等）は
         // archiveRanking 側で保存せず削除する。
-        this.archiveRanking(ranking, nowUnix, sd);
+        this.archiveRanking(ranking, nowUnix, sd,
+          blob && blob.serviceDate === ranking.serviceDate ? blob : null);
       }
       if (!ranking || ranking.serviceDate < sd) {
         ranking = emptyRanking(sd);
@@ -1729,6 +2010,7 @@ export class ActualsStore {
       // ranking.serviceDate > sd（時計ずれ等）の場合は既存データを
       // 壊さないよう、そのまま保持して今回の蓄積は見送る。
     }
+    if (!blob || blob.serviceDate !== sd) blob = emptyBlob(sd); // 運行日リセット
     const rankingActive = ranking.serviceDate === sd;
     const rankingMeta = rankingActive ? await this.ensureRankingMeta(sd) : null;
     if (rankingActive && rankingMeta) collapsePendingRanking(ranking, rankingMeta, nowUnix);
@@ -1762,7 +2044,7 @@ export class ActualsStore {
       // 運行終了確認時点でランキング当日分を確定アーカイブする
       // （90日保持。切替時のアーカイブと合わせてどちらでも漏れない）。
       if (rankingActive) {
-        this.archiveRanking(ranking, nowUnix, sd);
+        this.archiveRanking(ranking, nowUnix, sd, blob);
         ranking.finalized = true;
         ranking.finalizedAt = nowUnix;
         this.putJsonChunked("ranking", ranking, { serviceDate: sd });
@@ -1790,7 +2072,7 @@ export default {
   async fetch(request, env) {
     const url = new URL(request.url);
     if (url.pathname === "/actuals" || url.pathname === "/ranking" ||
-        url.pathname === "/ping") {
+        url.pathname === "/ranking/detail" || url.pathname === "/ping") {
       return stub(env).fetch(request);
     }
     return new Response("kumamoto-board-actuals", {
@@ -1815,5 +2097,7 @@ export const __test = {
   archiveRankingState, noteRankingHealth, rankingDateRetained, addDaysStr,
   rankingDisplayRoute, refreshRankingDisplayFields, updateRankingPosition,
   rankingIncSchedSecFromMeta,
+  rankingDetailCore, rankingDetailToApi, rankingDetailArchiveRecord,
+  rankingDetailRecordToApi,
   RANKING_EARLIEST_DATE, RANKING_RETENTION_DAYS,
 };
