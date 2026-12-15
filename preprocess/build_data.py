@@ -724,15 +724,17 @@ def loop_day_type(days):
     return None
 
 
-def compute_loop_pairs(loop_trips, service_days):
+def compute_loop_pairs(loop_trips, service_days, target_date=None):
     """環状線連続運行の時刻表ペアを事前計算する（スペース版
     computeLoopTimetablePairs / loopTimetableVerdict の移植）。
     loop_trips: 当日運行の都市バスO系統便 [{id, raw, seq, service_id}]
     戻り値: (pairs {次便id: 前便id}, terminates [止便id])。
     判定停留所は便自身の停車順序の終点1つ前、照合時刻はその停留所の
     定刻発車。止=熊本駅止め確定、無印=同一系統の次の熊本駅前発車
-    （到着後60分以内、到着順にclaim）へペア。時刻表に一致しない便
-    （年末年始特別service等）は判定なしで、ブラウザ側の観測判定に残る。"""
+    （到着後60分以内、到着順にclaim）へペア。時刻表に一致しない便は
+    判定なしで、ブラウザ側の観測判定に残る。日付別データ
+    （entry["dates"]、年末年始特別ダイヤ等）がある運行日は、
+    serviceの曜日区分より日付別データを優先する。"""
     here = os.path.dirname(os.path.abspath(__file__))
     with open(os.path.join(here, "loop_timetable.json"), encoding="utf-8") as f:
         table = json.load(f)["entries"]
@@ -746,10 +748,14 @@ def compute_loop_pairs(loop_trips, service_days):
         entry = by_key.get((t["raw"], prev[0]))
         if entry is None:
             return None
-        day_type = loop_day_type(service_days.get(t["service_id"]) or [])
-        if day_type is None:
-            return None
-        day = entry["days"].get(day_type)
+        day = None
+        if target_date is not None:
+            day = (entry.get("dates") or {}).get(target_date.isoformat())
+        if day is None:
+            day_type = loop_day_type(service_days.get(t["service_id"]) or [])
+            if day_type is None:
+                return None
+            day = entry["days"].get(day_type)
         if day is None or prev[2] is None:
             return None
         tm = f"{prev[2] // 3600:02d}:{(prev[2] % 3600) // 60:02d}"
@@ -1016,7 +1022,7 @@ def main():
         print(f"{op}: trips={kept} departures={dep_count} fareKeys={len(fares)}", file=sys.stderr)
 
     # --- 環状線連続運行ペア（時刻表「止」マーク判定） ---
-    loop_pairs, loop_terminates = compute_loop_pairs(loop_trips, toshi_service_days)
+    loop_pairs, loop_terminates = compute_loop_pairs(loop_trips, toshi_service_days, target)
     stats["loop"] = {"pairs": len(loop_pairs), "terminates": len(loop_terminates),
                      "candidates": len(loop_trips)}
     print(f"loop: pairs={len(loop_pairs)} terminates={len(loop_terminates)} "
