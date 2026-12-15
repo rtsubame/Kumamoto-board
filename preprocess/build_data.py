@@ -190,6 +190,17 @@ EK_YAMABIKO_TRIPS = [
     ("13:20", "oitabus", "やまびこ号：熊本駅前 → 大分県庁正門前", "大分県庁正門前", "大野インター経由"),
     ("16:50", "oitabus", "やまびこ号：熊本駅前 → 大分県庁正門前", "大分県庁正門前", "大野インター経由"),
 ]
+# 2026-12-25復便（りんどう号・やまびこ号、九州産交バス運行）。
+# 出典: https://www.sankobus.jp/bus/rindo/jikoku/ 、
+#       https://www.sankobus.jp/bus/yamabiko/jikoku/
+# りんどう号復便（桜町BT11:10発／熊本駅前10:58発）はGTFSに無いため
+# 参考行として追加し、復便日以降のみ表示する（reference_data*.json の
+# "from": "2026-12-25" と下の駅前追加で制御）。
+# やまびこ号復便（熊本駅前10:39発／桜町BT10:50発）はGTFSに土日祝
+# サービスのみ存在し、復便前から土日祝に表示されてしまうため、
+# 復便日より前はGTFS便を抑制する。復便日以降は毎日運行のため、
+# GTFS便が無い日（平日等）だけ参考行で補い、重複表示を避ける。
+REVIVAL_DATE = datetime.date(2026, 12, 25)
 
 
 def parse_hms(s):
@@ -538,8 +549,11 @@ def is_weekend_pattern(target):
     return target.weekday() >= 5 or target.isoformat() in JP_HOLIDAYS
 
 
-def build_reference_trips(target):
-    """当日の参考行（trips形式）を生成する。(trips, caution) を返す。"""
+def build_reference_trips(target, yamabiko_gtfs_present=False):
+    """当日の参考行（trips形式）を生成する。(trips, caution) を返す。
+
+    yamabiko_gtfs_present: やまびこ号復便（熊本駅前10:39発）のGTFS便が
+    当日運行するか。復便日以降でGTFS便が無い日だけ参考行で補う。"""
     here = os.path.dirname(os.path.abspath(__file__))
     with open(os.path.join(here, "reference_data.json"), encoding="utf-8") as f:
         refdata = json.load(f)
@@ -578,6 +592,11 @@ def build_reference_trips(target):
                 continue
             if pat == "weekend" and not weekend:
                 continue
+            if trip.get("from") and target < datetime.date.fromisoformat(trip["from"]):
+                continue
+            if trip.get("fallback") == "yamabiko-revival" and (
+                    target < REVIVAL_DATE or yamabiko_gtfs_present):
+                continue
             op = trip["op"]
             if op == "sunrise":
                 op = sunrise_operator(target)
@@ -612,11 +631,13 @@ def build_reference_trips(target):
             lists = ek_stops[hinokuni_list_key]
         else:
             lists = ek_stops[{"rindou": "rindou", "kirishima": "kirishima", "nanpu": "nanpu",
-                              "sunrise": "sunrise", "oita-yamabiko": "yamabikoOita"}[id_key]]
+                              "sunrise": "sunrise", "oita-yamabiko": "yamabikoOita",
+                              "sanko-yamabiko": "yamabikoSanko"}[id_key]]
         for lst in lists:
             for i, s in enumerate(lst):
                 if s["name"] == EKIMAE_STOP_NAME and s.get("time") == time_str:
-                    fares = ek_fares.get(id_key) or {}
+                    fares = ek_fares.get(id_key) or (
+                        ek_fares.get("oita-yamabiko") if id_key == "sanko-yamabiko" else None) or {}
                     stops = []
                     for j, x in enumerate(lst):
                         o = {"n": x["name"], "t": hhmm_to_sec(x.get("time")), "b": None}
@@ -661,6 +682,14 @@ def build_reference_trips(target):
                    "西鉄天神高速バスターミナル", "nishitetsu-hinokuni", None, list_key)
     for t, op, label, headsign, badge in EK_RINDOU_TRIPS:
         add_ek(t, op, label, headsign, "rindou", badge)
+    if target >= REVIVAL_DATE:
+        # りんどう号復便（2026-12-25〜、九州産交バス運行）
+        add_ek("10:58", "sankobus", "りんどう号：熊本駅前 → 長崎駅前",
+               "長崎駅前", "rindou", None)
+        if not yamabiko_gtfs_present:
+            # やまびこ号復便はGTFS便が無い日だけ参考行で補う
+            add_ek("10:39", "sankobus", "やまびこ号：熊本駅前 → 大分県庁正門前",
+                   "大分県庁正門前", "sanko-yamabiko", None)
     for t, op, label, headsign, badge in EK_KIRISHIMA_TRIPS:
         add_ek(t, op, label, headsign, "kirishima", badge)
     for t, op, label, headsign, badge in EK_NANPU_TRIPS:
@@ -831,6 +860,7 @@ def main():
             ranking_name_index[name] = idx
             ranking_names.append(name)
         return idx
+    yamabiko_gtfs_present = False  # やまびこ号復便GTFS便（駅前10:39発）の当日有無
     loop_trips = []       # 都市バスO系統便（連続運行ペア事前計算用）
     toshi_service_days = {}  # service_id -> 曜日フラグ[月..日]
 
@@ -889,6 +919,19 @@ def main():
             if not entries:
                 continue
             entries.sort(key=lambda r: int(r["stop_sequence"]))
+            # やまびこ号復便（熊本駅前10:39発→大分県庁正門前）は
+            # 2026-12-25復便だがGTFSには土日祝サービスのみ先行存在する。
+            # 復便日より前は表示・ランキングとも抑制し、復便日以降は
+            # GTFS便の有無を記録して参考行の重複を避ける。
+            if (op == "sankobus"
+                    and route_long.get(trow["route_id"], "").startswith("特急")
+                    and "大分" in route_long.get(trow["route_id"], "")
+                    and trow.get("trip_headsign") == "大分県庁正門前"
+                    and entries[0]["stop_id"] == EKIMAE_POLE
+                    and parse_hms(entries[0].get("departure_time")) == hhmm_to_sec("10:39")):
+                if target < REVIVAL_DATE:
+                    continue
+                yamabiko_gtfs_present = True
             # --- ランキング用メタ（全便。対象停留所の有無で絞らない） ---
             # 系統表示名 r は愛称変換済み（ひのくに号・空港リムジン等。
             # スラッシュ併記は解決せず併記のまま）、系統別集計用の生コード
@@ -1029,7 +1072,7 @@ def main():
           f"candidates={len(loop_trips)}", file=sys.stderr)
 
     # --- 参考行（都市間高速バス） ---
-    ref_trips, caution = build_reference_trips(target)
+    ref_trips, caution = build_reference_trips(target, yamabiko_gtfs_present)
     all_trips.extend(ref_trips)
     # 参考行のみで使われる乗車可能なのりばが一覧から消えないようにする
     for t in ref_trips:
