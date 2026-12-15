@@ -117,6 +117,17 @@ const STALE_FEED_SEC = 180;
 const RANKING_EARLIEST_DATE = "2026-12-13";
 const RANKING_RETENTION_DAYS = 90;
 
+// kv の前方一致検索は LIKE 'prefix%' を使わないこと。k は COLLATE
+// BINARY のため SQLite が LIKE に主キー索引を使えず全表走査になり、
+// detailDay の便別行（1日約4,000行、90日保持）が増えるほど
+// rows_read が膨らむ（2026-12-15 朝、無料枠 5,000,000/日を超過し
+// 07:33〜09:00 JST に DO がブロックされた）。代わりに
+// k >= prefix AND k < prefixUpperBound(prefix) の範囲検索で索引を使う。
+function prefixUpperBound(prefix) {
+  return prefix.slice(0, -1) +
+    String.fromCharCode(prefix.charCodeAt(prefix.length - 1) + 1);
+}
+
 // ---------- 時刻ユーティリティ（JST固定・閲覧環境TZ非依存） ----------
 // 運行日: JST 04:00 で切り替わる（ボード本体と同じ）。
 function serviceDateOf(nowUnix) {
@@ -1934,7 +1945,9 @@ export class ActualsStore {
     }
     if (!chunks.length) chunks.push("");
     const write = () => {
-      this.sql.exec("DELETE FROM kv WHERE k = ? OR k LIKE ?", key, key + "#%");
+      this.sql.exec(
+        "DELETE FROM kv WHERE k = ? OR (k >= ? AND k < ?)",
+        key, key + "#", prefixUpperBound(key + "#"));
       this.sql.exec("INSERT INTO kv (k, v) VALUES (?, ?)",
         key, JSON.stringify({ __chunks: chunks.length, ...headerExtra }));
       chunks.forEach((chunk, i) => {
@@ -1959,7 +1972,8 @@ export class ActualsStore {
     if (!header) return fallback;
     if (!header.__chunks) return header; // チャンク形式でない通常の JSON
     const rows = this.sql.exec(
-      "SELECT k, v FROM kv WHERE k LIKE ? ORDER BY k", key + "#%").toArray();
+      "SELECT k, v FROM kv WHERE k >= ? AND k < ? ORDER BY k",
+      key + "#", prefixUpperBound(key + "#")).toArray();
     if (rows.length !== header.__chunks) return fallback;
     try { return JSON.parse(rows.map((r) => r.v).join("")); } catch { return fallback; }
   }
@@ -2029,7 +2043,7 @@ export class ActualsStore {
   // アーカイブ済み日付一覧（ヘッダ行のみ読む）。
   listArchiveDates() {
     const rows = this.sql.exec(
-      "SELECT k FROM kv WHERE k LIKE 'rankingDay:%'").toArray();
+      "SELECT k FROM kv WHERE k >= 'rankingDay:' AND k < 'rankingDay;'").toArray();
     const dates = [];
     for (const r of rows) {
       const m = /^rankingDay:(\d{4}-\d{2}-\d{2})$/.exec(r.k);
@@ -2038,7 +2052,9 @@ export class ActualsStore {
     return dates.sort();
   }
   deleteChunked(key) {
-    this.sql.exec("DELETE FROM kv WHERE k = ? OR k LIKE ?", key, key + "#%");
+    this.sql.exec(
+      "DELETE FROM kv WHERE k = ? OR (k >= ? AND k < ?)",
+      key, key + "#", prefixUpperBound(key + "#"));
   }
   // 確定アーカイブを保存する（保持範囲外の日は保存せず既存も消す）。
   // アーカイブ前に保持中メタで最後の補完を行う。
@@ -2075,7 +2091,8 @@ export class ActualsStore {
   detailNamesKey(dateStr) { return `detailDay:${dateStr}:__names`; }
   detailKey(dateStr, id) { return `detailDay:${dateStr}:${id}`; }
   deleteDetailDay(dateStr) {
-    this.sql.exec("DELETE FROM kv WHERE k LIKE ?", `detailDay:${dateStr}:%`);
+    this.sql.exec("DELETE FROM kv WHERE k >= ? AND k < ?",
+      `detailDay:${dateStr}:`, prefixUpperBound(`detailDay:${dateStr}:`));
   }
   // 停留所別詳細のアーカイブ。対象はランキングアーカイブに残る便
   // （メタ補完済みで実績を観測できた便）。書き込みは確定時のみで、
@@ -2176,7 +2193,8 @@ export class ActualsStore {
     }
     // ランキングアーカイブと対になっていない詳細行も保持範囲で掃除する
     const detailDates = this.sql.exec(
-      "SELECT DISTINCT substr(k, 11, 10) AS d FROM kv WHERE k LIKE 'detailDay:%'")
+      "SELECT DISTINCT substr(k, 11, 10) AS d FROM kv " +
+      "WHERE k >= 'detailDay:' AND k < 'detailDay;'")
       .toArray().map((r) => r.d);
     for (const dateStr of detailDates) {
       if (!rankingDateRetained(dateStr, todayStr)) {
