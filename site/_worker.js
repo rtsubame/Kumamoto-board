@@ -299,6 +299,28 @@ export default {
       return handleRanking(request, env, ctx);
     }
 
+
+    // 一時修復取り込み（2026-12-15 DO上限超過の欠落修復）。
+    // 取り込み完了後に actuals-worker 側と合わせて削除する。
+    if (url.pathname === "/api/repair-import-20251215") {
+      if (request.method !== "POST" || !env.ACTUALS) {
+        return new Response("Not Found", {
+          status: 404,
+          headers: { "Content-Type": "text/plain; charset=utf-8" },
+        });
+      }
+      const stub = env.ACTUALS.get(
+        env.ACTUALS.idFromName("kumamoto-board-actuals"));
+      return stub.fetch("https://actuals.local/repair-import-20251215", {
+        method: "POST",
+        headers: {
+          "Content-Type": "application/json",
+          "x-repair-token": request.headers.get("x-repair-token") || "",
+        },
+        body: await request.text(),
+      });
+    }
+
     // /api/rt だけ中継処理を行う。
     if (url.pathname === "/api/rt") {
       // 対応するのは GET のみ。それ以外は 404（worker.js と同じ扱い）。

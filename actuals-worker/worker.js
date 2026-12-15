@@ -2279,6 +2279,36 @@ export class ActualsStore {
         headers: { "Content-Type": "application/json" },
       });
     }
+        if (url.pathname === "/repair-import-20251215") {
+      if (request.method !== "POST" ||
+          request.headers.get("x-repair-token") !== REPAIR_IMPORT_TOKEN) {
+        return new Response("Not Found", { status: 404 });
+      }
+      const nowUnix = Math.floor(Date.now() / 1000);
+      const sd = serviceDateOf(nowUnix);
+      let payload = null;
+      try { payload = await request.json(); } catch { payload = null; }
+      if (!payload || payload.serviceDate !== sd) {
+        return new Response(JSON.stringify({ error: "serviceDate must be today" }),
+          { status: 400, headers: { "Content-Type": "application/json" } });
+      }
+      let blob = this.getJson("blob", null);
+      if (!blob || blob.serviceDate !== sd) blob = emptyBlob(sd);
+      let ranking = this.getJsonChunked("ranking", null);
+      if (!ranking || ranking.serviceDate !== sd) ranking = emptyRanking(sd);
+      const meta = await this.ensureRankingMeta(sd);
+      const stats = meta
+        ? repairImportTrips(ranking, blob, meta, payload, nowUnix) : null;
+      if (!stats) {
+        return new Response(JSON.stringify({ error: "import rejected" }),
+          { status: 400, headers: { "Content-Type": "application/json" } });
+      }
+      blob.generatedAt = nowUnix;
+      this.putJson("blob", blob);
+      this.putJsonChunked("ranking", ranking, { serviceDate: sd });
+      return new Response(JSON.stringify({ ok: true, stats }),
+        { headers: { "Content-Type": "application/json" } });
+    }
     if (url.pathname === "/watchdog" || url.pathname === "/ping") {
       const nowUnix = Math.floor(Date.now() / 1000);
       const state = await this.ensureAlarm(nowUnix);
@@ -2422,6 +2452,110 @@ export class ActualsStore {
   }
 }
 
+
+// ---------- 一時修復取り込み（2026-12-15 DO上限超過の欠落修復） ----------
+// スペース版から抽出した各停実績を当日分ブロブへ単調マージし、
+// 対象便のランキング entry を再計算する一時エンドポイント用。
+// 取り込み完了後にエンドポイントごと削除する前提。
+// payload: { serviceDate, trips: [{ id, veh, fin, canc, termObs, lo,
+//   stops: [[seq, "dep"|"arr", timeUnix], ...] }] }
+// 検証: 当日分のみ、便IDはメタに存在するもののみ、実績時刻は
+// 運行日範囲内。既存の実績は上書きしない（単調マージ）。
+const REPAIR_IMPORT_TOKEN = "9e21615478bcc7eff5e9d3fbde8d07de";
+function repairImportTrips(state, blob, meta, payload, nowUnix) {
+  const stats = { imported: 0, skipped: 0, stopsAdded: 0,
+    entriesCreated: 0, maxRaised: 0 };
+  if (!state || !blob || !meta || meta.serviceDate !== state.serviceDate ||
+      blob.serviceDate !== state.serviceDate || !payload ||
+      payload.serviceDate !== state.serviceDate ||
+      !Array.isArray(payload.trips) || payload.trips.length > 600) {
+    return null;
+  }
+  const dayStart = dayStartUnix(state.serviceDate);
+  const windowLo = dayStart - 3600;
+  const windowHi = dayStart + 28 * 3600;
+  const plausible = (t) => Number.isFinite(t) && t >= windowLo && t <= windowHi;
+  for (const item of payload.trips) {
+    const id = item && item.id;
+    const mt = typeof id === "string" ? meta.trips[id] : null;
+    if (!mt || !mt.s || !mt.s.length || !Array.isArray(item.stops) ||
+        item.stops.length > 200) {
+      stats.skipped++;
+      continue;
+    }
+    const originSeq = mt.s[0][0];
+    const terminusSeq = mt.s[mt.s.length - 1][0];
+    const seqSet = new Set(mt.s.map((st) => st[0]));
+    const bt = ensureTrip(blob, id);
+    for (const stop of item.stops) {
+      if (!Array.isArray(stop)) continue;
+      const [seq, kind, t] = stop;
+      if (!seqSet.has(seq) || (kind !== "dep" && kind !== "arr") ||
+          !plausible(t)) continue;
+      const src = kind === "arr" ? bt.arrivals : bt.actuals;
+      if (src[String(seq)] === undefined) {
+        src[String(seq)] = t;
+        stats.stopsAdded++;
+      }
+    }
+    if (!bt.vehLabel && typeof item.veh === "string" && item.veh) {
+      bt.vehLabel = item.veh;
+    }
+    let e = state.entries[id];
+    if (!e) {
+      e = emptyRankingEntry(id.split(":")[0]);
+      state.entries[id] = e;
+      stats.entriesCreated++;
+    }
+    normalizeRankingEntry(e);
+    const mdBefore = e.md;
+    // マージ後のブロブ実績からイベント列を作って再計算する
+    // （異常区間・巻き戻り・みなし終点の判定も通常ロジックで付く）
+    const events = [];
+    for (const st of mt.s) {
+      const seq = st[0];
+      for (const kind of ["arr", "dep"]) {
+        const src = kind === "arr" ? bt.arrivals : bt.actuals;
+        const t = src[String(seq)];
+        if (!plausible(t)) continue;
+        const sched = kind === "arr" ? st[2] : st[3];
+        events.push({ seq, kind, delaySec: t - (dayStart + sched), time: t });
+      }
+    }
+    const vehSeq = bt.vehSeq ?? (item.fin ? terminusSeq + 1 : null);
+    const termObsByEvents = events.length
+      ? processRankingEvents(e, meta, mt, events, vehSeq, nowUnix)
+      : false;
+    if (termObsByEvents || item.termObs) e.termObs = true;
+    if (item.canc) e.canc = true;
+    if (item.fin || e.termObs || e.canc) e.fin = true;
+    if (!e.veh && typeof item.veh === "string" && item.veh) e.veh = item.veh;
+    if (!e.termObs && plausible(item.lo) &&
+        (e.lo === null || item.lo > e.lo)) {
+      e.lo = item.lo;
+    }
+    if (e.eta === null && plausible(item.lo)) e.eta = item.lo;
+    if (e.fin || e.canc) clearRankingPosition(e);
+    e.run = !e.fin && !e.canc;
+    if (e.termObs) {
+      bt.terminus = true;
+      bt.terminusInferred = false;
+    } else if (e.fin) {
+      bt.terminus = true;
+      bt.terminusInferred = true;
+    }
+    if (e.fin && (bt.maxSeq === null || bt.maxSeq < terminusSeq)) {
+      bt.maxSeq = terminusSeq;
+    }
+    if (e.md !== null && (mdBefore === null || e.md > mdBefore)) {
+      stats.maxRaised++;
+    }
+    stats.imported++;
+  }
+  state.updatedAt = nowUnix;
+  return stats;
+}
+
 // ---------- Worker 本体（DO定義＋ウォッチドッグ） ----------
 function stub(env) {
   const id = env.ACTUALS.idFromName("kumamoto-board-actuals");
@@ -2432,7 +2566,8 @@ export default {
   async fetch(request, env) {
     const url = new URL(request.url);
     if (url.pathname === "/actuals" || url.pathname === "/ranking" ||
-        url.pathname === "/ranking/detail" || url.pathname === "/ping") {
+        url.pathname === "/ranking/detail" || url.pathname === "/ping" ||
+        url.pathname === "/repair-import-20251215") {
       return stub(env).fetch(request);
     }
     return new Response("kumamoto-board-actuals", {
@@ -2458,7 +2593,7 @@ export const __test = {
   rankingDisplayRoute, refreshRankingDisplayFields, updateRankingPosition,
   rankingIncSchedSecFromMeta,
   rankingDetailCore, rankingDetailToApi, rankingDetailArchiveRecord,
-  detectRollbackSeqs, repairRankingRollbacks,
+  detectRollbackSeqs, repairRankingRollbacks, repairImportTrips,
   rankingDetailRecordToApi,
   RANKING_EARLIEST_DATE, RANKING_RETENTION_DAYS,
 };
