@@ -193,6 +193,12 @@ const ACTUALS_CACHE_TTL_SECONDS = 90;
 // 当日まで、90日保持）の指定日1日分を返す。確定済み日付は不変なので
 // 日付ごとのキャッシュキーで長期キャッシュ（s-maxage=86400）し、
 // 当日分・未確定分は90秒キャッシュに留める。
+// GET /api/debug/snapshot?target=<unix秒>: デバッグモード用
+// 12時間前再現記録（対象時刻以前で最も近い15秒間隔スナップ
+// ショット、13時間保持）。記録が無い場合は snapshot=null と
+// 保持範囲（earliest/latest）を返す（近似では埋めない）。
+// GET /api/debug/data?version=<版ID>: スナップショットに紐付いた
+// data.json（前運行日分を含む保持版）。版IDで不変のため長期キャッシュ。
 // GET /api/ranking/detail?date=YYYY-MM-DD&id=<便ID>: 便タップ詳細
 // （各停留所の定刻・通過時刻・遅れ、車両番号）。確定日は日付＋便ID
 // キーで長期キャッシュ、当日分は90秒キャッシュ。
@@ -230,6 +236,30 @@ async function handleRankingDetail(request, env, ctx) {
     `${RANKING_CACHE_KEY_URL}/detail?${q}`,
     "ranking not configured", { longCacheIfFinalized: true });
 }
+async function handleDebugSnapshot(request, env, ctx) {
+  const target = new URL(request.url).searchParams.get("target");
+  if (!target || !/^\d+$/.test(target)) {
+    return new Response(JSON.stringify({ snapshot: null, error: "invalid target" }), {
+      status: 400, headers: { "Content-Type": "application/json" },
+    });
+  }
+  // 対象時刻は12時間前で記録は確定済みのため、短時間キャッシュ可
+  return handleDoJson(env, ctx, `/debug/snapshot?target=${target}`,
+    `https://rt-cache.local/api/debug/snapshot?target=${target}`,
+    "debug snapshot not configured", { ttlSeconds: 60 });
+}
+async function handleDebugData(request, env, ctx) {
+  const version = new URL(request.url).searchParams.get("version") || "";
+  if (!/^\d{4}-\d{2}-\d{2}-\d+-[0-9a-f]{12}$/.test(version)) {
+    return new Response(JSON.stringify({ error: "invalid version" }), {
+      status: 400, headers: { "Content-Type": "application/json" },
+    });
+  }
+  return handleDoJson(env, ctx,
+    `/debug/data?version=${encodeURIComponent(version)}`,
+    `https://rt-cache.local/api/debug/data?version=${encodeURIComponent(version)}`,
+    "debug data not configured", { ttlSeconds: RANKING_FINAL_CACHE_TTL_SECONDS });
+}
 async function handleDoJson(env, ctx, path, cacheKeyUrl, notConfiguredError, opts = {}) {
   if (!env.ACTUALS) {
     return new Response(JSON.stringify({ error: notConfiguredError }), {
@@ -244,7 +274,7 @@ async function handleDoJson(env, ctx, path, cacheKeyUrl, notConfiguredError, opt
   const stub = env.ACTUALS.get(env.ACTUALS.idFromName("kumamoto-board-actuals"));
   const upstream = await stub.fetch(`https://actuals.local${path}`);
   const body = await upstream.text();
-  let ttl = ACTUALS_CACHE_TTL_SECONDS;
+  let ttl = opts.ttlSeconds ?? ACTUALS_CACHE_TTL_SECONDS;
   if (opts.longCacheIfFinalized && upstream.ok) {
     try {
       const json = JSON.parse(body);
@@ -277,6 +307,26 @@ export default {
         });
       }
       return handleActuals(request, env, ctx);
+    }
+
+    if (url.pathname === "/api/debug/snapshot") {
+      if (request.method !== "GET") {
+        return new Response("Not Found", {
+          status: 404,
+          headers: { "Content-Type": "text/plain; charset=utf-8" },
+        });
+      }
+      return handleDebugSnapshot(request, env, ctx);
+    }
+
+    if (url.pathname === "/api/debug/data") {
+      if (request.method !== "GET") {
+        return new Response("Not Found", {
+          status: 404,
+          headers: { "Content-Type": "text/plain; charset=utf-8" },
+        });
+      }
+      return handleDebugData(request, env, ctx);
     }
 
     if (url.pathname === "/api/ranking/detail") {

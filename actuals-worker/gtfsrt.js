@@ -191,7 +191,8 @@ function parseRtBundle(json) {
     // tuOk/vpOk: そのフィードが取得・解読できたか。消失推定
     // （両フィードから消えた便の終点到着判定）に使う。
     const merged = { tripUpdates: new Map(), vehicles: new Map(), alerts: [],
-      tuOk: false, vpOk: false, ok: false };
+      tuOk: false, vpOk: false, ok: false,
+      tuHeaderTs: null, vpHeaderTs: null, alHeaderTs: null };
     for (const kind of ["trip_update", "vpos_update", "alrt_update"]) {
       const b64 = kinds ? kinds[kind] : null;
       if (!b64) continue;
@@ -200,8 +201,13 @@ function parseRtBundle(json) {
         for (const [k, v] of parsed.tripUpdates) merged.tripUpdates.set(k, v);
         for (const [k, v] of parsed.vehicles) merged.vehicles.set(k, v);
         merged.alerts.push(...parsed.alerts);
-        if (kind === "trip_update") merged.tuOk = true;
-        if (kind === "vpos_update") merged.vpOk = true;
+        if (kind === "trip_update") {
+          merged.tuOk = true; merged.tuHeaderTs = parsed.headerTimestamp;
+        }
+        if (kind === "vpos_update") {
+          merged.vpOk = true; merged.vpHeaderTs = parsed.headerTimestamp;
+        }
+        if (kind === "alrt_update") merged.alHeaderTs = parsed.headerTimestamp;
       } catch (e) {
         console.warn("GTFS-RT decode failed", op, kind, e);
       }

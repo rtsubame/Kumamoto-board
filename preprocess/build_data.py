@@ -71,7 +71,10 @@
   ]
 }
 
-あわせて --out と同じディレクトリへ ranking.json（遅延ランキング用の
+あわせて --out と同じディレクトリへ data-version.json（data.json の
+運行日・生成時刻・SHA-256。実績蓄積 Worker がデバッグモード用の
+12時間前再現記録に data.json の版を紐付け、前運行日分を保持する
+ための版確認用）と ranking.json（遅延ランキング用の
 全便メタ情報）も書き出す。対象停留所を通らない便も含め、その運行日に
 運行する4事業者の全便が対象（参考行は含まない）。daily.yml は site/
 ごとデプロイするため、ワークフロー変更なしで一緒に公開される。
@@ -101,6 +104,7 @@ import argparse
 import csv
 import datetime
 import gzip
+import hashlib
 import io
 import json
 import os
@@ -1132,6 +1136,23 @@ def main():
     with open(args.out, "wb") as f:
         f.write(raw)
     print(f"wrote {args.out}: {len(raw)} bytes (gzip {len(gzip.compress(raw, 9))} bytes), trips={len(all_trips)}")
+
+    # --- data.json の版情報（デバッグモードの12時間前再現用） ---
+    # 実績蓄積 Worker が1分ごとにこの小さなファイルだけを確認し、
+    # 版が変わった時だけ data.json 本体を取得して DO 内に保持する。
+    # site/ ごとデプロイされるため daily.yml の変更は不要。
+    version_obj = {
+        "serviceDate": target.isoformat(),
+        "generatedAt": generated_at,
+        "sha256": hashlib.sha256(raw).hexdigest(),
+        "bytes": len(raw),
+    }
+    version_path = os.path.join(os.path.dirname(os.path.abspath(args.out)),
+                                "data-version.json")
+    with open(version_path, "wb") as f:
+        f.write(json.dumps(version_obj, ensure_ascii=False,
+                           separators=(",", ":")).encode("utf-8"))
+    print(f"wrote {version_path}: {version_obj['sha256'][:12]}")
 
     # --- ランキング用メタ（--out と同じディレクトリへ ranking.json） ---
     # data.json 自体は増やさない。site/ ごとデプロイされるため

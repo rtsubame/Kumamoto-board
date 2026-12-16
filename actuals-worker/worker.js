@@ -87,12 +87,36 @@
 //   2026-12-14 途中から記録開始のため、完全な各停実績は
 //   2026-12-15 運行日から。過去日への遡及はできない
 //   （各停実績が無い旨を返す）。
+//
+// デバッグモード用12時間前再現記録（2026-12-16 変更）:
+//   従来の疑似ランダム遅れ再現を廃止し、実際の表示状態を15秒間隔で
+//   コンパクト記録して13時間ローリング保持する。DOアラームを15秒化し、
+//   軽い記録ティック3回＋従来の重い1分観測1回を交互に回す。
+//   記録は表示用RT中継（/api/rt、共有キャッシュで上流取得を一本化）
+//   経由で取得したRTを、data.json の便index参照＋定刻比遅れ秒へ
+//   圧縮符号化し、観測派生状態（実績ブロブの対象便分・最後の捕捉
+//   発車予測・環状線の車両履歴）と一緒に gzip+base64 化して
+//   1スナップショット=1行（debugSnap:<unix秒>）で保存する。
+//   読み出しはスロット直接アクセス／範囲検索の LIMIT 1 のみで、
+//   全表走査はしない（rows_read 超過の再発防止）。
+//   data.json は版（運行日+生成時刻+SHA-256先頭）ごとに DO 内へ
+//   保持し、スナップショットに版を紐付けるため、前運行日の
+//   data.json でも再現できる。版確認は data-version.json を
+//   重いティック（1分）ごとに確認し、変わった時だけ本体を取得する。
+//   運行終了後のスリープ中は記録しない（記録なし時間帯はフロントが
+//   明示し、ランダムや近似では埋めない）。
 
-import { parseFeed } from "./gtfsrt.js";
+import { parseFeed, parseRtBundle } from "./gtfsrt.js";
 
 const OPERATORS = ["sankobus", "dentetsu", "kumabus", "toshibus"];
 const UPSTREAM_BASE = "https://km.bus-vision.jp/realtime";
-const OBSERVE_INTERVAL_MS = 60 * 1000; // 1分間隔
+const DEBUG_TICK_MS = 15 * 1000; // DOアラーム間隔（記録ティック）
+const HEAVY_INTERVAL_SEC = 55; // 重い1分観測をこの間隔以上空けて実行
+const DEBUG_RETENTION_SEC = 13 * 3600; // 12時間前再現用の保持（13時間）
+const DEBUG_RELAY_URL = "https://kumamoto-board.pages.dev/api/rt";
+const DEBUG_DATA_URL = "https://kumamoto-board.pages.dev/data.json";
+const DEBUG_DATA_VERSION_URL =
+  "https://kumamoto-board.pages.dev/data-version.json";
 const RESUME_HOUR_JST = 4; // 翌運行日の観測再開時刻（始発04:35の前）
 const RESUME_MINUTE_JST = 25;
 const EMPTY_CONFIRM_COUNT = 5; // 運行中0便を何回連続で確認したら終了とみなすか
@@ -2515,6 +2539,296 @@ function feedHealthOf(feeds, nowUnix) {
   return { checkedAt: nowUnix, stale, headerTs };
 }
 
+// ---------- デバッグモード用12時間前再現記録 ----------
+// スナップショット payload（gzip+base64化して1行に保存する中身）:
+// {
+//   v: 1, t: 記録時刻unix秒, serviceDate, dataVersion, rtGeneratedAt,
+//   rt: { <op>: [tuOk, vpOk, tuHeaderTs, vpHeaderTs,
+//                 trips, vehicles, alerts] },
+//     trips:    [[便index|生trip_id, 運休0/1,
+//                 [[seq, 到着値, 発車値, flags], ...]], ...]
+//               到着値/発車値は原則「定刻比の遅れ秒」（絶対時刻が
+//               来た場合は定刻との差へ換算。表示側は時刻優先で
+//               同じ結果になる）。定刻が分からない seq は絶対時刻
+//               そのものを入れ flags に印を付ける
+//               （flags: 1=通過, 2=到着が絶対時刻, 4=発車が絶対時刻）
+//     vehicles: [[便index|生trip_id, current_stop_sequence,
+//                 current_status, 車両番号, stop_id], ...]
+//     alerts:   [[見出し, 本文], ...]
+//   obs: [[便index, 実績遅れ秒配列, 到着差分配列|null, 終点flag,
+//          終点到着予測の記録時刻比差秒|null, vehSeq, vehStatusCode,
+//          車両番号, 最後の捕捉発車予測 [[seq, 記録時刻比差秒], ...]|null],
+//         ...]
+//     実績遅れ秒配列は data.json の seq 列に整列した発車実績の
+//     定刻比遅れ秒（未観測は null、末尾の null は切り捨て）。
+//     到着差分は到着実績が発車実績と違う停留所だけ入れる
+//     （このフィードでは通常同値のため大半は null で済む）。
+//     終点flag: 0=未到着, 1=直接観測, 2=消失推定。
+//     vehStatusCode: 0=null, 1=STOPPED_AT, 2=INCOMING_AT,
+//     3=IN_TRANSIT_TO。
+//   vehHistory: { 車両番号: [生trip_id, 観測時刻unix秒] }
+//     環状線の観測リンク判定用。記録時点のRTで更新する前の値を
+//     入れる（フロントが通常表示と同じ順序で判定できるように）。
+// }
+// 便indexは紐付けた data.json 版の trips 配列の添字。data.json に
+// 無い便（対象停留所を通らない便）は表示に使わないため記録しない
+// （車両履歴の更新判定も data.json 内の便だけが対象で、フロントの
+// 通常表示と同じ）。
+const DEBUG_TARGET_PARENTS = new Set(["100002", "100339"]);
+const DEBUG_O_LOOP_RAW = new Set(["O1-0", "O2-0", "O3-0", "O4-0"]);
+
+function debugSnapKey(t) {
+  return "debugSnap:" + String(Math.floor(t)).padStart(10, "0");
+}
+function debugDataVersionId(serviceDate, generatedAt, sha256) {
+  return `${serviceDate}-${generatedAt}-${String(sha256).slice(0, 12)}`;
+}
+
+// data.json から記録・符号化に必要な索引を作る。
+function buildDebugDataIndex(data) {
+  const tripById = new Map();
+  (data.trips || []).forEach((trip, index) => {
+    if (!trip || !trip.id || tripById.has(trip.id)) return;
+    const seqPos = new Map();
+    const depSecBySeq = new Map();
+    const arrSecBySeq = new Map();
+    (trip.seq || []).forEach((e, i) => {
+      if (!seqPos.has(e[1])) seqPos.set(e[1], i);
+      depSecBySeq.set(e[1], e[2]);
+      const arr = trip.arr && trip.arr[String(e[1])] !== undefined
+        ? trip.arr[String(e[1])] : e[2];
+      arrSecBySeq.set(e[1], arr);
+    });
+    const np = new Set(trip.np || []);
+    const targetBoarding = [];
+    (trip.seq || []).forEach((e, i) => {
+      if (i >= trip.seq.length - 1) return;
+      if (!DEBUG_TARGET_PARENTS.has(String(e[0]).split("_")[0])) return;
+      if (np.has(e[1])) return;
+      targetBoarding.push({ seq: e[1], depSec: e[2] });
+    });
+    tripById.set(trip.id, {
+      trip, index, seqPos, depSecBySeq, arrSecBySeq, targetBoarding,
+      originSec: trip.origin,
+    });
+  });
+  return { data, tripById };
+}
+
+// 最後の捕捉発車予測（位置不明判定用）の更新。フロントの
+// accumulateObservations と同じ条件で、対象乗車停留所の発車予測を
+// 便ごとに保持する。predDeps: Map<便ID, Map<seq, unix秒>>
+function updateDebugPredDeps(predDeps, feeds, dataIndex, dayStart) {
+  for (const [id, info] of dataIndex.tripById) {
+    const trip = info.trip;
+    if (trip.ref || !info.targetBoarding.length) continue;
+    const rt = feeds[trip.op];
+    if (!rt || !rt.tuOk) continue;
+    const rawId = id.split(":").slice(1).join(":");
+    const tu = rt.tripUpdates.get(rawId);
+    if (!tu || tu.canceled) continue;
+    const originUnix = dayStart + info.originSec;
+    for (const tb of info.targetBoarding) {
+      const stu = tu.updates.get(tb.seq);
+      if (!stu || stu.scheduleRelationship === 1) continue;
+      const schedUnix = dayStart + tb.depSec;
+      const dep = stu.departure;
+      const pred = dep && dep.time !== null && dep.time !== undefined
+        ? dep.time
+        : dep && dep.delay !== null && dep.delay !== undefined
+          ? schedUnix + dep.delay : null;
+      if (pred === null || pred < originUnix) continue;
+      let m = predDeps.get(id);
+      if (!m) { m = new Map(); predDeps.set(id, m); }
+      m.set(tb.seq, pred);
+    }
+  }
+}
+
+// 環状線の車両履歴の更新。フロント buildBoard（熊本駅前）の
+// 履歴更新と同じ判定（O系統は記録、非O系統に現れた車両は消す、
+// 2時間超の履歴は消す）。vehHistory: {車両番号: {trip, at}}
+function updateDebugVehHistory(vehHistory, feeds, dataIndex, nowUnix) {
+  const rt = feeds.toshibus;
+  const curObs = [];
+  if (rt) {
+    for (const [rawId, vp] of rt.vehicles.entries()) {
+      if (!vp.vehicleLabel) continue;
+      const info = dataIndex.tripById.get("toshibus:" + rawId);
+      if (!info) continue;
+      curObs.push({ label: vp.vehicleLabel, rawId, trip: info.trip });
+    }
+  }
+  for (const label of Object.keys(vehHistory)) {
+    if (nowUnix - vehHistory[label].at > 2 * 3600) delete vehHistory[label];
+  }
+  for (const cur of curObs) {
+    if (DEBUG_O_LOOP_RAW.has(cur.trip.raw)) {
+      vehHistory[cur.label] = { trip: cur.rawId, at: nowUnix };
+    } else {
+      delete vehHistory[cur.label];
+    }
+  }
+  return vehHistory;
+}
+
+function encodeDebugEventValue(ev, schedUnix) {
+  // 戻り値: [値|null, 絶対時刻か]
+  if (!ev) return [null, false];
+  if (ev.time !== null && ev.time !== undefined) {
+    if (schedUnix !== null && schedUnix !== undefined) {
+      return [ev.time - schedUnix, false];
+    }
+    return [ev.time, true];
+  }
+  if (ev.delay !== null && ev.delay !== undefined) return [ev.delay, false];
+  return [null, false];
+}
+
+function encodeDebugSnapshotPayload(args) {
+  const { t, serviceDate, dataVersion, rtGeneratedAt, feeds, dataIndex,
+    blob, predDeps, vehHistory } = args;
+  const dayStart = dayStartUnix(serviceDate);
+  const rt = {};
+  for (const op of OPERATORS) {
+    const feed = feeds[op] || { tripUpdates: new Map(), vehicles: new Map(),
+      alerts: [], tuOk: false, vpOk: false, tuHeaderTs: null, vpHeaderTs: null };
+    const trips = [];
+    for (const [rawId, tu] of feed.tripUpdates) {
+      const info = dataIndex.tripById.get(`${op}:${rawId}`);
+      if (!info) continue; // 表示対象外の便は記録しない
+      const updates = [];
+      for (const [seq, stu] of tu.updates) {
+        const depSec = info.depSecBySeq.get(seq);
+        const arrSec = info.arrSecBySeq.get(seq);
+        const [arrVal, arrAbs] = encodeDebugEventValue(stu.arrival,
+          arrSec === undefined ? null : dayStart + arrSec);
+        const [depVal, depAbs] = encodeDebugEventValue(stu.departure,
+          depSec === undefined ? null : dayStart + depSec);
+        let flags = 0;
+        if (stu.scheduleRelationship === 1) flags |= 1;
+        if (arrAbs) flags |= 2;
+        if (depAbs) flags |= 4;
+        updates.push([seq, arrVal, depVal, flags]);
+      }
+      trips.push([info.index, tu.canceled ? 1 : 0, updates]);
+    }
+    const vehicles = [];
+    for (const [rawId, vp] of feed.vehicles) {
+      const info = dataIndex.tripById.get(`${op}:${rawId}`);
+      if (!info) continue;
+      vehicles.push([info.index,
+        vp.currentStopSequence ?? null, vp.currentStatus ?? null,
+        vp.vehicleLabel ?? null, vp.stopId ?? null]);
+    }
+    const alerts = (feed.alerts || []).map((a) => [a.header ?? null, a.description ?? null]);
+    rt[op] = [feed.tuOk ? 1 : 0, feed.vpOk ? 1 : 0,
+      feed.tuHeaderTs ?? null, feed.vpHeaderTs ?? null,
+      trips, vehicles, alerts];
+  }
+  // 観測派生状態: 実績ブロブ（対象便分）＋最後の捕捉発車予測
+  const obs = [];
+  const blobTrips = blob && blob.serviceDate === serviceDate && blob.trips
+    ? blob.trips : {};
+  const ids = new Set([...Object.keys(blobTrips), ...predDeps.keys()]);
+  for (const id of ids) {
+    const info = dataIndex.tripById.get(id);
+    if (!info || info.trip.ref) continue;
+    const e = blobTrips[id] || null;
+    const actuals = new Array(info.trip.seq.length).fill(null);
+    let hasActual = false;
+    if (e) {
+      for (const [seqStr, unix] of Object.entries(e.actuals || {})) {
+        const seq = Number(seqStr);
+        const pos = info.seqPos.get(seq);
+        const depSec = info.depSecBySeq.get(seq);
+        if (pos === undefined || depSec === undefined) continue;
+        actuals[pos] = unix - (dayStart + depSec);
+        hasActual = true;
+      }
+    }
+    let arrivals = null;
+    if (e) {
+      const diff = new Array(info.trip.seq.length).fill(null);
+      let hasDiff = false;
+      for (const [seqStr, unix] of Object.entries(e.arrivals || {})) {
+        const seq = Number(seqStr);
+        const pos = info.seqPos.get(seq);
+        const arrSec = info.arrSecBySeq.get(seq);
+        const depSec = info.depSecBySeq.get(seq);
+        if (pos === undefined || arrSec === undefined) continue;
+        // 発車実績と同値の到着実績は省略する（復元時に補う）
+        if (actuals[pos] !== null && depSec !== undefined &&
+            unix === dayStart + depSec + actuals[pos]) continue;
+        diff[pos] = unix - (dayStart + arrSec);
+        hasDiff = true;
+      }
+      if (hasDiff) {
+        while (diff.length && diff[diff.length - 1] === null) diff.pop();
+        arrivals = diff;
+      }
+    }
+    while (actuals.length && actuals[actuals.length - 1] === null) actuals.pop();
+    const predMap = predDeps.get(id);
+    const predList = predMap && predMap.size
+      ? [...predMap.entries()].map(([seq, unix]) => [seq, unix - t])
+      : null;
+    const terminusFlag = e && e.terminus ? (e.terminusInferred ? 2 : 1) : 0;
+    const vehStatusCode = !e || !e.vehStatus ? 0
+      : e.vehStatus === "STOPPED_AT" ? 1
+      : e.vehStatus === "INCOMING_AT" ? 2 : 3;
+    if (!hasActual && !arrivals && !terminusFlag && !predList &&
+        !(e && (e.vehSeq !== null && e.vehSeq !== undefined)) &&
+        !(e && e.vehLabel)) {
+      continue;
+    }
+    obs.push([info.index, actuals, arrivals, terminusFlag,
+      e && e.terminusEta !== null && e.terminusEta !== undefined
+        ? e.terminusEta - t : null,
+      e ? (e.vehSeq ?? null) : null, vehStatusCode,
+      e ? (e.vehLabel ?? null) : null, predList]);
+  }
+  obs.sort((a, b) => a[0] - b[0]);
+  const vehHist = {};
+  for (const [label, h] of Object.entries(vehHistory || {})) {
+    vehHist[label] = [h.trip, h.at];
+  }
+  return { v: 1, t, serviceDate, dataVersion, rtGeneratedAt, rt, obs,
+    vehHistory: vehHist };
+}
+
+// gzip+base64（1行に収めるための圧縮。CompressionStream は
+// Workers / Durable Objects / Node 22+ で利用可能）
+async function gzipToBase64(bytes) {
+  const stream = new Blob([bytes]).stream()
+    .pipeThrough(new CompressionStream("gzip"));
+  const buf = new Uint8Array(await new Response(stream).arrayBuffer());
+  let binary = "";
+  const CHUNK = 0x8000;
+  for (let i = 0; i < buf.length; i += CHUNK) {
+    binary += String.fromCharCode.apply(null, buf.subarray(i, i + CHUNK));
+  }
+  return btoa(binary);
+}
+async function gunzipBase64ToBytes(b64) {
+  const bin = atob(b64);
+  const bytes = new Uint8Array(bin.length);
+  for (let i = 0; i < bin.length; i++) bytes[i] = bin.charCodeAt(i);
+  const stream = new Blob([bytes]).stream()
+    .pipeThrough(new DecompressionStream("gzip"));
+  return new Uint8Array(await new Response(stream).arrayBuffer());
+}
+async function sha256Hex(bytes) {
+  const digest = await crypto.subtle.digest("SHA-256", bytes);
+  return [...new Uint8Array(digest)]
+    .map((b) => b.toString(16).padStart(2, "0")).join("");
+}
+
+// 次の15秒境界（壁時計基準）。処理時間で間隔が伸びないようにする。
+function nextDebugTickMs() {
+  return (Math.floor(Date.now() / DEBUG_TICK_MS) + 1) * DEBUG_TICK_MS;
+}
+
 // ---------- Durable Object 本体 ----------
 export class ActualsStore {
   constructor(ctx, env) {
@@ -2522,6 +2836,12 @@ export class ActualsStore {
     this.env = env;
     this.sql = ctx.storage.sql;
     this.rankingMeta = null; // ranking.json のメモリ保持分（運行日で照合）
+    // デバッグ再現記録のメモリ保持分（DO再起動時は最新スナップ
+    // ショットと保存済み data.json 版から復元する）
+    this.debugDataCache = null; // {versionId, serviceDate, generatedAt, index, lastCheckAt, metaSavedAt}
+    this.debugPredDeps = null; // {serviceDate, map: Map<便ID, Map<seq, unix>>}
+    this.debugVehHistory = null; // {車両番号: {trip, at}}
+    this.blobCache = null; // 実績ブロブ（重いティックで更新）
     this.sql.exec(
       "CREATE TABLE IF NOT EXISTS kv (k TEXT PRIMARY KEY, v TEXT NOT NULL)");
   }
@@ -2816,6 +3136,280 @@ export class ActualsStore {
   }
   saveState(state) { this.putJson("state", state); }
 
+  // --- デバッグモード用12時間前再現記録 ---
+  // data.json の現在の版を確保する。版確認は data-version.json
+  // （小さい）だけを重いティックごとに確認し、版が変わった時だけ
+  // 本体を取得して DO 内へ保持する（前運行日分も保持範囲内は残す）。
+  // 取得失敗時は保持中の版を使い続け、保持が無ければ保存済みの
+  // 最新版を読み戻す。それも無ければ null（そのティックは記録しない）。
+  async ensureDebugData(nowUnix) {
+    const cache = this.debugDataCache;
+    if (cache && nowUnix - cache.lastCheckAt < HEAVY_INTERVAL_SEC) return cache;
+    let versionInfo = null;
+    try {
+      const res = await fetch(`${DEBUG_DATA_VERSION_URL}?t=${nowUnix}`, {
+        cf: { cacheTtl: 0, cacheEverything: false },
+        headers: { "Cache-Control": "no-cache" },
+      });
+      if (res.ok) versionInfo = await res.json();
+    } catch (_e) { /* 版確認失敗は保持分で継続 */ }
+    if (cache && versionInfo && versionInfo.serviceDate &&
+        Number.isFinite(versionInfo.generatedAt) && versionInfo.sha256 &&
+        debugDataVersionId(versionInfo.serviceDate, versionInfo.generatedAt,
+          versionInfo.sha256) === cache.versionId) {
+      cache.lastCheckAt = nowUnix;
+      this.touchDebugDataMeta(cache, nowUnix);
+      return cache;
+    }
+    if (cache && !versionInfo &&
+        cache.serviceDate === serviceDateOf(nowUnix)) {
+      // 版ファイルが取得できない間は保持中の版を使い続ける
+      // （本体3MB超を毎分取得しない。版確認だけ次回再試行する）
+      cache.lastCheckAt = nowUnix;
+      this.touchDebugDataMeta(cache, nowUnix);
+      return cache;
+    }
+    // 版が変わった（または初回・版ファイルが無い）: 本体を取得する。
+    // 版ファイルが無い旧デプロイでも、本体の内容から版を決められる。
+    try {
+      const res = await fetch(`${DEBUG_DATA_URL}?t=${nowUnix}`, {
+        cf: { cacheTtl: 0, cacheEverything: false },
+        headers: { "Cache-Control": "no-cache" },
+      });
+      if (res.ok) {
+        const bytes = new Uint8Array(await res.arrayBuffer());
+        const sha = await sha256Hex(bytes);
+        const data = JSON.parse(new TextDecoder().decode(bytes));
+        if (data && data.serviceDate && Array.isArray(data.trips)) {
+          const versionId = debugDataVersionId(data.serviceDate,
+            data.generatedAt || 0, sha);
+          if (!cache || cache.versionId !== versionId) {
+            const existing = this.getJsonHeader(`debugData:${versionId}`);
+            if (!existing) {
+              this.putJsonChunked(`debugData:${versionId}`, {
+                serviceDate: data.serviceDate,
+                generatedAt: data.generatedAt || 0,
+                sha256: sha,
+                gz: await gzipToBase64(bytes),
+              }, { serviceDate: data.serviceDate,
+                   generatedAt: data.generatedAt || 0 });
+            }
+            this.debugDataCache = {
+              versionId, serviceDate: data.serviceDate,
+              generatedAt: data.generatedAt || 0,
+              index: buildDebugDataIndex(data),
+              lastCheckAt: nowUnix, metaSavedAt: 0,
+            };
+          } else {
+            cache.lastCheckAt = nowUnix;
+          }
+          this.touchDebugDataMeta(this.debugDataCache, nowUnix);
+          return this.debugDataCache;
+        }
+      }
+    } catch (_e) { /* 取得失敗は保持分で継続 */ }
+    if (cache) {
+      cache.lastCheckAt = nowUnix;
+      return cache;
+    }
+    // メモリ保持が無く取得も失敗: 保存済みの最新版を読み戻す
+    const restored = await this.loadLatestDebugData();
+    if (restored) {
+      restored.lastCheckAt = nowUnix;
+      this.debugDataCache = restored;
+      return restored;
+    }
+    return null;
+  }
+  touchDebugDataMeta(cache, nowUnix) {
+    if (nowUnix - (cache.metaSavedAt || 0) < 600) return;
+    cache.metaSavedAt = nowUnix;
+    this.putJson(`debugDataMeta:${cache.versionId}`, {
+      serviceDate: cache.serviceDate, generatedAt: cache.generatedAt,
+      lastSeenAt: nowUnix,
+    });
+  }
+  async loadDebugDataVersion(versionId) {
+    const stored = this.getJsonChunked(`debugData:${versionId}`, null);
+    if (!stored || !stored.gz) return null;
+    try {
+      const bytes = await gunzipBase64ToBytes(stored.gz);
+      const data = JSON.parse(new TextDecoder().decode(bytes));
+      if (!data || !Array.isArray(data.trips)) return null;
+      return { versionId, serviceDate: stored.serviceDate,
+        generatedAt: stored.generatedAt, data, bytes };
+    } catch (_e) {
+      return null;
+    }
+  }
+  async loadLatestDebugData() {
+    const rows = this.sql.exec(
+      "SELECT k, v FROM kv WHERE k >= 'debugDataMeta:' AND k < 'debugDataMeta;'")
+      .toArray();
+    let best = null;
+    for (const r of rows) {
+      try {
+        const meta = JSON.parse(r.v);
+        if (!best || (meta.lastSeenAt || 0) > (best.meta.lastSeenAt || 0)) {
+          best = { versionId: r.k.slice("debugDataMeta:".length), meta };
+        }
+      } catch (_e) { /* 壊れた行は無視 */ }
+    }
+    if (!best) return null;
+    const loaded = await this.loadDebugDataVersion(best.versionId);
+    if (!loaded) return null;
+    return { versionId: best.versionId, serviceDate: loaded.serviceDate,
+      generatedAt: loaded.generatedAt,
+      index: buildDebugDataIndex(loaded.data),
+      lastCheckAt: 0, metaSavedAt: best.meta.lastSeenAt || 0 };
+  }
+  // 保持範囲を過ぎた data.json 版を消す。スナップショットが参照する
+  // 版は lastSeenAt が記録時刻以降になるため、13時間＋1時間の猶予を
+  // 置けば参照中の版を消すことはない。現在の版は消さない。
+  purgeDebugDataVersions(nowUnix) {
+    const rows = this.sql.exec(
+      "SELECT k, v FROM kv WHERE k >= 'debugDataMeta:' AND k < 'debugDataMeta;'")
+      .toArray();
+    const currentId = this.debugDataCache ? this.debugDataCache.versionId : null;
+    for (const r of rows) {
+      const versionId = r.k.slice("debugDataMeta:".length);
+      if (versionId === currentId) continue;
+      let lastSeenAt = 0;
+      try { lastSeenAt = JSON.parse(r.v).lastSeenAt || 0; } catch (_e) { /* 消す */ }
+      if (lastSeenAt < nowUnix - DEBUG_RETENTION_SEC - 3600) {
+        this.deleteChunked(`debugData:${versionId}`);
+        this.sql.exec("DELETE FROM kv WHERE k = ?", r.k);
+      }
+    }
+  }
+  // 派生状態（最後の捕捉発車予測・車両履歴）のメモリ保持を確保する。
+  // DO再起動直後は最新スナップショットから復元する（1行だけ読む）。
+  async ensureDebugDerived(serviceDate, dataCache) {
+    if (!this.debugPredDeps || this.debugPredDeps.serviceDate !== serviceDate) {
+      const keepHistory = this.debugVehHistory;
+      this.debugPredDeps = { serviceDate, map: new Map() };
+      this.debugVehHistory = keepHistory || {};
+      // 最新スナップショットから復元を試みる
+      const rows = this.sql.exec(
+        "SELECT k, v FROM kv WHERE k >= 'debugSnap:' AND k < 'debugSnap;' " +
+        "ORDER BY k DESC LIMIT 1").toArray();
+      if (rows.length) {
+        try {
+          const envelope = JSON.parse(rows[0].v);
+          const payload = JSON.parse(new TextDecoder().decode(
+            await gunzipBase64ToBytes(envelope.gz)));
+          if (payload.vehHistory) {
+            for (const [label, h] of Object.entries(payload.vehHistory)) {
+              if (!this.debugVehHistory[label]) {
+                this.debugVehHistory[label] = { trip: h[0], at: h[1] };
+              }
+            }
+          }
+          if (payload.serviceDate === serviceDate &&
+              payload.dataVersion === dataCache.versionId) {
+            for (const entry of payload.obs || []) {
+              const predList = entry[8];
+              if (!predList || !predList.length) continue;
+              const trip = dataCache.index.data.trips[entry[0]];
+              if (!trip) continue;
+              const m = new Map();
+              for (const [seq, delta] of predList) m.set(seq, payload.t + delta);
+              this.debugPredDeps.map.set(trip.id, m);
+            }
+          }
+        } catch (_e) { /* 復元失敗時は空から始める */ }
+      }
+    }
+    if (!this.debugVehHistory) this.debugVehHistory = {};
+    return { predDeps: this.debugPredDeps.map,
+      vehHistory: this.debugVehHistory };
+  }
+  // 表示用RT中継（/api/rt、共有キャッシュ）経由で現在の表示状態を
+  // 取得し、1スナップショット=1行で記録する。取得失敗・全事業者
+  // 取得失敗の回は記録せず、記録の欠落として残す（近似で埋めない）。
+  async recordDebugSnapshot(nowUnix, blob) {
+    const dataCache = await this.ensureDebugData(nowUnix);
+    if (!dataCache) {
+      console.warn("debug snapshot skipped: data.json version unavailable");
+      return false;
+    }
+    let relay = null;
+    try {
+      const res = await fetch(DEBUG_RELAY_URL);
+      if (!res.ok) throw new Error("relay " + res.status);
+      relay = await res.json();
+    } catch (e) {
+      console.warn("debug snapshot skipped: relay fetch failed", String(e));
+      return false;
+    }
+    const feeds = parseRtBundle(relay);
+    const anyOk = OPERATORS.some((op) => feeds[op] &&
+      (feeds[op].tuOk || feeds[op].vpOk));
+    if (!anyOk) {
+      console.warn("debug snapshot skipped: all feeds unavailable");
+      return false;
+    }
+    const serviceDate = serviceDateOf(nowUnix);
+    const derived = await this.ensureDebugDerived(serviceDate, dataCache);
+    const dayStart = dayStartUnix(serviceDate);
+    updateDebugPredDeps(derived.predDeps, feeds, dataCache.index, dayStart);
+    // 車両履歴は更新前の値を記録する（フロントの判定順序に合わせる）
+    const vehHistoryBefore = JSON.parse(JSON.stringify(derived.vehHistory));
+    const payload = encodeDebugSnapshotPayload({
+      t: nowUnix, serviceDate, dataVersion: dataCache.versionId,
+      rtGeneratedAt: relay.generatedAt ?? null,
+      feeds, dataIndex: dataCache.index,
+      blob: blob || this.blobCache,
+      predDeps: derived.predDeps, vehHistory: vehHistoryBefore,
+    });
+    updateDebugVehHistory(derived.vehHistory, feeds, dataCache.index, nowUnix);
+    const gz = await gzipToBase64(
+      new TextEncoder().encode(JSON.stringify(payload)));
+    this.putJson(debugSnapKey(nowUnix), {
+      v: 1, t: nowUnix, serviceDate, dataVersion: dataCache.versionId,
+      rtGeneratedAt: payload.rtGeneratedAt, gz,
+    });
+    // 13時間ローリング保持（範囲削除のみ。全表走査はしない）
+    this.sql.exec("DELETE FROM kv WHERE k >= 'debugSnap:' AND k < ?",
+      debugSnapKey(nowUnix - DEBUG_RETENTION_SEC));
+    return true;
+  }
+  // 対象時刻以前で最も近い記録を返す（スロット範囲検索 LIMIT 1）。
+  // 保持範囲（13時間）より古い記録は返さない。
+  async debugSnapshotForTarget(target, nowUnix) {
+    const earliestRow = this.sql.exec(
+      "SELECT k FROM kv WHERE k >= ? AND k < 'debugSnap;' " +
+      "ORDER BY k ASC LIMIT 1",
+      debugSnapKey(nowUnix - DEBUG_RETENTION_SEC)).toArray();
+    const latestRow = this.sql.exec(
+      "SELECT k FROM kv WHERE k >= 'debugSnap:' AND k < 'debugSnap;' " +
+      "ORDER BY k DESC LIMIT 1").toArray();
+    const keyTime = (rows) => rows.length
+      ? Number(rows[0].k.slice("debugSnap:".length)) : null;
+    const meta = { target, earliest: keyTime(earliestRow),
+      latest: keyTime(latestRow), retentionSec: DEBUG_RETENTION_SEC };
+    if (!Number.isFinite(target) || target > nowUnix) {
+      return { snapshot: null, error: "invalid target", status: 400, ...meta };
+    }
+    const rows = this.sql.exec(
+      "SELECT k, v FROM kv WHERE k >= ? AND k <= ? ORDER BY k DESC LIMIT 1",
+      debugSnapKey(nowUnix - DEBUG_RETENTION_SEC), debugSnapKey(target))
+      .toArray();
+    if (!rows.length) return { snapshot: null, status: 200, ...meta };
+    try {
+      const envelope = JSON.parse(rows[0].v);
+      const payload = JSON.parse(new TextDecoder().decode(
+        await gunzipBase64ToBytes(envelope.gz)));
+      return { snapshot: { t: envelope.t, serviceDate: envelope.serviceDate,
+        dataVersion: envelope.dataVersion,
+        rtGeneratedAt: envelope.rtGeneratedAt, payload },
+        status: 200, ...meta };
+    } catch (_e) {
+      return { snapshot: null, error: "snapshot decode failed",
+        status: 500, ...meta };
+    }
+  }
+
   async fetch(request) {
     const url = new URL(request.url);
     if (url.pathname === "/actuals") {
@@ -2885,6 +3479,36 @@ export class ActualsStore {
         headers: { "Content-Type": "application/json" },
       });
     }
+    if (url.pathname === "/debug/snapshot") {
+      const nowUnix = Math.floor(Date.now() / 1000);
+      const target = Number(url.searchParams.get("target"));
+      const result = await this.debugSnapshotForTarget(target, nowUnix);
+      await this.ensureAlarm(nowUnix);
+      const { status, ...body } = result;
+      return new Response(JSON.stringify(body), {
+        status: status || 200,
+        headers: { "Content-Type": "application/json" },
+      });
+    }
+    if (url.pathname === "/debug/data") {
+      const nowUnix = Math.floor(Date.now() / 1000);
+      const version = url.searchParams.get("version") || "";
+      if (!/^\d{4}-\d{2}-\d{2}-\d+-[0-9a-f]{12}$/.test(version)) {
+        return new Response(JSON.stringify({ error: "invalid version" }), {
+          status: 400, headers: { "Content-Type": "application/json" },
+        });
+      }
+      const loaded = await this.loadDebugDataVersion(version);
+      await this.ensureAlarm(nowUnix);
+      if (!loaded) {
+        return new Response(JSON.stringify({ error: "data version not retained" }), {
+          status: 404, headers: { "Content-Type": "application/json" },
+        });
+      }
+      return new Response(loaded.bytes, {
+        headers: { "Content-Type": "application/json" },
+      });
+    }
     if (url.pathname === "/watchdog" || url.pathname === "/ping") {
       const nowUnix = Math.floor(Date.now() / 1000);
       const state = await this.ensureAlarm(nowUnix);
@@ -2949,6 +3573,23 @@ export class ActualsStore {
       return;
     }
 
+    // アラームは15秒間隔。重い1分観測（実績・ランキング蓄積）は
+    // HEAVY_INTERVAL_SEC 以上空いた時だけ行い、それ以外のティックは
+    // デバッグ再現用の軽い記録だけを行う（軽3回＋重1回の交互）。
+    const heavy = !state.lastHeavyAt ||
+      nowUnix - state.lastHeavyAt >= HEAVY_INTERVAL_SEC;
+    if (!heavy) {
+      try {
+        if (!this.blobCache) this.blobCache = this.getJson("blob", null);
+        await this.recordDebugSnapshot(nowUnix, this.blobCache);
+      } catch (e) {
+        console.warn("debug snapshot record failed", String(e));
+      }
+      await this.ctx.storage.setAlarm(nextDebugTickMs());
+      return;
+    }
+    state.lastHeavyAt = nowUnix;
+
     const sd = serviceDateOf(nowUnix);
     let blob = this.getJson("blob", null);
 
@@ -2989,6 +3630,7 @@ export class ActualsStore {
     const obs = accumulate(blob, feeds, nowUnix);
     blob.feedHealth = feedHealth;
     this.putJson("blob", blob);
+    this.blobCache = blob;
     if (rankingActive) {
       if (ranking.finalized) { ranking.finalized = false; ranking.finalizedAt = null; }
       noteRankingHealth(ranking, feedHealth, nowUnix);
@@ -3000,6 +3642,15 @@ export class ActualsStore {
         repairRankingIncTies(ranking, rankingMeta, blob, nowUnix);
       }
       this.putJsonChunked("ranking", ranking, { serviceDate: sd });
+    }
+
+    // デバッグ再現記録（重いティック分）。実績・ランキング蓄積とは
+    // 独立に失敗してもよい（記録の欠落として残るだけ）。
+    try {
+      await this.recordDebugSnapshot(nowUnix, blob);
+      this.purgeDebugDataVersions(nowUnix);
+    } catch (e) {
+      console.warn("debug snapshot record failed", String(e));
     }
 
     if (obs.lastEta !== null &&
@@ -3028,7 +3679,7 @@ export class ActualsStore {
       return;
     }
     this.saveState(state);
-    await this.ctx.storage.setAlarm(Date.now() + OBSERVE_INTERVAL_MS);
+    await this.ctx.storage.setAlarm(nextDebugTickMs());
   }
 }
 
@@ -3043,7 +3694,9 @@ export default {
   async fetch(request, env) {
     const url = new URL(request.url);
     if (url.pathname === "/actuals" || url.pathname === "/ranking" ||
-        url.pathname === "/ranking/detail" || url.pathname === "/ping") {
+        url.pathname === "/ranking/detail" || url.pathname === "/ping" ||
+        url.pathname === "/debug/snapshot" ||
+        url.pathname === "/debug/data") {
       return stub(env).fetch(request);
     }
     return new Response("kumamoto-board-actuals", {
@@ -3073,5 +3726,9 @@ export const __test = {
   repairRankingIncTies, mergeIncCandidates, normalizeIncSegs,
   anomalyExclusionEnd, inAnomalyExclusion, anomalyLastCounted,
   rankingDetailRecordToApi, detailIncFromStops,
+  buildDebugDataIndex, updateDebugPredDeps, updateDebugVehHistory,
+  encodeDebugSnapshotPayload, debugSnapKey, debugDataVersionId,
+  gzipToBase64, gunzipBase64ToBytes,
+  DEBUG_RETENTION_SEC, DEBUG_TICK_MS,
   RANKING_EARLIEST_DATE, RANKING_RETENTION_DAYS,
 };

@@ -1,3 +1,4 @@
 preprocess/.cache/
 site/data.json
 __pycache__/
+site/data-version.json

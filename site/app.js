@@ -26,8 +26,7 @@ const FEATURED_SOON_MS = 5 * 60 * 1000;
 const SUMMARY_SOON_SEC = 5 * 60;
 const TRANSFER_MIN_LEAD_SEC = 10 * 60;
 const UNKNOWN_GRACE_SEC = 2 * 60;
-const DEBUG_REPLAY_SEC = 12 * 60 * 60;
-const DEBUG_PREDICTION_HORIZON_SEC = 60 * 60;
+const DEBUG_REPLAY_SEC = 12 * 60 * 60; // デバッグモードは12時間前の記録を再現
 const TARGET_STOP_IDS = new Set(["100002", "100339"]);
 const ABS_TIME_TOLERANCE_SEC = 6 * 60 * 60;
 
@@ -310,24 +309,6 @@ function positionFor(origin, vehicle, stopIndex, furthest) {
   return vehicle.status === "STOPPED_AT" ? behind + "停前に停車中" : behind + "停前を発車";
 }
 
-// デバッグモードの固定疑似ランダム遅れ（スペース版 debugDelayMinutes）。
-// 便+乗車停留所のFNV-1aハッシュで決まるため、更新のたびに変わらない。
-function debugDelayMinutes(tripId, stopId) {
-  let h = 2166136261 >>> 0;
-  const key = tripId + "|" + stopId;
-  for (let i = 0; i < key.length; i++) {
-    h ^= key.charCodeAt(i);
-    h = Math.imul(h, 16777619) >>> 0;
-  }
-  const band = h % 100;
-  const v = (h >>> 7) % 100;
-  if (band < 40) return 0;
-  if (band < 65) return 1 + (v % 2);
-  if (band < 85) return 3 + (v % 2);
-  if (band < 95) return 5 + (v % 5);
-  return 10 + (v % 6);
-}
-
 // 発車済み便の進捗「○停先」/「終点到着」。
 // 車両位置・実績・終点到着記録のうち最も進んだ位置から作る
 // （車両が乗車停留所より手前でも、先の実績があればそちらを採用）。
@@ -365,9 +346,9 @@ function buildDepartures(data, parent) {
 }
 
 // 1発車エントリにRTを合体して表示用オブジェクトにする。
-// ctx: {data, rtByOp, dayStart, nowUnix, obs, debug}
-// obs は端末内観測ストア（accumulateObservations）。debug 時は
-// 実RTの代わりに固定疑似ランダム遅れで12時間前を再現する。
+// ctx: {data, rtByOp, dayStart, nowUnix, obs}
+// obs は端末内観測ストア（accumulateObservations）。デバッグモード
+// でも通常経路のまま、12時間前の記録（data/RT/obs）を入力に渡す。
 function enrichDeparture(dep, ctx) {
   const trip = dep.trip;
   const dayStart = ctx.dayStart;
@@ -401,27 +382,6 @@ function enrichDeparture(dep, ctx) {
   const obs = ctx.obs && ctx.obs.trips ? ctx.obs.trips[trip.id] : null;
   if (obs && obs.predDeps && obs.predDeps[String(dep.seq)] !== undefined) {
     base.lastPredictedUnix = obs.predDeps[String(dep.seq)];
-  }
-  if (ctx.debug) {
-    const delay = debugDelayMinutes(rawTripId(trip), dep.stopId);
-    const predUnix = schedUnix + delay * 60;
-    const hasPrediction = predUnix <= nowUnix + DEBUG_PREDICTION_HORIZON_SEC;
-    const started = base.originUnix + delay * 60 <= nowUnix;
-    const simDeparted = base.originStop
-      ? nextMinuteBoundary(predUnix) <= nowUnix
-      : predUnix < nowUnix;
-    return {
-      ...base,
-      predictedUnix: predUnix,
-      delayMinutes: hasPrediction ? delay : null,
-      measured: started && (!base.originStop || simDeparted) ? delay : null,
-      realtime: hasPrediction, cancelled: false, skipped: false,
-      origin: dep.isOrigin, position: null, vehicleLabel: null,
-      vehicleIndex: null, vehicleStatus: null,
-      lastPredictedUnix: null,
-      actualUnix: simDeparted && hasPrediction ? predUnix : null,
-      departed: simDeparted,
-    };
   }
   const rt = rtOf(ctx.rtByOp, trip.op);
   const rawId = rawTripId(trip);
@@ -709,6 +669,115 @@ function mergeServerActuals(obs, server, data) {
   return changed;
 }
 
+
+// --- デバッグモード用12時間前再現記録の復号 ---
+// 蓄積側（actuals-worker）が15秒間隔で記録したスナップショット
+// payload（形式は actuals-worker/worker.js の
+// encodeDebugSnapshotPayload 参照）を、通常表示と同じ入力
+// （rtByOp / serverActuals / predDeps / vehHistory）へ復元する。
+// data はスナップショットに紐付いた版の data.json（前運行日分を
+// 含む）。便indexはその data.trips の添字として解決する。
+function decodeDebugSnapshotPayload(payload, data) {
+  const t = payload.t;
+  const dayStart = dayStartUnix(payload.serviceDate);
+  const trips = data.trips || [];
+  const rtByOp = {};
+  for (const [op, enc] of Object.entries(payload.rt || {})) {
+    const [tuOk, vpOk, tuHeaderTs, vpHeaderTs, encTrips, encVehicles,
+      encAlerts] = enc;
+    const tripUpdates = new Map();
+    for (const [tripIndex, canceled, encUpdates] of encTrips || []) {
+      const trip = trips[tripIndex];
+      if (!trip) continue;
+      const updates = new Map();
+      for (const [seq, arrVal, depVal, flags] of encUpdates || []) {
+        const ev = (val, abs) => val === null || val === undefined
+          ? null
+          : abs ? { delay: null, time: val } : { delay: val, time: null };
+        updates.set(seq, {
+          stopId: null,
+          arrival: ev(arrVal, flags & 2),
+          departure: ev(depVal, flags & 4),
+          scheduleRelationship: flags & 1 ? 1 : 0,
+        });
+      }
+      tripUpdates.set(rawTripId(trip), {
+        trip: {}, updates, canceled: !!canceled,
+      });
+    }
+    const vehicles = new Map();
+    for (const [tripIndex, seq, status, label, stopId] of encVehicles || []) {
+      const trip = trips[tripIndex];
+      if (!trip) continue;
+      vehicles.set(rawTripId(trip), {
+        trip: {}, currentStopSequence: seq ?? null,
+        stopId: stopId ?? null, currentStatus: status ?? null,
+        vehicleLabel: label ?? null,
+      });
+    }
+    rtByOp[op] = {
+      tripUpdates, vehicles,
+      alerts: (encAlerts || []).map(([header, description]) =>
+        ({ header, description })),
+      tuOk: !!tuOk, vpOk: !!vpOk, ok: !!tuOk && !!vpOk,
+      tuHeaderTs: tuHeaderTs ?? null, vpHeaderTs: vpHeaderTs ?? null,
+      alHeaderTs: null,
+    };
+  }
+  const serverTrips = {};
+  const predDepsByTrip = {};
+  const vehStatusByCode = [null, "STOPPED_AT", "INCOMING_AT", "IN_TRANSIT_TO"];
+  for (const entry of payload.obs || []) {
+    const [tripIndex, actualsAligned, arrivalsDiff, terminusFlag,
+      terminusEtaDelta, vehSeq, vehStatusCode, vehLabel, predList] = entry;
+    const trip = trips[tripIndex];
+    if (!trip) continue;
+    const actuals = {};
+    const arrivals = {};
+    (actualsAligned || []).forEach((delay, i) => {
+      if (delay === null || delay === undefined) return;
+      const e = trip.seq[i];
+      if (!e) return;
+      const unix = dayStart + e[2] + delay;
+      actuals[String(e[1])] = unix;
+      // 到着差分が無い停留所は到着実績＝発車実績として補う
+      // （記録側が同値の到着実績を省略しているため）
+      arrivals[String(e[1])] = unix;
+    });
+    (arrivalsDiff || []).forEach((delay, i) => {
+      if (delay === null || delay === undefined) return;
+      const e = trip.seq[i];
+      if (!e) return;
+      arrivals[String(e[1])] = dayStart + arrivalSecAt(trip, e) + delay;
+    });
+    serverTrips[trip.id] = {
+      actuals, arrivals,
+      terminus: terminusFlag > 0,
+      terminusInferred: terminusFlag === 2,
+      terminusEta: terminusEtaDelta === null || terminusEtaDelta === undefined
+        ? null : t + terminusEtaDelta,
+      vehSeq: vehSeq ?? null,
+      vehStatus: vehStatusByCode[vehStatusCode] || null,
+      vehLabel: vehLabel ?? null,
+    };
+    if (predList && predList.length) {
+      const m = {};
+      for (const [seq, delta] of predList) m[String(seq)] = t + delta;
+      predDepsByTrip[trip.id] = m;
+    }
+  }
+  const vehHistory = {};
+  for (const [label, h] of Object.entries(payload.vehHistory || {})) {
+    vehHistory[label] = { trip: h[0], at: h[1] };
+  }
+  return {
+    rtByOp,
+    serverActuals: { serviceDate: payload.serviceDate, trips: serverTrips },
+    predDepsByTrip,
+    vehHistory,
+  };
+}
+
 function isStationParent(stopId) {
   return parentOf(stopId) === "100339";
 }
@@ -822,16 +891,15 @@ function inheritFromPrev(dep, prevTrip, rt, dayStart, nowUnix, prevVehicle) {
  * 連続運行は前処理で事前計算した時刻表ペア（data.loopPairs / loopTerminates）を
  * 正とし、別車両がRT観測されたら継承を止める。時刻表で判定できない便は
  * 端末内観測（vehHistory）へフォールバックする。
- * opts: {obs, debug}
+ * opts: {obs}
  */
 function buildBoard(data, parent, rtByOp, nowUnix, vehHistory, opts) {
   const options = opts || {};
-  const debug = !!options.debug;
   const obs = options.obs || null;
   const dayStart = dayStartUnix(data.serviceDate);
-  const obsChanged = !debug && obs
+  const obsChanged = obs
     ? accumulateObservations(data, obs, rtByOp || {}, dayStart, nowUnix) : false;
-  const ctx = { data, rtByOp: rtByOp || {}, dayStart, nowUnix, obs, debug };
+  const ctx = { data, rtByOp: rtByOp || {}, dayStart, nowUnix, obs };
   const tripById = new Map(data.trips.map((t) => [t.id, t]));
   const deps = buildDepartures(data, parent).map((d) => enrichDeparture(d, ctx));
   for (const d of deps) {
@@ -856,7 +924,7 @@ function buildBoard(data, parent, rtByOp, nowUnix, vehHistory, opts) {
     // 現在の車両観測
     const curObs = new Map(); // label -> {rawId, trip, vehicle}
     const vehicleByTripId = new Map();
-    if (!debug) {
+    {
       for (const [rawId, vp] of rt.vehicles.entries()) {
         if (!vp.vehicleLabel) continue;
         const trip = tripById.get("toshibus:" + rawId);
@@ -872,7 +940,7 @@ function buildBoard(data, parent, rtByOp, nowUnix, vehHistory, opts) {
     };
     // 観測リンク（前回観測との遷移）。時刻表判定と矛盾するものは破棄。
     const observedLinks = new Map();
-    if (!debug) {
+    {
       for (const [label, cur] of curObs.entries()) {
         if (!O_LOOP_RAW.has(cur.trip.raw) || !tripStartsAtStation(cur.trip)) continue;
         const hist = (vehHistory || {})[label];
@@ -904,7 +972,7 @@ function buildBoard(data, parent, rtByOp, nowUnix, vehHistory, opts) {
       d.continuation = true;
       d.origin = false;
       d.prevTripId = prevTrip.id;
-      if (!debug) {
+      {
         const prevVehicle = vehicleByTripId.get(prevTrip.id) || null;
         inheritFromPrev(d, prevTrip, rt, dayStart, nowUnix, prevVehicle);
         if (!d.departureConfirmed && !d.progress) {
@@ -918,7 +986,7 @@ function buildBoard(data, parent, rtByOp, nowUnix, vehHistory, opts) {
       }
     }
     // 接近ヒューリスティクス（時刻表で判定できない前便のみ）
-    if (!debug) {
+    {
       const usedDeps = new Set();
       for (const [label, cur] of curObs.entries()) {
         if (!O_LOOP_RAW.has(cur.trip.raw) || !tripEndsAtStation(cur.trip)) continue;
@@ -1142,7 +1210,7 @@ function splitIntoColumns(items, cols) {
 }
 
 // 主な行先の候補（行先ごとの到着予測つき）
-function buildFeatured(data, parent, deps, rtByOp, dayStart, nowUnix, debug) {
+function buildFeatured(data, parent, deps, rtByOp, dayStart, nowUnix) {
   const defs = FEATURED_DESTINATIONS[parent] || [];
   const byKey = new Map(defs.map((d) => [d.key, []]));
   for (const dep of deps) {
@@ -1161,11 +1229,7 @@ function buildFeatured(data, parent, deps, rtByOp, dayStart, nowUnix, debug) {
         const arrSec = arrivalSecAt(trip, e);
         if (arrSec === null || arrSec === undefined) break;
         let arrPredUnix = null;
-        if (debug) {
-          if (dep.delayMinutes !== null && dep.delayMinutes !== undefined) {
-            arrPredUnix = dayStart + arrSec + dep.delayMinutes * 60;
-          }
-        } else {
+        {
           const au = updFor(rt, rawId, e[1], dayStart + e[2]);
           if (au && au.stopSkipped) break;
           if (au && au.hasStu && !au.tripCancelled) {
@@ -1192,7 +1256,7 @@ function buildFeatured(data, parent, deps, rtByOp, dayStart, nowUnix, debug) {
 function buildTransfers(data, rtByOp, dayStart, nowUnix, opts) {
   const options = opts || {};
   const ctx = { data, rtByOp: rtByOp || {}, dayStart, nowUnix,
-    obs: options.obs || null, debug: !!options.debug };
+    obs: options.obs || null };
   const btDeps = new Map();
   for (const d of buildDepartures(data, "100002")) {
     if (d.trip.raw === "AP-1") {
@@ -1220,11 +1284,7 @@ function buildTransfers(data, rtByOp, dayStart, nowUnix, opts) {
     dep.departed = isDepartedAt(dep, nowUnix);
     const arrSec = arrivalSecAt(trip, trip.seq[apIdx]);
     let arrPredUnix = null;
-    if (ctx.debug) {
-      if (dep.delayMinutes !== null && dep.delayMinutes !== undefined) {
-        arrPredUnix = dayStart + arrSec + dep.delayMinutes * 60;
-      }
-    } else {
+    {
       const rt = rtOf(rtByOp, trip.op);
       const au = updFor(rt, rawTripId(trip), trip.seq[apIdx][1], dayStart + trip.seq[apIdx][2]);
       if (au && au.hasStu && !au.tripCancelled) {
@@ -1250,10 +1310,10 @@ function buildTransfers(data, rtByOp, dayStart, nowUnix, opts) {
 
 // --- 路線図詳細 ---
 function detailStopRows(trip, rt, dayStart, nowUnix, opts) {
-  // opts: {boardingIdx, withFares, fareMap, suppressNoDropoff, debug,
-  //        debugDelay, dep, inheritedDelayMin, suppressInheritedBeyondOrigin}
+  // opts: {boardingIdx, withFares, fareMap, suppressNoDropoff,
+  //        dep, inheritedDelayMin, suppressInheritedBeyondOrigin}
   const rawId = rawTripId(trip);
-  const vehicle = opts.debug ? null : vehicleFor(rt, rawId, trip);
+  const vehicle = vehicleFor(rt, rawId, trip);
   const nd = new Set(trip.nd || []);
   const rows = trip.seq.map((e, i) => {
     const isBoarding = i === opts.boardingIdx;
@@ -1263,9 +1323,7 @@ function detailStopRows(trip, rt, dayStart, nowUnix, opts) {
     let skipped = false;
     let inherited = false;
     let fromServerActual = false;
-    if (opts.debug) {
-      predUnix = schedUnix + (opts.debugDelay || 0) * 60;
-    } else {
+    {
       const upd = updFor(rt, rawId, e[1], dayStart + e[2]);
       skipped = !!(upd && upd.hasStu && upd.stopSkipped);
       if (upd && upd.hasStu && !upd.tripCancelled && !skipped) {
@@ -1303,13 +1361,7 @@ function detailStopRows(trip, rt, dayStart, nowUnix, opts) {
       }
     }
     let passed;
-    if (opts.debug) {
-      if (isBoarding && opts.dep && opts.dep.originStop) {
-        passed = nextMinuteBoundary(predUnix) <= nowUnix;
-      } else {
-        passed = predUnix < nowUnix;
-      }
-    } else if (vehicle && vehicle.index !== null && vehicle.index !== undefined) {
+    if (vehicle && vehicle.index !== null && vehicle.index !== undefined) {
       passed = i < vehicle.index;
     } else if (opts.boardingIdx >= 0) {
       if (i < opts.boardingIdx) passed = (predUnix ?? schedUnix) < nowUnix;
@@ -1337,13 +1389,7 @@ function detailStopRows(trip, rt, dayStart, nowUnix, opts) {
       vehicleAtStop: !!(vehicle && vehicle.status === "STOPPED_AT"),
     };
   });
-  if (opts.debug) {
-    const started = dayStart + trip.origin + (opts.debugDelay || 0) * 60 <= nowUnix;
-    if (started) {
-      const cur = rows.find((r) => !r.passed);
-      if (cur) cur.isCurrent = true;
-    }
-  } else {
+  {
     // 通過済み・現在位置も、車両位置・記録済み実績・終点到着記録の
     // うち最も進んだ位置で統一判定する（車両が実績より遅れていても
     // 実績のある停留所は通過済みにする）。
@@ -1402,7 +1448,6 @@ let DATA_STOP_NAMES = {};
 
 function buildDetail(data, dep, rtByOp, dayStart, nowUnix, opts) {
   const options = opts || {};
-  const debug = !!options.debug;
   DATA_STOP_NAMES = data.stopNames || {};
   const trip = dep.trip;
   const rt = rtOf(rtByOp, trip.op);
@@ -1448,7 +1493,7 @@ function buildDetail(data, dep, rtByOp, dayStart, nowUnix, opts) {
   // （当便に車両もTripUpdateも無い間）は周回を越えた予測を出さず起点のみ。
   let inheritedDelayMin = null;
   let suppressBeyondOrigin = false;
-  if (connectPrev && !debug && !dep.ownRealtime) {
+  if (connectPrev && !dep.ownRealtime) {
     const prevArrPred = prevArrivalPredictedUnix(prevTrip, rt, dayStart);
     if (prevArrPred !== null) {
       const prevArrSched = dayStart + arrivalSecAt(prevTrip, prevTrip.seq[prevTrip.seq.length - 1]);
@@ -1463,21 +1508,18 @@ function buildDetail(data, dep, rtByOp, dayStart, nowUnix, opts) {
   const obsTrips = options.obs && options.obs.trips ? options.obs.trips : null;
   const rows = detailStopRows(trip, rt, dayStart, nowUnix, {
     boardingIdx: dep.idx, withFares: true, fareMap, suppressNoDropoff: false,
-    debug, debugDelay: debug ? debugDelayMinutes(rawTripId(trip), dep.stopId) : 0,
     dep, inheritedDelayMin, suppressInheritedBeyondOrigin: suppressBeyondOrigin,
-    serverTrip: !debug && serverTrips ? serverTrips[trip.id] || null : null,
-    obsTrip: !debug && obsTrips ? obsTrips[trip.id] || null : null,
+    serverTrip: serverTrips ? serverTrips[trip.id] || null : null,
+    obsTrip: obsTrips ? obsTrips[trip.id] || null : null,
   });
   if (connectPrev) {
-    const prevStationPole = prevTrip.seq[prevTrip.seq.length - 1][0];
     const prevRows = detailStopRows(prevTrip, rt, dayStart, nowUnix, {
       boardingIdx: -1, withFares: false, fareMap: null, suppressNoDropoff: true,
-      debug, debugDelay: debug ? debugDelayMinutes(rawTripId(prevTrip), prevStationPole) : 0,
       dep: null, inheritedDelayMin: null, suppressInheritedBeyondOrigin: false,
-      serverTrip: !debug && serverTrips ? serverTrips[prevTrip.id] || null : null,
-      obsTrip: !debug && obsTrips ? obsTrips[prevTrip.id] || null : null,
+      serverTrip: serverTrips ? serverTrips[prevTrip.id] || null : null,
+      obsTrip: obsTrips ? obsTrips[prevTrip.id] || null : null,
     });
-    const vehOnCurrent = debug ? null : vehicleFor(rt, rawTripId(trip), trip);
+    const vehOnCurrent = vehicleFor(rt, rawTripId(trip), trip);
     const prevLast = prevRows[prevRows.length - 1];
     const prevArrPassed = prevLast.passed || prevLast.isCurrent ||
       (prevLast.predUnix !== null && prevLast.predUnix < nowUnix) || !!vehOnCurrent;
@@ -1492,7 +1534,7 @@ function buildDetail(data, dep, rtByOp, dayStart, nowUnix, opts) {
     boundary.arrivalPassed = prevArrPassed;
     base.stops = [...prevRows.slice(0, prevRows.length - 1), boundary, ...rows.slice(1)];
     base.includesPrevLoop = true;
-    if (!base.vehicleLabel && !debug) {
+    if (!base.vehicleLabel) {
       const pv = vehicleFor(rt, rawTripId(prevTrip), prevTrip);
       if (pv && pv.label) base.vehicleLabel = pv.label;
     }
@@ -1937,7 +1979,7 @@ if (typeof module !== "undefined" && module.exports) {
     measuredLabel, isHeldUnknown, isDimmedDeparture, isDepartedAt, emphasisState,
     pickSummary, pickFeatured, featuredEligible,
     measuredDelayMinutes, positionFor, compactPositionLabel,
-    compactPositionText, debugDelayMinutes, nextMinuteBoundary, splitIntoColumns,
+    compactPositionText, decodeDebugSnapshotPayload, nextMinuteBoundary, splitIntoColumns,
     furthestProgress, positionLabelFromFurthest, progressLabelFromFurthest,
     progressLabelFor, observedProgressFor,
     buildRankingView, sortRankingEntries, aggregateRanking, RANKING_PAGE_SIZE,
@@ -1995,9 +2037,128 @@ if (typeof document !== "undefined") {
       }
     } catch (e) { /* 実績なしで表示継続 */ }
   }
+  // デバッグモード（非永続・開くたびOFF）: 蓄積側が15秒間隔で
+  // 記録した実際の表示状態（13時間保持）から、現在−12時間以前で
+  // 最も近い記録を再現する。表示経路は通常モードと共通で、入力
+  // （DATA/RT/obs/vehHistory/serverActuals）だけを記録時点のものへ
+  // 差し替える。通常モードの入力は live* に退避し、戻す時に復元する。
+  // 記録が無い時間帯（記録開始前・深夜スリープ中）は近似で埋めず
+  // 明示する。遅延ランキングには適用しない。
+  let liveDATA = null;
+  let liveRT = {};
+  let liveObs = null;
+  let liveVehHistory = null;
+  let liveServerActuals = null;
+  let debugSnapshot = null; // {t, serviceDate, dataVersion, target}
+  let debugDataCache = null; // {version, data}
+  let debugStatus = "idle"; // idle|loading|ready|none|error
+  let debugMeta = null; // {target, earliest, latest}
+  let debugFetchError = false;
+  let debugLoading = false;
+  let debugFetchSeq = 0;
+  function debugTargetUnix() {
+    return Math.floor((Math.floor(Date.now() / 1000) - DEBUG_REPLAY_SEC) / 15) * 15;
+  }
+  function fmtJstDateTimeSec(unix) {
+    const parts = new Intl.DateTimeFormat("ja-JP", {
+      timeZone: "Asia/Tokyo", month: "numeric", day: "numeric",
+      hour: "2-digit", minute: "2-digit", second: "2-digit", hour12: false,
+    }).formatToParts(new Date(unix * 1000));
+    const p = {};
+    for (const part of parts) p[part.type] = part.value;
+    return `${p.month}/${p.day} ${p.hour}:${p.minute}:${p.second}`;
+  }
+  function applyDebugSnapshot(snapshot, data, target) {
+    const decoded = decodeDebugSnapshotPayload(snapshot.payload, data);
+    const debugObs = { serviceDate: snapshot.serviceDate, trips: {} };
+    mergeServerActuals(debugObs, decoded.serverActuals, data);
+    for (const [id, predDeps] of Object.entries(decoded.predDepsByTrip)) {
+      let e = debugObs.trips[id];
+      if (!e) {
+        e = { actuals: {}, arrivals: {}, vehIndex: null, vehStatus: null,
+          terminus: false, terminusInferred: false, terminusEta: null,
+          predDeps: {} };
+        debugObs.trips[id] = e;
+      }
+      e.predDeps = { ...(e.predDeps || {}), ...predDeps };
+    }
+    DATA = data;
+    RT = decoded.rtByOp;
+    obs = debugObs;
+    vehHistory = decoded.vehHistory;
+    serverActuals = decoded.serverActuals;
+    debugSnapshot = { t: snapshot.t, serviceDate: snapshot.serviceDate,
+      dataVersion: snapshot.dataVersion, target };
+    debugStatus = "ready";
+    debugFetchError = false;
+    if (currentTab.startsWith("pf") && DATA.stops[currentStop] &&
+        !DATA.stops[currentStop].platforms.includes(currentTab.slice(2))) {
+      currentTab = "summary";
+    }
+    renderStopTabs(); renderTabs(); renderLegendTerminal();
+    syncDebugUi();
+    render();
+  }
+  async function loadDebugSnapshot() {
+    if (!debugMode || debugLoading) return;
+    debugLoading = true;
+    const seq = ++debugFetchSeq;
+    const target = debugTargetUnix();
+    if (!debugSnapshot) debugStatus = "loading";
+    try {
+      const res = await fetch(`/api/debug/snapshot?target=${target}`,
+        { cache: "no-store" });
+      if (!res.ok) throw new Error("debug snapshot " + res.status);
+      const json = await res.json();
+      if (!debugMode || seq !== debugFetchSeq) return;
+      debugMeta = { target, earliest: json.earliest ?? null,
+        latest: json.latest ?? null };
+      if (json.snapshot) {
+        if (debugSnapshot && debugSnapshot.t === json.snapshot.t &&
+            debugSnapshot.dataVersion === json.snapshot.dataVersion) {
+          debugSnapshot.target = target;
+          debugStatus = "ready";
+          debugFetchError = false;
+          syncDebugUi();
+          return;
+        }
+        let data = null;
+        if (debugDataCache &&
+            debugDataCache.version === json.snapshot.dataVersion) {
+          data = debugDataCache.data;
+        } else {
+          const dres = await fetch(
+            `/api/debug/data?version=${encodeURIComponent(json.snapshot.dataVersion)}`);
+          if (!dres.ok) throw new Error("debug data " + dres.status);
+          data = await dres.json();
+          if (!debugMode || seq !== debugFetchSeq) return;
+          debugDataCache = { version: json.snapshot.dataVersion, data };
+        }
+        applyDebugSnapshot(json.snapshot, data, target);
+      } else if (debugSnapshot) {
+        // 直前の記録へのフォールバックを維持し、再現時刻を明示する
+        debugSnapshot.target = target;
+        debugStatus = "ready";
+        syncDebugUi();
+        render();
+      } else {
+        debugStatus = "none";
+        syncDebugUi();
+        render();
+      }
+    } catch (e) {
+      if (!debugMode || seq !== debugFetchSeq) return;
+      debugFetchError = true;
+      if (!debugSnapshot) debugStatus = "error";
+      syncDebugUi();
+      render();
+    } finally {
+      debugLoading = false;
+    }
+  }
   // 遅延実績ランキング（/api/ranking）。15秒ポーリングには相乗りさせず、
   // ランキング表示を開いた時と、表示中の定期更新（60秒スロットル）のみ
-  // 取得する。デバッグモードでは疑似データを出さず取得もしない。
+  // 取得する。デバッグモードはランキングには適用せず、取得もしない。
   const RANKING_URL = new URLSearchParams(location.search).get("ranking") || "/api/ranking";
   let rankingData = null; // {today, prev}（buildRankingView 済み）
   let rankingError = false;
@@ -2160,7 +2321,9 @@ if (typeof document !== "undefined") {
   function depKeyOf(d) { return d.trip.id + "|" + d.stopId + "|" + d.seq; }
   function effectiveNowUnix() {
     const now = Math.floor(Date.now() / 1000);
-    return debugMode ? now - DEBUG_REPLAY_SEC : now;
+    if (!debugMode) return now;
+    // 再現時刻は記録時刻そのもの（記録が無い間は12時間前を表示）
+    return debugSnapshot ? debugSnapshot.t : now - DEBUG_REPLAY_SEC;
   }
   function opShort(op) {
     const o = DATA && DATA.operators ? DATA.operators[op] : null;
@@ -3021,7 +3184,7 @@ if (typeof document !== "undefined") {
       `</div>`;
     if (debugMode) {
       return `<div class="rank-head"><h2>遅延ランキング</h2>${dayButtons}</div>` +
-        `<div class="empty">デバッグモードではランキングを表示しません（疑似データは出しません）。通常モードに戻すと表示されます。</div>` +
+        `<div class="empty">デバッグモードは遅延ランキングには適用しません（12時間前のランキングは表示しません）。通常モードに戻すと表示されます。</div>` +
         rankingExplainHtml(null);
     }
     const isCustom = rankingDay === "date";
@@ -3126,6 +3289,34 @@ if (typeof document !== "undefined") {
   }
   function render() {
     const nowUnix = effectiveNowUnix();
+    if (debugMode && viewMode !== "ranking" && debugStatus !== "ready") {
+      // 記録が無い・取得中・取得失敗は、近似で埋めず明示する
+      renderNowUnix = nowUnix;
+      $("clock").textContent = new Date(nowUnix * 1000).toLocaleTimeString("ja-JP",
+        { hour: "2-digit", minute: "2-digit", timeZone: "Asia/Tokyo" });
+      $("status").textContent = "デバッグモード（12時間前の記録）";
+      $("tabs-wrap").style.display = "";
+      $("alerts").style.display = "none";
+      $("stale").innerHTML = "";
+      $("caution").innerHTML = "";
+      const target = debugMeta ? debugMeta.target : debugTargetUnix();
+      let msg;
+      if (debugStatus === "none") {
+        const range = debugMeta && debugMeta.earliest !== null
+          ? `保持している記録は ${fmtJstDateTimeSec(debugMeta.earliest)} 〜 ${fmtJstDateTimeSec(debugMeta.latest)} です。`
+          : "まだ記録がありません。";
+        msg = `12時間前（${fmtJstDateTimeSec(target)}）以前の記録がありません。` +
+          `記録開始前、または深夜の運行終了後で記録していない時間帯のため、再現できません。${range}` +
+          "記録が貯まると表示できるようになります。";
+      } else if (debugStatus === "error") {
+        msg = "12時間前の記録を取得できませんでした。「更新」で再取得できます。";
+      } else {
+        msg = "12時間前の記録を読み込み中…";
+      }
+      $("content").innerHTML = `<div class="empty">${escapeHtml(msg)}</div>`;
+      lastMinute = Math.floor(nowUnix / 60);
+      return;
+    }
     if (!DATA) {
       // 時刻表JSONが無くてもランキングだけは表示できる
       renderNowUnix = nowUnix;
@@ -3142,12 +3333,17 @@ if (typeof document !== "undefined") {
       return;
     }
     renderNowUnix = nowUnix;
-    if (!obs || obs.serviceDate !== DATA.serviceDate) obs = loadObservations(DATA.serviceDate);
-    if (!debugMode && serverActuals) {
-      if (mergeServerActuals(obs, serverActuals, DATA)) saveObservations(obs);
+    if (!debugMode && (!obs || obs.serviceDate !== DATA.serviceDate)) {
+      obs = loadObservations(DATA.serviceDate);
+    }
+    if (serverActuals && obs) {
+      const merged = mergeServerActuals(obs, serverActuals, DATA);
+      if (merged && !debugMode) saveObservations(obs);
     }
     const board = buildBoard(DATA, currentStop, RT, nowUnix, vehHistory,
-      { obs, debug: debugMode });
+      { obs });
+    // デバッグ再現では記録時点の車両履歴を毎回そのまま使う
+    // （更新後の履歴で再描画すると観測リンク判定が変わってしまう）
     if (!debugMode) {
       vehHistory = board.vehHistory;
       try { localStorage.setItem("kumamoto-board-veh-history", JSON.stringify(vehHistory)); } catch (e) {}
@@ -3164,8 +3360,8 @@ if (typeof document !== "undefined") {
 
     $("clock").textContent = new Date(nowUnix * 1000).toLocaleTimeString("ja-JP",
       { hour: "2-digit", minute: "2-digit", timeZone: "Asia/Tokyo" });
-    $("status").textContent = debugMode
-      ? "デバッグモード（12時間前を再現中）"
+    $("status").textContent = debugMode && debugSnapshot
+      ? `デバッグモード（${fmtJstDateTimeSec(debugSnapshot.t)}の記録を再現中）`
       : rtFetchedAtMs
         ? `${fmtJstMonthDayTime(rtFetchedAtMs)}時点・${anyRt ? "RTあり" : "時刻表のみ"}`
         : "時刻表のみ";
@@ -3183,13 +3379,13 @@ if (typeof document !== "undefined") {
     const content = $("content");
     if (ranking) {
       if (!rankingInputFocused()) content.innerHTML = renderRanking();
-    } else if (!debugMode && isBeforeOperatingDay(DATA.serviceDate, nowUnix)) {
+    } else if (isBeforeOperatingDay(DATA.serviceDate, nowUnix)) {
       // 翌運行日分が04:00前に先行デプロイされている間は終了画面を維持。
       // 分境界の再描画で04:00に自動で通常表示へ切り替わる。
       content.innerHTML =
         `<div class="ended"><h2>本日の運行は終了しました</h2><p>本日の最終便は発車しました。発車案内は午前4時に翌日分へ切り替わります。</p></div>`;
     } else if (currentTab === "summary") {
-      const serviceEnded = !debugMode && deps.length > 0 &&
+      const serviceEnded = deps.length > 0 &&
         deps.every((d) => d.departed || d.cancelled || d.skipped);
       content.innerHTML = serviceEnded
         ? `<div class="ended"><h2>本日の運行は終了しました</h2><p>本日の最終便は発車しました。発車案内は午前4時に翌日分へ切り替わります。</p></div>`
@@ -3284,7 +3480,7 @@ if (typeof document !== "undefined") {
     }
     parts.push(columnGridHtml(sections));
 
-    const featured = buildFeatured(DATA, currentStop, deps, RT, dayStart, nowUnix, debugMode);
+    const featured = buildFeatured(DATA, currentStop, deps, RT, dayStart, nowUnix);
     let featHtml = `<div class="feat-head">主な行先への次のバス</div><div class="feat-sub">のりば 系統 行先 遅れと現在位置（交互表示） 発車 到着（定刻／予測）</div>`;
     const groups = [];
     for (const g of featured) {
@@ -3292,7 +3488,7 @@ if (typeof document !== "undefined") {
         ? g.picked.map((e) => chunkHtml(e, nowUnix, dayStart)).join("")
         : `<div class="group-end">本日分は終了しました</div>`;
       if (currentStop === "100339" && g.def.key === "kumamoto-airport") {
-        const tr = buildTransfers(DATA, RT, dayStart, nowUnix, { obs, debug: debugMode });
+        const tr = buildTransfers(DATA, RT, dayStart, nowUnix, { obs });
         for (const e of tr.picked) depCache.set(depKeyOf(e.dep), e.dep);
         if (tr.exists) {
           rowsHtml += `<div class="transfer-head">桜町バスターミナルで乗り換え（特快）</div>`;
@@ -3312,10 +3508,6 @@ if (typeof document !== "undefined") {
   }
 
   function renderAlerts() {
-    if (debugMode) {
-      $("alerts").innerHTML = `<div class="alert-none">運行情報はありません（デバッグモード）</div>`;
-      return;
-    }
     const seen = new Set();
     const alerts = [];
     for (const rt of Object.values(RT)) {
@@ -3356,9 +3548,9 @@ if (typeof document !== "undefined") {
     const nowUnix = renderNowUnix;
     const dayStart = renderDayStart || dayStartUnix(DATA.serviceDate);
     const det = buildDetail(DATA, dep, RT, dayStart, nowUnix,
-      { debug: debugMode, serverActuals, obs });
-    const fetchedTxt = debugMode
-      ? "デバッグモード（12時間前を再現）"
+      { serverActuals, obs });
+    const fetchedTxt = debugMode && debugSnapshot
+      ? `デバッグモード（${fmtJstDateTimeSec(debugSnapshot.t)}の記録）`
       : rtFetchedAtMs
         ? `${fmtJstMonthDayTime(rtFetchedAtMs)}時点の情報`
         : "";
@@ -3423,12 +3615,18 @@ if (typeof document !== "undefined") {
   async function loadData() {
     try {
       const res = await fetch(DATA_URL, { cache: "no-cache" });
-      DATA = await res.json();
-      renderStopTabs(); renderTabs(); renderLegendTerminal(); render();
+      liveDATA = await res.json();
+      if (!debugMode) {
+        DATA = liveDATA;
+        renderStopTabs(); renderTabs(); renderLegendTerminal();
+      }
+      render();
     } catch (e) {
-      $("status").textContent = "発車情報を読み込めませんでした。";
-      if (viewMode === "ranking") render();
-      else $("content").innerHTML = `<div class="empty">発車情報を読み込めませんでした。</div>`;
+      if (!debugMode) {
+        $("status").textContent = "発車情報を読み込めませんでした。";
+        if (viewMode === "ranking") render();
+        else $("content").innerHTML = `<div class="empty">発車情報を読み込めませんでした。</div>`;
+      }
     }
   }
   async function loadRt() {
@@ -3436,9 +3634,10 @@ if (typeof document !== "undefined") {
       const res = await fetch(RT_URL, { cache: "no-store" });
       if (!res.ok) throw new Error("RT " + res.status);
       const json = await res.json();
-      RT = window.GtfsRt.parseRtBundle(json);
+      liveRT = window.GtfsRt.parseRtBundle(json);
+      if (!debugMode) RT = liveRT;
       rtFetchedAtMs = Date.now();
-      anyRt = Object.values(RT).some((r) => r.tripUpdates.size > 0 || r.vehicles.size > 0);
+      anyRt = Object.values(liveRT).some((r) => r.tripUpdates.size > 0 || r.vehicles.size > 0);
     } catch (e) {
       // RT取得失敗時は時刻表のみで表示継続
     }
@@ -3449,12 +3648,60 @@ if (typeof document !== "undefined") {
     const b = $("debug-btn");
     b.textContent = debugMode ? "デバッグモード ON" : "デバッグモード OFF";
     b.className = debugMode ? "on" : "";
+    const text = $("debug-banner-text");
+    if (text) {
+      if (debugMode && debugSnapshot) {
+        const gap = debugSnapshot.target - debugSnapshot.t;
+        text.textContent =
+          `デバッグモード：${fmtJstDateTimeSec(debugSnapshot.t)} の記録を再現しています` +
+          (gap > 60
+            ? `（12時間前 ${fmtJstDateTimeSec(debugSnapshot.target)} 以前で最も近い記録です）`
+            : "（12時間前の状態です）") +
+          (debugFetchError ? "。記録の更新取得に失敗しています" : "");
+      } else if (debugMode && debugStatus === "none") {
+        text.textContent = "デバッグモード：12時間前の記録がありません";
+      } else if (debugMode && debugStatus === "error") {
+        text.textContent = "デバッグモード：12時間前の記録を取得できませんでした";
+      } else if (debugMode) {
+        text.textContent = "デバッグモード：12時間前の記録を読み込み中…";
+      }
+    }
   }
   function setDebugMode(on) {
-    debugMode = on;
-    syncDebugUi();
-    pendingAnchor = viewMode === "stop" && currentTab !== "summary";
-    render();
+    if (on === debugMode) return;
+    closeDetail();
+    if (on) {
+      // 通常モードの入力を退避してから記録入力へ差し替える
+      liveDATA = DATA; liveRT = RT; liveObs = obs;
+      liveVehHistory = vehHistory; liveServerActuals = serverActuals;
+      debugMode = true;
+      debugSnapshot = null;
+      debugStatus = "loading";
+      debugMeta = null;
+      debugFetchError = false;
+      syncDebugUi();
+      pendingAnchor = viewMode === "stop" && currentTab !== "summary";
+      render();
+      loadDebugSnapshot();
+    } else {
+      debugMode = false;
+      debugFetchSeq++;
+      debugSnapshot = null;
+      debugStatus = "idle";
+      DATA = liveDATA; RT = liveRT; obs = liveObs;
+      vehHistory = liveVehHistory || {}; serverActuals = liveServerActuals;
+      if (currentTab.startsWith("pf") && DATA && DATA.stops[currentStop] &&
+          !DATA.stops[currentStop].platforms.includes(currentTab.slice(2))) {
+        currentTab = "summary";
+      }
+      syncDebugUi();
+      renderStopTabs(); renderTabs(); renderLegendTerminal();
+      pendingAnchor = viewMode === "stop" && currentTab !== "summary";
+      render();
+      loadRt();
+      loadActuals(true);
+      if (viewMode === "ranking") loadRanking(true);
+    }
   }
 
   document.addEventListener("DOMContentLoaded", async () => {
@@ -3478,6 +3725,7 @@ if (typeof document !== "undefined") {
     };
     $("refresh").onclick = () => {
       loadRt();
+      if (debugMode) loadDebugSnapshot();
       if (viewMode === "ranking") {
         loadRanking(true);
         if (rankingDay === "date" && rankingDateStr) loadRankingDate(rankingDateStr);
@@ -3667,6 +3915,10 @@ if (typeof document !== "undefined") {
     await loadRt();
     loadActuals(true);
     setInterval(() => { if (!document.hidden) loadRt(); }, 15000);
+    // デバッグ再現は15秒ごとに次の記録へ進める
+    setInterval(() => {
+      if (!document.hidden && debugMode) loadDebugSnapshot();
+    }, 15000);
     setInterval(() => { if (!document.hidden) loadActuals(true); }, 5 * 60 * 1000);
     setInterval(() => {
       // 点滅位相（壁時計基準で全便同期。表示0.5秒/非表示0.5秒）
