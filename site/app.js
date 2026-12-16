@@ -1673,9 +1673,23 @@ function fmtRankingSchedDuration(sec) {
     : String(Math.round(min * 10) / 10);
   return `${text}分`;
 }
-function filterRankingEntries(entries, routeKey) {
-  if (!routeKey) return entries;
-  return entries.filter((e) => rankingRouteKey(e) === routeKey);
+// 系統フィルター（複数選択可、OR条件。2026-12-16 ユーザー指示）。
+// routeKeys は系統キーの配列／Set／Map、または {key} の配列。
+// 旧形式の単一キー文字列も受け付ける。
+function filterRankingEntries(entries, routeKeys) {
+  if (!routeKeys) return entries;
+  const keys = new Set();
+  const add = (v) => {
+    if (typeof v === "string" && v) keys.add(v);
+    else if (v && typeof v.key === "string" && v.key) keys.add(v.key);
+  };
+  if (typeof routeKeys === "string") add(routeKeys);
+  else if (routeKeys instanceof Map) for (const v of routeKeys.values()) add(v);
+  else if (routeKeys instanceof Set || Array.isArray(routeKeys)) {
+    for (const v of routeKeys) add(v);
+  } else add(routeKeys);
+  if (!keys.size) return entries;
+  return entries.filter((e) => keys.has(rankingRouteKey(e)));
 }
 // 同点最大の最大増加区間（早い区間順）。incSegments が無い旧形式
 // 応答では先頭区間だけを復元する。最大増加が無い・0以下の便は
@@ -1755,9 +1769,12 @@ function filterRankingRunning(entries, runningOnly) {
 // 運行会社フィルター（2026-12-16 ユーザー指示）: 運行会社で
 // 絞り込み、産交バス・熊本都市バスは営業所でも絞り込める
 // （営業所名は entry.office。GTFS trips.jp_office_id を
-// office_jp.txt で解決したもの）。選択は1件（会社全体か営業所
-// 1つ）。営業所情報が無い旧蓄積分は営業所フィルター適用時の
-// 対象にならない（会社フィルターでは対象になる）。
+// office_jp.txt で解決したもの）。会社・営業所とも複数選択可
+// （OR条件）。会社全体とその営業所の両方を選んだ場合は会社全体が
+// 対象になり（営業所選択は冗長だが破綻しない）、会社全体だけを
+// 解除すると営業所選択が残ってその営業所に絞り込まれる。
+// 営業所情報が無い旧蓄積分は営業所選択では対象にならない
+// （会社全体の選択では対象になる）。
 function rankingOperatorOptions(entries) {
   const map = new Map();
   for (const e of entries || []) {
@@ -1783,10 +1800,22 @@ function rankingOperatorOptions(entries) {
         .sort((a, b) => String(a.office).localeCompare(String(b.office), "ja")),
     }));
 }
-function filterRankingOperator(entries, filter) {
-  if (!filter || !filter.op) return entries;
-  return entries.filter((e) => (e.op || "") === filter.op &&
-    (!filter.office || e.office === filter.office));
+// filters は {op, office|null} の配列／Set／Map（旧形式の単一
+// オブジェクトも可）。いずれか1つに合えば対象（OR条件）。
+function filterRankingOperator(entries, filters) {
+  if (!filters) return entries;
+  let list;
+  if (filters instanceof Map) list = [...filters.values()];
+  else if (filters instanceof Set || Array.isArray(filters)) list = [...filters];
+  else list = [filters];
+  list = list.filter((f) => f && f.op);
+  if (!list.length) return entries;
+  return entries.filter((e) => list.some((f) =>
+    (e.op || "") === f.op && (!f.office || e.office === f.office)));
+}
+// 運行会社フィルター選択のキー（会社全体は office 空）。
+function rankingOperatorFilterKey(op, office) {
+  return (op || "") + "|" + (office || "");
 }
 function rankingHourLabel(hour) {
   return hour < 24 ? `${hour}時台` : `${hour}時台（翌${hour - 24}時台）`;
@@ -1917,7 +1946,7 @@ if (typeof module !== "undefined" && module.exports) {
     rankingIncHour, rankingIncHours, rankingIncSegments, rankingIncCount,
     rankingIncDisplaySegments, filterRankingByHours, rankingHourOptions,
     rankingHourLabel, filterRankingRunning, rankingDelayPie, RANKING_PIE_COLORS,
-    rankingOperatorOptions, filterRankingOperator,
+    rankingOperatorOptions, filterRankingOperator, rankingOperatorFilterKey,
     dayStartUnix, operatingDayStartUnix, isBeforeOperatingDay,
     fmtTime, fmtDayTime, FEATURED_DESTINATIONS,
   };
@@ -1988,8 +2017,8 @@ if (typeof document !== "undefined") {
   let rankingCustomLoading = false;
   let rankingCustomError = false;
   let rankingAvailableDates = []; // アーカイブ済み日付（/api/ranking の dates）
-  // 系統フィルター（便別一覧のみ。集計は全便のまま）
-  let rankingRouteFilter = null; // {key, label, op}
+  // 系統フィルター（便別一覧のみ。集計は全便のまま。複数選択可・OR条件）
+  let rankingRouteFilters = new Map(); // key -> {key, label, op}
   let rankingFilterOpen = false;
   let rankingFilterQuery = "";
   // 時間帯フィルター: 最大増加区間の終点時刻が選択時間帯に入る便のみ。
@@ -2001,9 +2030,9 @@ if (typeof document !== "undefined") {
   // 併用可。過去日付・確定済みの日では無効（トグルも無効化し、
   // 前日分・過去日付へ切り替えた時点で解除する）
   let rankingRunningOnly = false;
-  // 運行会社フィルター: {op, office|null} の1件選択。産交バス・
-  // 熊本都市バスは営業所でも絞り込める。他フィルターと併用可
-  let rankingOperatorFilter = null;
+  // 運行会社フィルター: {op, office|null} を複数選択可（OR条件）。
+  // 産交バス・熊本都市バスは営業所でも絞り込める。他フィルターと併用可
+  let rankingOperatorFilters = new Map(); // "op|office" -> {op, office}
   let rankingOperatorFilterOpen = false;
   // 便タップ詳細（各停留所の定刻・通過時刻・遅れ、車両番号）。
   // 開閉状態と取得済み詳細は "運行日|便ID" キーで描画外に保持し、
@@ -2770,11 +2799,11 @@ if (typeof document !== "undefined") {
     notes.push("運行中の便には、次に停車するバス停と現在の遅れ分数も表示します（現在の遅れは直近の通過済みバス停の実績に基づきます。終点に到着済みの便は運行中とはみなしません）。過去日付・確定済みの日には表示しません。");
     notes.push("便別一覧は、遅延無し（定刻・早着）の便も含め、実績を観測できた全便を最大遅れの大きい順（同点は始発時刻順）に表示します。実績が1度も取れなかった便は表示対象になりません。系統別・事業者別集計の平均最大遅れ・5分以上の遅延便率・ワーストも、定刻便を含む観測できた全便が母数です。");
     notes.push("連続する3停留所以上の通過実績時刻が同一で、その区間の定刻所要時間が合計3分以上ある区間は、車両側機器等の誤動作による実績異常区間とみなし、その区間そのものだけを最大遅れ・最大増加の計算から除外します（区間より前の実績は実際の遅延として数え、区間より後の実績も通常どおり数えます。区間の最後の停留所は、同一時刻の記録が終わって正常に戻った実績とみなして数えます。ただし異常区間が終点の直前停留所または終点まで及ぶ場合は、終点周りの実績まで影響を受けた可能性があるため最後まで除外します。最大増加は異常区間をまたぐ区間では判定しません）。異常区間が終点の直前停留所まで及んだ場合と、終点到着時刻が異常区間の同一時刻から3分以内の場合は、終点到着実績も除外します。除外後に残る実績がある便は通常どおり順位付けと集計に含め（便行に「実績異常区間を除外」バッジを付け、詳細はバッジをタップした時だけ表示します）、残る実績が無い便はランキング・集計の対象外として件数だけ注記します。なお、既に蓄積済みでフィードから消えた便は遡って再計算できないため、変更前の計算のまま残る場合があります（フィードに残っている便は次回観測で新しいルールで再計算し、当日分の蓄積済み便は各停実績から区間の最後の停留所分を補います。過去日の確定分は変更前の計算のままです）。");
-    notes.push("当日分・前日分のほか、2026年12月13日以降の過去日付を指定して表示できます（90日分保持し、それより古い分は削除します）。確定済みの日は「確定」と表示します。系統フィルターでは、選んだ系統の便だけを便別一覧に表示できます（系統別・事業者別集計は全便のままです）。運行会社フィルターでは、選んだ運行会社の便だけを表示でき、産交バスと熊本都市バスは営業所でも絞り込めます（営業所情報が記録されていない旧蓄積分は、営業所フィルター適用時の対象になりません）。");
+    notes.push("当日分・前日分のほか、2026年12月13日以降の過去日付を指定して表示できます（90日分保持し、それより古い分は削除します）。確定済みの日は「確定」と表示します。系統フィルターでは、選んだ系統（複数選択可）の便だけを便別一覧に表示できます（系統別・事業者別集計は全便のままです）。運行会社フィルターでは、選んだ運行会社（複数選択可）の便だけを表示でき、産交バスと熊本都市バスは営業所でも絞り込めます（会社・営業所とも複数選択でき、いずれかに合う便が対象です。会社全体とその営業所の両方を選んだ場合は会社全体が対象になります。営業所情報が記録されていない旧蓄積分は、営業所を選んだ場合の対象になりませんが、会社全体を選んだ場合は対象になります）。フィルターの並びは運行中・時間帯・運行会社・系統の順で、種類が違うフィルター同士は併用できます（すべてに合う便だけが対象です）。");
     notes.push("時間帯フィルターでは、最大増加区間の終点時刻（始発発車時点で最大の便は始発発車時刻。同点区間が複数ある場合はいずれかの区間の終点時刻）が、選んだ時間帯（1時間刻み、複数選択可）に入る便だけを便別一覧に表示できます。時刻の基準は定刻と実績のどちらかを選択できます。最大増加が無い便と、基準側の時刻が記録されていない便（この機能の追加前に蓄積された便の実績時刻など）は、時間帯フィルター適用時の対象になりません。");
     notes.push("運行中フィルターでは、現在運行中の便だけを便別一覧に表示できます。系統・時間帯・運行会社フィルターと併用できます。過去日付・確定済みの日には運行中の便が無いため使えません（前日分・過去日付へ切り替えると自動で解除されます）。");
     notes.push("便をタップすると、その便の全停留所の定刻・通過時刻・遅れと車両番号を表示します。通過時刻は原則として発車実績、降車専用バス停と終点は到着実績で、発／着を併記します。最大遅れ地点を強調し、最大増加区間は始点・終点を別の色で強調します（同点2ヶ所は両区間、3ヶ所以上は先頭の1ヶ所のみ強調してヶ所数を注記します）。実績異常区間内のバス停・除外した終点到着・みなし終点到着には注記を付けます。通過時刻が前停留所より早い（巻き戻っている）バス停の実績は、予測時刻が過ぎて固定されたものとみなして最大遅れ・最大増加の計算から除外し、注記を付けます（終点到着が巻き戻った便は、最後に観測した運行中の時刻を到着とみなす対象に戻します。ただしその時刻が手前の実績より早い場合はみなしません）。実績を観測できなかったバス停は定刻のみ表示し、通過時刻・遅れは空欄にします（推定で埋めません）。運行中の便は観測済みまで実績、未通過のバス停は定刻のみです（予測は表示しません）。車両番号は観測できた便だけ表示します。各停実績の記録は2026年12月14日途中から始めたため、完全な記録は2026年12月15日運行日からで、それより前の日は各停実績を表示できません。");
-    notes.push("系統別集計の手前には、最大遅れ時間の頻度を表す円グラフを表示します。区分は0〜2分（遅延なしを含み、実績が1度も取れなかった便は除きます）、3〜5分、以降は5分ずつで、末尾の割合の小さい区分は、残りの合計が2%未満になる範囲を「○分以上」としてまとめます。母数は定刻便を含む観測できた全便で、系統・時間帯・運行中・運行会社フィルター適用中はフィルター後の便が母数になります（時間帯フィルター適用時は、最大増加区間の時刻が無い便は母数に入りません）。系統別・事業者別集計はフィルターにかかわらず全便が母数です。");
+    notes.push("系統別集計の手前には、最大遅れ時間の頻度を表す円グラフを表示します。区分は0〜2分（遅延なしを含み、実績が1度も取れなかった便は除きます）、3〜5分、以降は5分ずつで、末尾の割合の小さい区分は、残りの合計が2%未満になる範囲を「○分以上」としてまとめます。母数は定刻便を含む観測できた全便で、運行中・時間帯・運行会社・系統フィルター適用中はフィルター後の便が母数になります（時間帯フィルター適用時は、最大増加区間の時刻が無い便は母数に入りません）。系統別・事業者別集計はフィルターにかかわらず全便が母数です。");
     if (view) {
       if (view.health && view.health.staleObservations > 0) {
         notes.push(`この日は運行情報フィードの更新が止まっていた可能性がある時間帯がありました（鮮度異常の観測${view.health.staleObservations.toLocaleString("ja-JP")}回、最大${view.health.maxStaleFeeds}件）。その時間帯の実績は観測できていない場合があります。`);
@@ -2798,23 +2827,23 @@ if (typeof document !== "undefined") {
         ? `<div class="rank-explain">${notes.map((n) => `<p>${escapeHtml(n)}</p>`).join("")}</div>`
         : "");
   }
-  // 系統・時間帯・運行中・運行会社フィルターはトグルを横並びにし、開いた
-  // パネルは全幅で下に出す（2026-12-13・12-14 ユーザー指示。
+  // 運行中・時間帯・運行会社・系統フィルターはこの順にトグルを横並びにし、
+  // 開いたパネルは全幅で下に出す（2026-12-13・12-14・12-16 ユーザー指示。
   // 狭幅でも崩れない）
   function rankingFilterToggleHtml() {
-    const active = rankingRouteFilter;
+    const active = rankingRouteFilters.size > 0;
     return `<button class="chip rank-filter-toggle${active ? " active" : ""}" data-rank-filter-toggle="1" type="button">系統フィルター${active ? "：適用中" : ""} ${rankingFilterOpen ? "△" : "▽"}</button>`;
   }
   function rankingFilterPanelHtml(view) {
-    const active = rankingRouteFilter;
+    const active = rankingRouteFilters.size > 0;
     if (!rankingFilterOpen) return "";
     const options = view ? view.routes : [];
     const q = rankingFilterQuery.trim().toLowerCase();
     const rows = options.map((o) => {
       const search = `${o.label} ${o.raw} ${opName(o.op)}`.toLowerCase();
       const hidden = q && !search.includes(q) ? ` style="display:none"` : "";
-      const sel = active && active.key === o.key ? " active" : "";
-      return `<button class="rank-filter-option${sel}" data-rank-route="${escapeHtml(o.key)}" data-rank-route-label="${escapeHtml(o.label)}" data-rank-route-op="${escapeHtml(o.op)}" data-search="${escapeHtml(search)}" type="button"${hidden}>` +
+      const sel = rankingRouteFilters.has(o.key) ? " active" : "";
+      return `<button class="rank-filter-option${sel}" data-rank-route="${escapeHtml(o.key)}" data-rank-route-label="${escapeHtml(o.label)}" data-rank-route-op="${escapeHtml(o.op)}" data-search="${escapeHtml(search)}" type="button" aria-pressed="${!!sel}"${hidden}>` +
         `<span class="route-chip rank-route">${escapeHtml(o.label)}</span>` +
         `<span class="rank-op-mini">${escapeHtml(opShort(o.op))}</span>` +
         `<span class="tnum">${o.count.toLocaleString("ja-JP")}件</span></button>`;
@@ -2822,8 +2851,8 @@ if (typeof document !== "undefined") {
     return `<div class="rank-filter-panel">` +
       `<input id="rank-filter-search" class="rank-filter-search" type="search" placeholder="系統名で検索（例：ひのくに号、AP-3）" value="${escapeHtml(rankingFilterQuery)}" autocomplete="off">` +
       (active
-        ? `<button class="rank-filter-option" data-rank-route-clear="1" type="button">フィルターを解除して全系統を表示</button>`
-        : "") +
+        ? `<button class="rank-filter-option" data-rank-route-clear="1" type="button">フィルターを解除して全系統を表示（現在${rankingRouteFilters.size}系統を選択中。系統は複数選択できます）</button>`
+        : `<div class="rank-count">系統は複数選択できます（選んだ系統のいずれかに合う便が対象です）。</div>`) +
       `<div class="rank-filter-list">${rows || `<div class="empty">表示できる系統がありません。</div>`}</div>` +
       `</div>`;
   }
@@ -2868,38 +2897,38 @@ if (typeof document !== "undefined") {
     const active = rankingRunningOnly && !disabled;
     return `<button class="chip rank-filter-toggle${active ? " active" : ""}" data-rank-running-toggle="1" type="button" aria-pressed="${active}"${disabled ? ` disabled title="過去日付・確定済みの日には運行中の便がありません"` : ""}>運行中のみ${active ? "：適用中" : ""}</button>`;
   }
-  // 運行会社フィルターのトグルとパネル。会社全体か、産交バス・
-  // 熊本都市バスの営業所1つを選ぶ（1件選択）。件数は定刻便含む
+  // 運行会社フィルターのトグルとパネル。会社全体・産交バスと
+  // 熊本都市バスの営業所を複数選択できる（OR条件）。件数は定刻便含む
   // 全観測便ベース。
   function rankingOperatorFilterToggleHtml() {
-    const active = rankingOperatorFilter;
+    const active = rankingOperatorFilters.size > 0;
     return `<button class="chip rank-filter-toggle${active ? " active" : ""}" data-rank-operator-toggle="1" type="button">運行会社フィルター${active ? "：適用中" : ""} ${rankingOperatorFilterOpen ? "△" : "▽"}</button>`;
   }
   function rankingOperatorFilterPanelHtml(view) {
     if (!rankingOperatorFilterOpen) return "";
-    const active = rankingOperatorFilter;
+    const active = rankingOperatorFilters.size > 0;
     const options = view ? (view.operators || []) : [];
     const rows = [];
     for (const o of options) {
-      const selCompany = active && active.op === o.op && !active.office;
-      rows.push(`<button class="rank-filter-option${selCompany ? " active" : ""}" data-rank-operator="${escapeHtml(o.op)}" type="button">` +
+      const selCompany = rankingOperatorFilters.has(rankingOperatorFilterKey(o.op, null));
+      rows.push(`<button class="rank-filter-option${selCompany ? " active" : ""}" data-rank-operator="${escapeHtml(o.op)}" type="button" aria-pressed="${selCompany}">` +
         opChip(o.op, true) +
         `<span class="rank-agg-name">${escapeHtml(opName(o.op))}</span>` +
         `<span class="tnum">${o.count.toLocaleString("ja-JP")}件</span></button>`);
       for (const off of o.offices) {
-        const sel = active && active.op === o.op &&
-          active.office === off.office;
-        rows.push(`<button class="rank-filter-option rank-office-option${sel ? " active" : ""}" data-rank-operator="${escapeHtml(o.op)}" data-rank-office="${escapeHtml(off.office)}" type="button">` +
+        const sel = rankingOperatorFilters.has(
+          rankingOperatorFilterKey(o.op, off.office));
+        rows.push(`<button class="rank-filter-option rank-office-option${sel ? " active" : ""}" data-rank-operator="${escapeHtml(o.op)}" data-rank-office="${escapeHtml(off.office)}" type="button" aria-pressed="${sel}">` +
           `<span class="rank-office-name">${escapeHtml(off.office)}</span>` +
           `<span class="tnum">${off.count.toLocaleString("ja-JP")}件</span></button>`);
       }
     }
     return `<div class="rank-filter-panel">` +
       (active
-        ? `<button class="rank-filter-option" data-rank-operator-clear="1" type="button">フィルターを解除して全運行会社を表示</button>`
+        ? `<button class="rank-filter-option" data-rank-operator-clear="1" type="button">フィルターを解除して全運行会社を表示（現在${rankingOperatorFilters.size}件を選択中）</button>`
         : "") +
       `<div class="rank-filter-list">${rows.join("") || `<div class="empty">表示できる運行会社がありません。</div>`}</div>` +
-      `<div class="rank-count">産交バスと熊本都市バスは営業所でも絞り込めます。営業所情報が記録されていない便は営業所フィルター適用時の対象になりません。</div>` +
+      `<div class="rank-count">会社・営業所とも複数選択できます（いずれかに合う便が対象です）。会社全体とその営業所の両方を選んだ場合は会社全体が対象になり、会社全体だけを解除すると営業所の選択が残ります。産交バスと熊本都市バスは営業所でも絞り込めます。営業所情報が記録されていない便は、営業所を選んだ場合の対象になりません（会社全体を選んだ場合は対象になります）。</div>` +
       `</div>`;
   }
   // 最大遅れ時間の頻度別円グラフ（系統別集計の手前）。
@@ -2907,12 +2936,11 @@ if (typeof document !== "undefined") {
   // 母数は定刻便含む全観測便、フィルター適用中はフィルター後の便。
   function rankingDelayPieHtml(view) {
     let population = view.allEntries || [];
-    population = filterRankingEntries(population,
-      rankingRouteFilter ? rankingRouteFilter.key : null);
+    population = filterRankingEntries(population, rankingRouteFilters);
     population = filterRankingByHours(population, rankingHours, rankingHourBasis);
     population = filterRankingRunning(population,
       rankingRunningOnly && !view.finalized);
-    population = filterRankingOperator(population, rankingOperatorFilter);
+    population = filterRankingOperator(population, rankingOperatorFilters);
     if (!population.length) return "";
     const pie = rankingDelayPie(population);
     if (!pie.total) return "";
@@ -2971,8 +2999,8 @@ if (typeof document !== "undefined") {
         `<text class="rank-pie-label" x="${tx.toFixed(1)}" y="${(ly - 3).toFixed(1)}" text-anchor="${anchor}">${escapeHtml(b.label)}</text>` +
         `<text class="rank-pie-label-sub" x="${tx.toFixed(1)}" y="${(ly + 16).toFixed(1)}" text-anchor="${anchor}">${b.count.toLocaleString("ja-JP")}便（${b.percent.toFixed(1)}%）</text>`;
     }).join("");
-    const filteredNote = (rankingRouteFilter || rankingHours.size ||
-        rankingOperatorFilter ||
+    const filteredNote = (rankingRouteFilters.size || rankingHours.size ||
+        rankingOperatorFilters.size ||
         (rankingRunningOnly && !view.finalized))
       ? "フィルター適用中のため、フィルター後の便が母数です。"
       : "定刻便を含む観測できた全便が母数です。";
@@ -3028,10 +3056,9 @@ if (typeof document !== "undefined") {
       const runningOnlyActive = rankingRunningOnly && !view.finalized;
       const filtered = filterRankingOperator(filterRankingRunning(
         filterRankingByHours(
-          filterRankingEntries(view.entries,
-            rankingRouteFilter ? rankingRouteFilter.key : null),
+          filterRankingEntries(view.entries, rankingRouteFilters),
           rankingHours, rankingHourBasis), runningOnlyActive),
-        rankingOperatorFilter);
+        rankingOperatorFilters);
       const showCount = rankingShowCount[showKey] || RANKING_PAGE_SIZE;
       const show = Math.min(showCount, filtered.length);
       const rows = filtered.slice(0, show)
@@ -3039,24 +3066,24 @@ if (typeof document !== "undefined") {
       const more = show < filtered.length
         ? `<button class="rank-more" data-rank-more="1" type="button">もっと表示（残り${(filtered.length - show).toLocaleString("ja-JP")}件）</button>`
         : "";
-      const filterLine = rankingRouteFilter
-        ? `<div class="rank-count">系統フィルター適用中：${escapeHtml(rankingRouteFilter.label)}（${escapeHtml(opShort(rankingRouteFilter.op))}） <button class="chip" data-rank-route-clear="1" type="button">解除</button></div>`
+      const runningLine = runningOnlyActive
+        ? `<div class="rank-count">運行中フィルター適用中：運行中の便のみ ${filtered.length.toLocaleString("ja-JP")}件／全${view.observedCount.toLocaleString("ja-JP")}件 <button class="chip" data-rank-running-clear="1" type="button">解除</button></div>`
         : "";
       const hourLine = rankingHours.size
         ? `<div class="rank-count">時間帯フィルター適用中：最大増加区間が${[...rankingHours].sort((a, b) => a - b).map(rankingHourLabel).join("・")}（${rankingHourBasis === "actual" ? "実績時刻" : "定刻"}基準） ${filtered.length.toLocaleString("ja-JP")}件／全${view.observedCount.toLocaleString("ja-JP")}件 <button class="chip" data-rank-hour-clear="1" type="button">解除</button></div>`
         : "";
-      const runningLine = runningOnlyActive
-        ? `<div class="rank-count">運行中フィルター適用中：運行中の便のみ ${filtered.length.toLocaleString("ja-JP")}件／全${view.observedCount.toLocaleString("ja-JP")}件 <button class="chip" data-rank-running-clear="1" type="button">解除</button></div>`
+      const operatorLine = rankingOperatorFilters.size
+        ? `<div class="rank-count">運行会社フィルター適用中：${[...rankingOperatorFilters.values()].map((f) => escapeHtml(opName(f.op)) + (f.office ? `（${escapeHtml(f.office)}）` : "")).join("、")} ${filtered.length.toLocaleString("ja-JP")}件／全${view.observedCount.toLocaleString("ja-JP")}件 <button class="chip" data-rank-operator-clear="1" type="button">解除</button></div>`
         : "";
-      const operatorLine = rankingOperatorFilter
-        ? `<div class="rank-count">運行会社フィルター適用中：${escapeHtml(opName(rankingOperatorFilter.op))}${rankingOperatorFilter.office ? `（${escapeHtml(rankingOperatorFilter.office)}）` : ""} ${filtered.length.toLocaleString("ja-JP")}件／全${view.observedCount.toLocaleString("ja-JP")}件 <button class="chip" data-rank-operator-clear="1" type="button">解除</button></div>`
+      const filterLine = rankingRouteFilters.size
+        ? `<div class="rank-count">系統フィルター適用中：${[...rankingRouteFilters.values()].map((f) => `${escapeHtml(f.label)}（${escapeHtml(opShort(f.op))}）`).join("、")} ${filtered.length.toLocaleString("ja-JP")}件／全${view.observedCount.toLocaleString("ja-JP")}件 <button class="chip" data-rank-route-clear="1" type="button">解除</button></div>`
         : "";
       body =
-        filterLine + hourLine + runningLine + operatorLine +
+        runningLine + hourLine + operatorLine + filterLine +
         `<div class="rank-count" id="rank-trips">観測できた便 ${filtered.length.toLocaleString("ja-JP")}件中 ${show.toLocaleString("ja-JP")}件を表示（定刻便含む）</div>` +
         (filtered.length
           ? `<div class="rank-list">${rows}</div>${more}`
-          : `<div class="empty">${(rankingRouteFilter || rankingHours.size || runningOnlyActive || rankingOperatorFilter)
+          : `<div class="empty">${(rankingRouteFilters.size || rankingHours.size || runningOnlyActive || rankingOperatorFilters.size)
               ? "フィルター条件に合う便はありませんでした。"
               : "表示できる便はありませんでした。"}</div>`) +
         rankingDelayPieHtml(view) +
@@ -3086,9 +3113,9 @@ if (typeof document !== "undefined") {
       : "";
     return `<div class="rank-head"><h2>遅延ランキング</h2>${dayButtons}</div>` +
       dateLine + healthLine + pastHealthLine + jumpHtml +
-      `<div class="rank-filters">${rankingFilterToggleHtml()}${rankingHourFilterToggleHtml()}${rankingRunningFilterToggleHtml(view)}${rankingOperatorFilterToggleHtml()}</div>` +
-      rankingFilterPanelHtml(view) + rankingHourFilterPanelHtml(view) +
-      rankingOperatorFilterPanelHtml(view) +
+      `<div class="rank-filters">${rankingRunningFilterToggleHtml(view)}${rankingHourFilterToggleHtml()}${rankingOperatorFilterToggleHtml()}${rankingFilterToggleHtml()}</div>` +
+      rankingHourFilterPanelHtml(view) + rankingOperatorFilterPanelHtml(view) +
+      rankingFilterPanelHtml(view) +
       rankingExplainHtml(view) + body;
   }
 
@@ -3489,19 +3516,23 @@ if (typeof document !== "undefined") {
         return;
       }
       if (ev.target.closest("[data-rank-route-clear]")) {
-        rankingRouteFilter = null;
+        rankingRouteFilters = new Map();
         rankingShowCount = {};
         render();
         return;
       }
       const routeBtn = ev.target.closest("[data-rank-route]");
       if (routeBtn) {
-        rankingRouteFilter = {
-          key: routeBtn.getAttribute("data-rank-route"),
-          label: routeBtn.getAttribute("data-rank-route-label") || "",
-          op: routeBtn.getAttribute("data-rank-route-op") || "",
-        };
-        rankingFilterOpen = false;
+        // 複数選択（トグル）。パネルは開いたままにする
+        const key = routeBtn.getAttribute("data-rank-route");
+        if (rankingRouteFilters.has(key)) rankingRouteFilters.delete(key);
+        else {
+          rankingRouteFilters.set(key, {
+            key,
+            label: routeBtn.getAttribute("data-rank-route-label") || "",
+            op: routeBtn.getAttribute("data-rank-route-op") || "",
+          });
+        }
         rankingShowCount = {};
         render();
         return;
@@ -3540,18 +3571,20 @@ if (typeof document !== "undefined") {
         return;
       }
       if (ev.target.closest("[data-rank-operator-clear]")) {
-        rankingOperatorFilter = null;
+        rankingOperatorFilters = new Map();
         rankingShowCount = {};
         render();
         return;
       }
       const operatorBtn = ev.target.closest("[data-rank-operator]");
       if (operatorBtn) {
-        rankingOperatorFilter = {
-          op: operatorBtn.getAttribute("data-rank-operator") || "",
-          office: operatorBtn.getAttribute("data-rank-office") || null,
-        };
-        rankingOperatorFilterOpen = false;
+        // 複数選択（トグル）。会社全体とその営業所は独立に保持し、
+        // OR条件で判定する。パネルは開いたままにする
+        const op = operatorBtn.getAttribute("data-rank-operator") || "";
+        const office = operatorBtn.getAttribute("data-rank-office") || null;
+        const key = rankingOperatorFilterKey(op, office);
+        if (rankingOperatorFilters.has(key)) rankingOperatorFilters.delete(key);
+        else rankingOperatorFilters.set(key, { op, office });
         rankingShowCount = {};
         render();
         return;
