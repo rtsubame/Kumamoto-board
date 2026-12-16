@@ -78,7 +78,10 @@
   そのもの（同一時刻ランの停留所範囲）だけを最大遅れ・最大増加の
   計算から除外し、区間より前の実績は実際の遅延として数え、区間より
   後の実績も通常どおり数えます（2026-12-14 変更。従来は区間と
-  それ以前を除外）。最大増加は異常区間をまたぐ区間では判定せず、
+  それ以前を除外）。区間の最後の停留所は、同一時刻の刻印が終わって
+  正常に戻った実績として数えます（2026-12-16 変更。ただし異常区間が
+  終点の直前停留所または終点まで及ぶ場合は終点周りとして最後まで
+  除外し、終点無効化も維持）。最大増加は異常区間をまたぐ区間では判定せず、
   始発発車時点の増加は始発が異常区間より前なら候補にします。異常
   区間が複数検知された場合はそれぞれの範囲を除外します。異常区間が
   終点の直前停留所まで及んだ場合と、終点到着実績の表示時刻が異常
@@ -94,8 +97,10 @@
   蓄積された最大値・最大増加が除外範囲内（または無効化した終点）の
   実績由来だった場合は無効化して作り直します。旧ルールで蓄積された
   便は、フィードに残っていれば初回再評価で新ルールで再計算し、
-  既に蓄積済みでフィードから消えた便は遡って再計算できないため
-  その日の表示は変更前の計算のまま残る場合があります
+  当日分の蓄積済み便は各停実績ブロブから区間の最後の停留所分を
+  補います（`repairRankingAnomalyLast`。単調に足すだけで既存の
+  最大値は下げません）。過去日の確定分はブロブが残っていないため
+  遡及できず、変更前の計算のまま残ります
 - フィード取得は `cf.cacheTtl=0` でキャッシュを無効化し、
   FeedHeader.timestamp が180秒より古い応答は鮮度切れとして蓄積から
   外します（2026-12-13、古い .bin 応答への固定で蓄積が凍結した障害の
@@ -141,7 +146,7 @@
   未確定分は90秒キャッシュに留めます。要求された1日分だけを読みます。
   `RankingDay = { serviceDate, startedAt, generatedAt, totalTrips,
   finalized, finalizedAt, health, entries }`、
-  `Entry = { id, op, route, routeRaw, origin, originTime, dest, destTime,
+  `Entry = { id, op, office, route, routeRaw, origin, originTime, dest, destTime,
   maxDelayMin, maxStop, maxStopSched, maxKind, running, nextStop,
   currentDelayMin, incFrom, incTo, incMin, incOrigin, incSchedSec,
   incSchedTime, incActualTime, anomalies, anomaly,
@@ -158,12 +163,18 @@
   route は愛称変換済み
   表示名、routeRaw は系統別集計用の生コード、incOrigin は最大増加が
   始発区間かどうか、anomalies は実績異常区間の詳細
-  `{from, to, count, time, spanSec}` の配列（複数あり得る。anomaly は
+  `{from, to, count, time, spanSec, lastCounted}` の配列（複数あり得る。
+  lastCounted は区間の最後の停留所を正常な実績として数えたか。
+  anomaly は
   先頭区間で旧形式互換）、terminusInvalid は終点到着実績を無効化
   したかどうか）。
   entries は実績を1停留所でも観測できた全便（定刻・早着便も含む。
-  最大遅れ降順）で、表示フィルタと系統別・事業者別集計はフロント側で
-  行います。`incMin` は増加区間が特定できない場合 null、増加が無い場合は
+  最大遅れ降順）で、表示フィルタ（便別一覧も定刻便含む全便が
+  対象。2026-12-16 変更）と系統別・事業者別集計はフロント側で
+  行います。office は営業所名（産交バス・熊本都市バスのみ。
+  前処理が GTFS trips.jp_office_id を office_jp.txt で解決して
+  ranking.json に入れ、entry の `of` に保持。運行会社フィルターの
+  営業所絞り込み用。他事業者・旧メタでは null）。`incMin` は増加区間が特定できない場合 null、増加が無い場合は
   0以下。`totalTrips` は静的データ由来のその運行日の全便数
   （メタ未取得なら null）、`startedAt` はその運行日の最初の観測時刻です
 - 運行終了判定は従来どおり全フィード便が対象です（対象停留所を通らない

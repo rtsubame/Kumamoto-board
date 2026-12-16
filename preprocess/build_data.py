@@ -84,6 +84,9 @@
       "r": "系統表示名（フィード表記そのまま。スラッシュ併記は解決しない）",
       "o": "始発地名", "ot": 始発発車秒（運行日0:00起点）,
       "d": "行先名（終点停留所名）", "dt": 終着到着秒,
+      "of": "営業所名"（産交バス・熊本都市バスのみ。trips.txt の
+            jp_office_id を office_jp.txt で解決。運行会社フィルター用。
+            他事業者は省略）,
       "s": [[stop_sequence, namesのindex, 到着秒, 発車秒], ...]  # 停車順
            # 到着秒は arrival_time（無ければ departure_time）、
            # 発車秒は departure_time（無ければ arrival_time）
@@ -904,6 +907,13 @@ def main():
         stops = {}
         for r in rows(files, "stops.txt"):
             stops[r["stop_id"]] = r.get("stop_name", "")
+        # --- 営業所（GTFS-JP: trips.jp_office_id + office_jp.txt）。
+        # 運行会社フィルターで営業所でも絞り込めるのは産交バスと
+        # 熊本都市バス（電鉄・熊本バスは営業所が1件のみのため省略） ---
+        office_names = {}
+        if op in ("sankobus", "toshibus"):
+            for r in rows(files, "office_jp.txt"):
+                office_names[r.get("office_id", "")] = r.get("office_name", "")
         # --- 路線（系統コードは route_long_name の接頭辞） ---
         route_code = {}
         route_long = {}
@@ -977,6 +987,8 @@ def main():
                 "dt": r_stops[-1][2],
                 "s": r_stops,
                 **({"np": r_no_pickup} if r_no_pickup else {}),
+                **({"of": office_names[trow["jp_office_id"]]}
+                   if office_names.get(trow.get("jp_office_id", "")) else {}),
             }
             parents_hit = {r["stop_id"].split("_")[0] for r in entries}
             hit = parents_hit & set(TARGET_PARENTS)
