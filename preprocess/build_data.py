@@ -38,7 +38,7 @@
   "stopNames": {"100339_1": "熊本駅前", ...},   # 登場する全停留所
   "operators": {"sankobus": {"name": "産交バス", "short": "産交", "hp": "..."} , ...},
   "fares": {"<op>:<route_id>|<乗車停留所stop_id>": {"<降車停留所stop_id>": 価格円, ...}},
-  "referenceCaution": "年末年始の…" | null,
+  "referenceCaution": "注意文" | null（現在は常にnull）,
   "loopPairs": {"toshibus:<次周回trip_id>": "toshibus:<前周回trip_id>", ...},
       # 環状線の時刻表「止」マーク判定による連続運行ペア（loop_timetable.json）
   "loopTerminates": ["toshibus:<止便trip_id>", ...],  # 熊本駅止め確定便
@@ -142,13 +142,23 @@ JP_HOLIDAYS = {
     "2027-07-19", "2027-08-11", "2027-09-20", "2027-09-23", "2027-10-11",
     "2027-11-03", "2027-11-23",
 }
-HINOKUNI_SPECIAL_UNCONFIRMED = {
+# ひのくに号 年末年始特別ダイヤ（2026-12-29〜2027-01-03）。
+# 出典: 産交公式PDF 2026-2027-shogatsu.pdf と時刻・運賃ページの日付別表
+# （sankobus.jp/bus/hinokuni/jikoku/）。2026-12-16確認・スペース版と同一。
+# 12/29・30・1/2・3は土日祝ダイヤ、12/31・1/1は特別ダイヤ。
+# 西鉄便（参考行）は12/31が土日祝と同一（桜町BT38便・熊本駅前6便）、
+# 1/1は下記9便（桜町BT発時刻）が欠便で桜町BT29便・熊本駅前5便
+# （駅前は21:20桜町BT発に対応する21:09発が欠便）。
+# 産交便の欠便（12/31・1/1）はGTFS側が未反映だが、GTFS収録便には
+# 触らない（参考行レイヤーのみが対象）。
+HINOKUNI_YEAR_END_WEEKEND_DATES = {
     "20261229", "20261230", "20261231", "20270101", "20270102", "20270103",
 }
-HINOKUNI_SPECIAL_CAUTION = (
-    "年末年始の特別ダイヤが未公表のため、西鉄バス運行分の時刻表（予定）を"
-    "表示していません（通常ダイヤとは異なります）。"
-)
+HINOKUNI_20270101_CANCELLED_BT = {
+    "06:20", "07:15", "08:50", "10:00", "10:15",
+    "11:10", "19:30", "20:30", "21:20",
+}
+HINOKUNI_20270101_CANCELLED_EK = {"21:09"}
 REF_OPERATOR_NAMES = {
     "nishitetsu": "西鉄バス",
     "sankobus": "九州産交バス",
@@ -561,8 +571,10 @@ def build_reference_trips(target, yamabiko_gtfs_present=False):
         refdata.update(json.load(f))
     ymd = target.strftime("%Y%m%d")
     weekend = is_weekend_pattern(target)
-    suppressed = ymd in HINOKUNI_SPECIAL_UNCONFIRMED
-    caution = HINOKUNI_SPECIAL_CAUTION if suppressed else None
+    # ひのくに号参考行だけ、年末年始は土日祝パターンを強制する
+    # （12/29・30・31は平日だが土日祝／特別ダイヤのため）。
+    hinokuni_weekend = weekend or ymd in HINOKUNI_YEAR_END_WEEKEND_DATES
+    caution = None
     trips = []
 
     def ref_stop_list_bt(route, trip):
@@ -584,13 +596,15 @@ def build_reference_trips(target, yamabiko_gtfs_present=False):
     # --- 桜町BT版 ---
     for route in refdata["routes"]:
         id_key = route["idKey"]
-        if id_key == "nishitetsu-hinokuni" and suppressed:
-            continue
         for trip in route["trips"]:
             pat = trip.get("pattern", "daily")
-            if pat == "weekday" and weekend:
+            pat_weekend = hinokuni_weekend if id_key == "nishitetsu-hinokuni" else weekend
+            if pat == "weekday" and pat_weekend:
                 continue
-            if pat == "weekend" and not weekend:
+            if pat == "weekend" and not pat_weekend:
+                continue
+            if (id_key == "nishitetsu-hinokuni" and ymd == "20270101"
+                    and trip["bt"] in HINOKUNI_20270101_CANCELLED_BT):
                 continue
             if trip.get("from") and target < datetime.date.fromisoformat(trip["from"]):
                 continue
@@ -674,12 +688,13 @@ def build_reference_trips(target, yamabiko_gtfs_present=False):
             tobj["badge"] = {EKIMAE_POLE: badge}
         trips.append(tobj)
 
-    if not suppressed:
-        times = EK_HINOKUNI_WEEKEND_TIMES if weekend else EK_HINOKUNI_WEEKDAY_TIMES
-        list_key = "hinokuniWeekend" if weekend else "hinokuniWeekday"
-        for t in times:
-            add_ek(t, "nishitetsu", "ひのくに号：熊本駅前 → 西鉄天神高速バスターミナル",
-                   "西鉄天神高速バスターミナル", "nishitetsu-hinokuni", None, list_key)
+    times = EK_HINOKUNI_WEEKEND_TIMES if hinokuni_weekend else EK_HINOKUNI_WEEKDAY_TIMES
+    list_key = "hinokuniWeekend" if hinokuni_weekend else "hinokuniWeekday"
+    for t in times:
+        if ymd == "20270101" and t in HINOKUNI_20270101_CANCELLED_EK:
+            continue
+        add_ek(t, "nishitetsu", "ひのくに号：熊本駅前 → 西鉄天神高速バスターミナル",
+               "西鉄天神高速バスターミナル", "nishitetsu-hinokuni", None, list_key)
     for t, op, label, headsign, badge in EK_RINDOU_TRIPS:
         add_ek(t, op, label, headsign, "rindou", badge)
     if target >= REVIVAL_DATE:
