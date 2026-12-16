@@ -1513,7 +1513,11 @@ function buildDetail(data, dep, rtByOp, dayStart, nowUnix, opts) {
 //   maxKind:"arr"|"dep", running:bool,
 //   nextStop, currentDelayMin(運行中便の次停留所と現在の遅れ分。
 //     当日分未確定時のみ、他は null),
-//   incFrom, incTo, incMin, incOrigin(始発区間か),
+//   incFrom, incTo, incMin, incOrigin(始発区間か。いずれも先頭区間),
+//   incSegments(同点最大の最大増加区間の全て、早い区間順。
+//     [{from,to,origin,order,schedSec,schedTime,actualTime,pseudo}]。
+//     表示は2ヶ所なら両方、3ヶ所以上なら先頭1ヶ所＋改行して
+//     「他全○ヶ所」。2026-12-16 ユーザー指示）、incCount(そのヶ所数),
 //   incSchedSec(最大増加区間の定刻所要秒。始発区間は null。
 //     旧蓄積分は蓄積側がメタから補完する),
 //   office(営業所名。産交バス・熊本都市バスのみ、他は null。
@@ -1534,8 +1538,11 @@ function buildDetail(data, dep, rtByOp, dayStart, nowUnix, opts) {
 // 便タップ詳細は GET /api/ranking/detail?date=YYYY-MM-DD&id=<便ID> で
 // 便単位に取得する（2026-12-14 追加）: {detail:{serviceDate,id,op,
 // route,routeRaw,origin,originTime,dest,destTime,vehicleLabel,
-// finalized,terminusPseudo,maxSeq,maxDelayMin,stops:[{seq,name,sched,
-// kind:"dep"|"arr",actual,delayMin,anomaly,invalid,pseudo,rollback,max}]}}。
+// finalized,terminusPseudo,maxSeq,maxDelayMin,incMin,incCount,
+// incSegments(強調表示する最大増加区間。2ヶ所なら両方、3ヶ所以上
+// なら先頭1ヶ所のみ),stops:[{seq,name,sched,
+// kind:"dep"|"arr",actual,delayMin,anomaly,invalid,pseudo,rollback,max,
+// inc,incStart,incEnd,incOrigin(最大増加区間の始点・終点強調)}]}}。
 // 代表実績は最大遅れと同基準（原則発車、降車専用停留所と終点は
 // 到着）。未観測停留所は actual/delayMin が null（定刻のみ表示）。
 // 車両番号は観測できた便だけ（vehicleLabel、無ければ null）。
@@ -1670,32 +1677,70 @@ function filterRankingEntries(entries, routeKey) {
   if (!routeKey) return entries;
   return entries.filter((e) => rankingRouteKey(e) === routeKey);
 }
+// 同点最大の最大増加区間（早い区間順）。incSegments が無い旧形式
+// 応答では先頭区間だけを復元する。最大増加が無い・0以下の便は
+// 表示対象外のため空配列を返す。
+function rankingIncSegments(e) {
+  if (!e || !Number.isFinite(e.incMin) || e.incMin <= 0) return [];
+  if (Array.isArray(e.incSegments) && e.incSegments.length) {
+    return e.incSegments.filter((seg) => seg && seg.to);
+  }
+  if (!e.incTo) return [];
+  return [{ from: e.incFrom ?? null, to: e.incTo,
+    origin: !!e.incOrigin, order: null,
+    schedSec: e.incSchedSec ?? null,
+    schedTime: e.incSchedTime ?? null,
+    actualTime: e.incActualTime ?? null,
+    pseudo: !!e.incPseudo }];
+}
+function rankingIncCount(e) {
+  const segments = rankingIncSegments(e);
+  if (!segments.length) return 0;
+  return Number.isFinite(e.incCount) && e.incCount >= segments.length
+    ? e.incCount : segments.length;
+}
+// 便行に表示する区間（2ヶ所なら両方、3ヶ所以上・1ヶ所なら先頭のみ。
+// 3ヶ所以上の場合は呼び出し側で改行して「他全○ヶ所」を付ける）
+function rankingIncDisplaySegments(e) {
+  const segments = rankingIncSegments(e);
+  return rankingIncCount(e) === 2 ? segments.slice(0, 2)
+    : segments.slice(0, 1);
+}
 // 時間帯フィルター: 最大増加区間の終点時刻（始発区間は始発発車時刻）が
 // 選択した時間帯（1時間刻み、複数選択可）に入る便を抜き出す。
-// 基準は定刻（incSchedTime）か実績（incActualTime）かを選択できる。
-// 最大増加が無い・0以下の便と、基準側の時刻が記録されていない便
-// （旧蓄積分の実績時刻など）は、時間帯フィルター適用時は対象外。
+// 同点区間が複数ある場合は、いずれかの区間の終点時刻が入れば対象。
+// 基準は定刻（schedTime）か実績（actualTime）かを選択できる。
+// 最大増加が無い・0以下の便と、基準側の時刻がどの区間にも記録
+// されていない便（旧蓄積分の実績時刻など）は、時間帯フィルター
+// 適用時は対象外。
 // 時刻は00:00からの秒で、24時以降は24・25…時台として扱う。
+function rankingIncHours(e, basis) {
+  const hours = new Set();
+  for (const seg of rankingIncSegments(e)) {
+    const t = basis === "actual" ? seg.actualTime : seg.schedTime;
+    if (!Number.isFinite(t) || t < 0) continue;
+    hours.add(Math.floor(t / 3600));
+  }
+  return [...hours].sort((a, b) => a - b);
+}
 function rankingIncHour(e, basis) {
-  if (!e || !Number.isFinite(e.incMin) || e.incMin <= 0) return null;
-  const t = basis === "actual" ? e.incActualTime : e.incSchedTime;
-  if (!Number.isFinite(t) || t < 0) return null;
-  return Math.floor(t / 3600);
+  const hours = rankingIncHours(e, basis);
+  return hours.length ? hours[0] : null;
 }
 function filterRankingByHours(entries, hours, basis) {
   if (!hours || !hours.size) return entries;
-  return entries.filter((e) => {
-    const h = rankingIncHour(e, basis);
-    return h !== null && hours.has(h);
-  });
+  return entries.filter((e) =>
+    rankingIncHours(e, basis).some((h) => hours.has(h)));
 }
 // 時間帯の選択肢（便別一覧に出る便の時間帯別件数、時間帯順）。
+// 同点区間が複数時間帯にまたがる便は各時間帯に1件ずつ数える
+// （同じ時間帯内の複数区間は1件）。
 function rankingHourOptions(listEntries, basis) {
   const map = new Map();
   for (const e of listEntries) {
-    const h = rankingIncHour(e, basis);
-    if (h === null) continue;
-    map.set(h, (map.get(h) || 0) + 1);
+    for (const h of rankingIncHours(e, basis)) {
+      map.set(h, (map.get(h) || 0) + 1);
+    }
   }
   return [...map.entries()].sort((a, b) => a[0] - b[0])
     .map(([hour, count]) => ({ hour, count }));
@@ -1869,7 +1914,8 @@ if (typeof module !== "undefined" && module.exports) {
     buildRankingView, sortRankingEntries, aggregateRanking, RANKING_PAGE_SIZE,
     rankingRouteKey, rankingRouteLabel, rankingRouteOptions, filterRankingEntries,
     rankingDisplayRoute, rankingValidEntries, fmtRankingSchedDuration,
-    rankingIncHour, filterRankingByHours, rankingHourOptions,
+    rankingIncHour, rankingIncHours, rankingIncSegments, rankingIncCount,
+    rankingIncDisplaySegments, filterRankingByHours, rankingHourOptions,
     rankingHourLabel, filterRankingRunning, rankingDelayPie, RANKING_PIE_COLORS,
     rankingOperatorOptions, filterRankingOperator,
     dayStartUnix, operatingDayStartUnix, isBeforeOperatingDay,
@@ -2542,7 +2588,9 @@ if (typeof document !== "undefined") {
   }
   // 便タップ詳細: 全停留所の定刻・通過時刻・遅れと車両番号。
   // 代表実績は最大遅れと同基準（原則発車、降車専用停留所と終点は
-  // 到着）で発／着を併記する。最大遅れ地点を強調し、異常区間内・
+  // 到着）で発／着を併記する。最大遅れ地点を強調し、最大増加区間は
+  // 始点・終点を別の色とバッジで強調する（同点2ヶ所は両区間、
+  // 3ヶ所以上は先頭1ヶ所のみ強調してヶ所数を注記）。異常区間内・
   // 無効化した終点・みなし終点到着・通過時刻が巻き戻った停留所
   // には注記を付ける。未観測
   // 停留所は定刻のみ（通過時刻・遅れは空欄、推定で埋めない）。
@@ -2579,11 +2627,20 @@ if (typeof document !== "undefined") {
       }
       const notes = [];
       if (st.max) notes.push(`<span class="rank-detail-max-badge">最大遅れ</span>`);
+      if (st.incOrigin) {
+        notes.push(`<span class="rank-detail-inc-badge">最大増加（始発発車時点）</span>`);
+      } else if (st.incStart && st.incEnd) {
+        notes.push(`<span class="rank-detail-inc-badge">最大増加区間</span>`);
+      } else if (st.incStart) {
+        notes.push(`<span class="rank-detail-inc-badge">最大増加区間始点</span>`);
+      } else if (st.incEnd) {
+        notes.push(`<span class="rank-detail-inc-badge">最大増加区間終点</span>`);
+      }
       if (st.anomaly) notes.push(`<span class="rank-detail-flag">実績異常区間（同一時刻で記録・計算から除外）</span>`);
       if (st.invalid) notes.push(`<span class="rank-detail-flag">終点到着実績は異常区間の影響を受けた可能性があるため除外</span>`);
       if (st.pseudo) notes.push(`<span class="rank-detail-flag">最後に観測した運行中の時刻を到着とみなして計算</span>`);
       if (st.rollback) notes.push(`<span class="rank-detail-flag">通過時刻が前停留所より早いため計算から除外</span>`);
-      return `<div class="rank-detail-row${st.max ? " rank-detail-max" : ""}">` +
+      return `<div class="rank-detail-row${st.max ? " rank-detail-max" : ""}${st.inc ? " rank-detail-inc" : ""}">` +
         `<span class="rank-detail-stop">${escapeHtml(st.name || "")}` +
         (notes.length ? `<span class="rank-detail-flags">${notes.join("")}</span>` : "") +
         `</span>` +
@@ -2592,11 +2649,15 @@ if (typeof document !== "undefined") {
         `<span class="tnum">${delay}</span>` +
         `</div>`;
     }).join("");
+    const incNote = Number.isFinite(d.incMin) && d.incMin > 0 &&
+        Number.isFinite(d.incCount) && d.incCount >= 3
+      ? `最大増加区間は他全${d.incCount}ヶ所あります（強調は先頭の1ヶ所のみ）。`
+      : "";
     return `<div class="rank-detail">` +
       `<div class="rank-detail-head">各停留所の定刻・通過時刻・遅れ（${veh}）</div>` +
       `<div class="rank-detail-row rank-detail-cols"><span>停留所</span><span>定刻</span><span>通過</span><span>遅れ</span></div>` +
       rows +
-      `<div class="rank-detail-note">通過時刻は原則として発車実績、降車専用バス停と終点は到着実績です。実績を観測できなかったバス停は定刻のみ表示します。</div>` +
+      `<div class="rank-detail-note">${incNote}通過時刻は原則として発車実績、降車専用バス停と終点は到着実績です。実績を観測できなかったバス停は定刻のみ表示します。</div>` +
       `</div>`;
   }
   function rankingEntryHtml(e, rank, serviceDate) {
@@ -2638,16 +2699,22 @@ if (typeof document !== "undefined") {
     maxLine.push(`<span class="${tc ? "delay-chip " + tc : "delay-plain"} rank-delay">${delayLabel(e.maxDelayMin)}</span>`);
     const kindLabel = e.maxKind === "arr" ? "着" : "発";
     maxLine.push(`<span>最大遅れ：${escapeHtml(e.maxStop || "")} 定刻<span class="tnum">${fmtTime(e.maxStopSched)}</span>${kindLabel}${e.maxPseudo ? "（最後に観測した運行中の時刻を到着とみなして計算）" : ""}</span>`);
-    // 最大増加は最大の1件だけ（始発発車遅れも候補として競わせ済み）
-    let incLine = "";
-    if (Number.isFinite(e.incMin) && e.incMin > 0 && e.incTo) {
-      if (e.incOrigin) {
-        incLine = `<span>最大増加：始発${escapeHtml(e.incTo)}発車時点で<span class="tnum">+${e.incMin}分</span>（定刻比）</span>`;
-      } else if (e.incFrom) {
-        const schedDur = fmtRankingSchedDuration(e.incSchedSec);
-        incLine = `<span>最大増加：${escapeHtml(e.incFrom)}→${escapeHtml(e.incTo)} <span class="tnum">+${e.incMin}分</span>${schedDur ? `（定刻<span class="tnum">${schedDur}</span>）` : ""}${e.incPseudo && !e.maxPseudo ? "（終点は最後に観測した運行中の時刻を到着とみなして計算）" : ""}</span>`;
+    // 最大増加（始発発車遅れも候補として競わせ済み）。同点最大が
+    // 2ヶ所なら両区間を載せ、3ヶ所以上なら先頭1ヶ所だけを載せて
+    // 改行し「他全○ヶ所」と表記する
+    const incCount = rankingIncCount(e);
+    const incLines = rankingIncDisplaySegments(e).map((seg) => {
+      if (seg.origin) {
+        return `<span>最大増加：始発${escapeHtml(seg.to)}発車時点で<span class="tnum">+${e.incMin}分</span>（定刻比）</span>`;
       }
+      const schedDur = fmtRankingSchedDuration(seg.schedSec);
+      return `<span>最大増加：${escapeHtml(seg.from || "")}→${escapeHtml(seg.to)} <span class="tnum">+${e.incMin}分</span>${schedDur ? `（定刻<span class="tnum">${schedDur}</span>）` : ""}${seg.pseudo && !e.maxPseudo ? "（終点は最後に観測した運行中の時刻を到着とみなして計算）" : ""}</span>`;
+    });
+    if (incCount >= 3) {
+      incLines.push(`<span>他全${incCount}ヶ所</span>`);
     }
+    const incHtml = incLines
+      .map((line) => `<div class="rank-sub">${line}</div>`).join("");
     const detailKey = `${serviceDate || ""}|${e.id || ""}`;
     const detailOpen = rankingDetailOpen.has(detailKey);
     return `<div class="rank-row rank-row-tap" data-rank-trip="${escapeHtml(detailKey)}" data-rank-trip-date="${escapeHtml(serviceDate || "")}" data-rank-trip-id="${escapeHtml(e.id || "")}" title="タップで各停留所の定刻・通過時刻・遅れを表示">` +
@@ -2668,7 +2735,7 @@ if (typeof document !== "undefined") {
         ? `<div class="rank-sub">${headLine.join("")}</div>` +
           `<div class="rank-sub">${maxLine.join("")}</div>`
         : `<div class="rank-sub">${headLine.concat(maxLine).join("")}</div>`) +
-      (incLine ? `<div class="rank-sub">${incLine}</div>` : "") +
+      incHtml +
       `<div class="rank-sub"><button class="rank-ref-badge" data-rank-detail-toggle="${escapeHtml(detailKey)}" type="button" aria-expanded="${detailOpen}">各停実績 ${detailOpen ? "△" : "▽"}</button></div>` +
       rankingDetailHtml(e, serviceDate) +
     `</div>`;
@@ -2699,14 +2766,14 @@ if (typeof document !== "undefined") {
     notes.push("対象は4事業者（産交バス・熊本電鉄バス・熊本バス・熊本都市バス）のフィード全便で、桜町バスターミナル・熊本駅前を通らない便も含みます。実績を観測できた便だけが対象です。");
     notes.push("最大遅れは、各バス停の発車実績と定刻の差のうち最大のものです（降車専用バス停と終点では到着実績で数えます）。観測できた範囲での最大であり、通信が途切れた区間や未観測のバス停の遅れは含みません。運行中の便は途中経過で、今後さらに増えることがあります。");
     notes.push("終点到着を検知できなかった便（終点に着く前に運行情報から消えた便）は、最後に観測した運行中の時刻を終点到着とみなして最大遅れ・最大増加の候補に含めます。この時刻は実際の到着より早い側の値なので、遅れが実運行より大きく出る（過大評価になる）ことはありません。運休便と、実績異常区間の影響で終点到着実績を除外した便には適用しません。この扱いの追加前に蓄積された便は、最後に観測した時刻が保存されていないため対象になりません。");
-    notes.push("最大増加は、遅れが最も増えた区間とその増加分です（区間の定刻所要時間も併記します）。各バス停の遅れは発車実績で数え、降車専用バス停と終点では到着実績で数えます。始発地の発車時点で既に遅れていた場合は、その遅れ（定刻比）も候補として比べ、最大の1件だけを表示します。");
+    notes.push("最大増加は、遅れが最も増えた区間とその増加分です（区間の定刻所要時間も併記します）。各バス停の遅れは発車実績で数え、降車専用バス停と終点では到着実績で数えます。始発地の発車時点で既に遅れていた場合は、その遅れ（定刻比）も候補として比べます。同点で最大の区間が2ヶ所ある場合は両方を表示し、3ヶ所以上ある場合は先頭の1ヶ所だけを表示して改行し「他全○ヶ所」と表記します。この表示の追加前に蓄積された過去日の便は先頭の区間だけが保存されているため、同点の他区間は表示されません（当日分は各停実績から同点区間を補います）。");
     notes.push("運行中の便には、次に停車するバス停と現在の遅れ分数も表示します（現在の遅れは直近の通過済みバス停の実績に基づきます。終点に到着済みの便は運行中とはみなしません）。過去日付・確定済みの日には表示しません。");
     notes.push("便別一覧は、遅延無し（定刻・早着）の便も含め、実績を観測できた全便を最大遅れの大きい順（同点は始発時刻順）に表示します。実績が1度も取れなかった便は表示対象になりません。系統別・事業者別集計の平均最大遅れ・5分以上の遅延便率・ワーストも、定刻便を含む観測できた全便が母数です。");
     notes.push("連続する3停留所以上の通過実績時刻が同一で、その区間の定刻所要時間が合計3分以上ある区間は、車両側機器等の誤動作による実績異常区間とみなし、その区間そのものだけを最大遅れ・最大増加の計算から除外します（区間より前の実績は実際の遅延として数え、区間より後の実績も通常どおり数えます。区間の最後の停留所は、同一時刻の記録が終わって正常に戻った実績とみなして数えます。ただし異常区間が終点の直前停留所または終点まで及ぶ場合は、終点周りの実績まで影響を受けた可能性があるため最後まで除外します。最大増加は異常区間をまたぐ区間では判定しません）。異常区間が終点の直前停留所まで及んだ場合と、終点到着時刻が異常区間の同一時刻から3分以内の場合は、終点到着実績も除外します。除外後に残る実績がある便は通常どおり順位付けと集計に含め（便行に「実績異常区間を除外」バッジを付け、詳細はバッジをタップした時だけ表示します）、残る実績が無い便はランキング・集計の対象外として件数だけ注記します。なお、既に蓄積済みでフィードから消えた便は遡って再計算できないため、変更前の計算のまま残る場合があります（フィードに残っている便は次回観測で新しいルールで再計算し、当日分の蓄積済み便は各停実績から区間の最後の停留所分を補います。過去日の確定分は変更前の計算のままです）。");
     notes.push("当日分・前日分のほか、2026年12月13日以降の過去日付を指定して表示できます（90日分保持し、それより古い分は削除します）。確定済みの日は「確定」と表示します。系統フィルターでは、選んだ系統の便だけを便別一覧に表示できます（系統別・事業者別集計は全便のままです）。運行会社フィルターでは、選んだ運行会社の便だけを表示でき、産交バスと熊本都市バスは営業所でも絞り込めます（営業所情報が記録されていない旧蓄積分は、営業所フィルター適用時の対象になりません）。");
-    notes.push("時間帯フィルターでは、最大増加区間の終点時刻（始発発車時点で最大の便は始発発車時刻）が、選んだ時間帯（1時間刻み、複数選択可）に入る便だけを便別一覧に表示できます。時刻の基準は定刻と実績のどちらかを選択できます。最大増加が無い便と、基準側の時刻が記録されていない便（この機能の追加前に蓄積された便の実績時刻など）は、時間帯フィルター適用時の対象になりません。");
+    notes.push("時間帯フィルターでは、最大増加区間の終点時刻（始発発車時点で最大の便は始発発車時刻。同点区間が複数ある場合はいずれかの区間の終点時刻）が、選んだ時間帯（1時間刻み、複数選択可）に入る便だけを便別一覧に表示できます。時刻の基準は定刻と実績のどちらかを選択できます。最大増加が無い便と、基準側の時刻が記録されていない便（この機能の追加前に蓄積された便の実績時刻など）は、時間帯フィルター適用時の対象になりません。");
     notes.push("運行中フィルターでは、現在運行中の便だけを便別一覧に表示できます。系統・時間帯・運行会社フィルターと併用できます。過去日付・確定済みの日には運行中の便が無いため使えません（前日分・過去日付へ切り替えると自動で解除されます）。");
-    notes.push("便をタップすると、その便の全停留所の定刻・通過時刻・遅れと車両番号を表示します。通過時刻は原則として発車実績、降車専用バス停と終点は到着実績で、発／着を併記します。最大遅れ地点を強調し、実績異常区間内のバス停・除外した終点到着・みなし終点到着には注記を付けます。通過時刻が前停留所より早い（巻き戻っている）バス停の実績は、予測時刻が過ぎて固定されたものとみなして最大遅れ・最大増加の計算から除外し、注記を付けます（終点到着が巻き戻った便は、最後に観測した運行中の時刻を到着とみなす対象に戻します。ただしその時刻が手前の実績より早い場合はみなしません）。実績を観測できなかったバス停は定刻のみ表示し、通過時刻・遅れは空欄にします（推定で埋めません）。運行中の便は観測済みまで実績、未通過のバス停は定刻のみです（予測は表示しません）。車両番号は観測できた便だけ表示します。各停実績の記録は2026年12月14日途中から始めたため、完全な記録は2026年12月15日運行日からで、それより前の日は各停実績を表示できません。");
+    notes.push("便をタップすると、その便の全停留所の定刻・通過時刻・遅れと車両番号を表示します。通過時刻は原則として発車実績、降車専用バス停と終点は到着実績で、発／着を併記します。最大遅れ地点を強調し、最大増加区間は始点・終点を別の色で強調します（同点2ヶ所は両区間、3ヶ所以上は先頭の1ヶ所のみ強調してヶ所数を注記します）。実績異常区間内のバス停・除外した終点到着・みなし終点到着には注記を付けます。通過時刻が前停留所より早い（巻き戻っている）バス停の実績は、予測時刻が過ぎて固定されたものとみなして最大遅れ・最大増加の計算から除外し、注記を付けます（終点到着が巻き戻った便は、最後に観測した運行中の時刻を到着とみなす対象に戻します。ただしその時刻が手前の実績より早い場合はみなしません）。実績を観測できなかったバス停は定刻のみ表示し、通過時刻・遅れは空欄にします（推定で埋めません）。運行中の便は観測済みまで実績、未通過のバス停は定刻のみです（予測は表示しません）。車両番号は観測できた便だけ表示します。各停実績の記録は2026年12月14日途中から始めたため、完全な記録は2026年12月15日運行日からで、それより前の日は各停実績を表示できません。");
     notes.push("系統別集計の手前には、最大遅れ時間の頻度を表す円グラフを表示します。区分は0〜2分（遅延なしを含み、実績が1度も取れなかった便は除きます）、3〜5分、以降は5分ずつで、末尾の割合の小さい区分は、残りの合計が2%未満になる範囲を「○分以上」としてまとめます。母数は定刻便を含む観測できた全便で、系統・時間帯・運行中・運行会社フィルター適用中はフィルター後の便が母数になります（時間帯フィルター適用時は、最大増加区間の時刻が無い便は母数に入りません）。系統別・事業者別集計はフィルターにかかわらず全便が母数です。");
     if (view) {
       if (view.health && view.health.staleObservations > 0) {
@@ -2776,7 +2843,7 @@ if (typeof document !== "undefined") {
       `<button class="chip rank-hour-chip${rankingHours.has(h) ? " active" : ""}" data-rank-hour="${h}" type="button" aria-pressed="${rankingHours.has(h)}">${rankingHourLabel(h)} <span class="tnum">${counts.get(h).toLocaleString("ja-JP")}件</span></button>`
     ).join("");
     const unknown = view
-      ? view.entries.filter((e) => rankingIncHour(e, rankingHourBasis) === null).length
+      ? view.entries.filter((e) => rankingIncHours(e, rankingHourBasis).length === 0).length
       : 0;
     return `<div class="rank-filter-panel">` +
       `<div class="rank-hour-basis">最大増加区間の時刻の基準：` +

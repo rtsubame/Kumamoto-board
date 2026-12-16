@@ -27,7 +27,10 @@
   除外、降車専用停で両方ある場合は両方候補で同点は発車ラベル）と
   その停留所・定刻・種別（到着/発車）、最大増加（代表遅れ＝原則
   発車、降車専用停留所と終点は到着、の隣接差と始発発車遅れ＝
-  定刻比を候補として競わせた最大の1件。区間の定刻所要秒も保持）、
+  定刻比を候補として競わせた最大。同点最大の区間は全て `iSegs`
+  に保持し、表示は2ヶ所なら両方、3ヶ所以上なら先頭1ヶ所＋
+  改行して「他全○ヶ所」。区間の定刻所要秒・終点時刻も区間ごとに
+  保持。2026-12-16 ユーザー指示）、
   運行中かどうか
   （終点到着の直接観測・消失推定・運休で終了。車両位置が残って
   いても運行中にしない）と、運行中便の次に停車するバス停名・現在の
@@ -149,17 +152,24 @@
   `Entry = { id, op, office, route, routeRaw, origin, originTime, dest, destTime,
   maxDelayMin, maxStop, maxStopSched, maxKind, running, nextStop,
   currentDelayMin, incFrom, incTo, incMin, incOrigin, incSchedSec,
-  incSchedTime, incActualTime, anomalies, anomaly,
+  incSchedTime, incActualTime, incSegments, incCount, anomalies, anomaly,
   terminusInvalid, terminusPseudo, maxPseudo, incPseudo }` です
   （RankingDay には anomalyExcludedCount と pseudoTerminusCount も
   付きます。terminusPseudo は終点到着の擬似実績を適用したか、
   maxPseudo / incPseudo は最大遅れ・最大増加が擬似終点由来か。nextStop／currentDelayMin は当日分未確定時の
   運行中便のみ、他は null。incSchedSec は最大増加区間の定刻所要秒で、
   始発区間は null。旧蓄積分はメタから補完。incSchedTime／
-  incActualTime は最大増加区間終点の代表定刻・実績（00:00からの秒。
-  始発区間は始発発車の定刻・実績）で、フロントの時間帯フィルター
-  （定刻基準／実績時刻基準）用。旧蓄積分は定刻をメタから補完し、
+  incActualTime は最大増加の先頭区間終点の代表定刻・実績（00:00からの秒。
+  始発区間は始発発車の定刻・実績）。incSegments は同点最大区間の
+  全て（早い区間順、各区間に定刻所要秒・終点の定刻／実績時刻と
+  みなし終点区間かどうか）で、incCount はそのヶ所数。フロントの
+  時間帯フィルター（定刻基準／実績時刻基準）はいずれかの区間の
+  終点時刻で判定します。旧蓄積分は定刻をメタから補完し、
   実績は始発区間のみ表示分から補完、他は再評価で付くまで null。
+  この機能の追加前に蓄積された便は先頭区間しか保持しておらず、
+  当日分は各停実績ブロブから同点区間を補います
+  （`repairRankingIncTies`。最大増加自体は変えません）。過去日の
+  確定分はブロブが残っていないため遡及できず1ヶ所表示のままです。
   route は愛称変換済み
   表示名、routeRaw は系統別集計用の生コード、incOrigin は最大増加が
   始発区間かどうか、anomalies は実績異常区間の詳細
@@ -197,7 +207,11 @@
   みなし終点到着の便は終点行に pseudo、通過時刻が巻き戻った
   停留所には rollback を付け（時刻は隠さず表示し、最大遅れの
   強調・計算からは除外。アーカイブ flags のビット8）、最大遅れ
-  地点も保持します。未観測停留所は定刻のみ（通過時刻・遅れは空欄、
+  地点も保持します。最大増加区間は始点・終点を強調し（同点2ヶ所は
+  両区間、3ヶ所以上は先頭1ヶ所のみ強調してヶ所数を注記。
+  `incMin`／`incCount` と強調区間 `incSegs` を保持し、この項目が
+  無い旧レコードは読み出し時に各停実績から再計算するため過去日
+  でも強調できます）。未観測停留所は定刻のみ（通過時刻・遅れは空欄、
   推定で埋めない）。運行中便は観測済みまで実績・未通過は
   定刻のみ（予測なし）。車両番号は vpos の vehicleLabel を
   観測できた便だけ保持します（ランキング entry の `veh` と
