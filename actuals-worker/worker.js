@@ -2043,10 +2043,11 @@ function rankingDayToApi(state, live) {
 // 車両番号は観測できた便だけ（vehicleLabel）。この機能の追加前に
 // 終了した便・過去日は観測できていないため null。
 //
-// 最大増加区間の強調（2026-12-16 ユーザー指示）: 便行の表示と
-// 同じルールで、同点最大が2ヶ所なら両区間の始点・終点を強調し、
-// 3ヶ所以上なら先頭1ヶ所だけを強調してヶ所数を併記する
-// （最大遅れ地点の強調とは別の色・バッジで区別する）。
+// 最大増加区間の強調（2026-12-16 ユーザー指示）: 各停詳細では
+// 便行の表示ルール（2ヶ所は両方、3ヶ所以上は先頭1ヶ所＋
+// 「他全○ヶ所」）と違い、同点最大の全区間の始点・終点を
+// 同じように強調する（最大遅れ地点の強調とは別の色・バッジで
+// 区別する）。
 // 区間は各停実績から再計算できるため、この機能の追加前に保存
 // された詳細でも強調できる。蓄積済み最大増加の方が大きい場合
 // （実績が詳細に残っていない等）は蓄積済み区間を強調する。
@@ -2076,19 +2077,19 @@ function detailIncFromStops(stops) {
   return { incMin,
     segments: candidates.filter((c) => c.inc === incMin) };
 }
-// 強調表示する区間（2ヶ所なら両方、3ヶ所以上・1ヶ所なら先頭のみ。
-// 最大増加が0分以下なら強調しない）
-function detailIncDisplayedSegments(segments, incCount, incMin) {
+// 強調表示する区間（同点最大の全区間。最大増加が0分以下なら
+// 強調しない）
+function detailIncHighlightSegments(segments, incMin) {
   if (!segments || !segments.length ||
       !Number.isFinite(incMin) || incMin <= 0) return [];
-  return incCount === 2 ? segments.slice(0, 2) : segments.slice(0, 1);
+  return segments.slice();
 }
-function markDetailIncStops(stops, segments, incCount, incMin) {
+function markDetailIncStops(stops, segments, incMin) {
   for (const st of stops) {
     st.inc = false; st.incStart = false; st.incEnd = false;
     st.incOrigin = false;
   }
-  for (const seg of detailIncDisplayedSegments(segments, incCount, incMin)) {
+  for (const seg of detailIncHighlightSegments(segments, incMin)) {
     for (const st of stops) {
       if (st.seq === seg.fromSeq) {
         st.inc = true; st.incStart = true;
@@ -2228,7 +2229,7 @@ function rankingDetailCore(meta, mt, blobTrip, entry, finalized, dayStart) {
       (a.origin ? -Infinity : a.toSeq) - (b.origin ? -Infinity : b.toSeq));
   }
   const incCount = incSegments.length;
-  markDetailIncStops(stops, incSegments, incCount, incMin);
+  markDetailIncStops(stops, incSegments, incMin);
   return {
     stops, maxSeq, maxDelayMin,
     incMin, incCount, incSegments,
@@ -2254,13 +2255,13 @@ function rankingDetailToApi(serviceDate, id, header, core, finalized) {
     terminusPseudo: !!core.terminusPseudo,
     maxSeq: core.maxSeq ?? null,
     maxDelayMin: core.maxDelayMin ?? null,
-    // 最大増加と同点区間のヶ所数。incSegments は強調表示する区間
-    // （2ヶ所なら両方、3ヶ所以上なら先頭1ヶ所のみ）で、停留所側の
-    // inc/incStart/incEnd が始点・終点の強調フラグ
+    // 最大増加と同点区間のヶ所数。incSegments は強調表示する
+    // 同点最大の全区間で、停留所側の inc/incStart/incEnd が
+    // 始点・終点の強調フラグ
     incMin: core.incMin ?? null,
     incCount: core.incCount ?? 0,
-    incSegments: detailIncDisplayedSegments(
-      core.incSegments || [], core.incCount ?? 0, core.incMin)
+    incSegments: detailIncHighlightSegments(
+      core.incSegments || [], core.incMin)
       .map((seg) => ({ fromSeq: seg.fromSeq, toSeq: seg.toSeq,
         from: seg.from ?? null, to: seg.to ?? null,
         origin: !!seg.origin, pseudo: !!seg.pseudo })),
@@ -2283,9 +2284,10 @@ function rankingDetailToApi(serviceDate, id, header, core, finalized) {
 // 4=みなし終点、8=通過時刻の巻き戻りで計算から除外）。
 // kind は "d"/"a" の文字列。
 // 最大増加区間は incMin・incCount（同点のヶ所数）と、強調表示する
-// 区間だけを incSegs [[始点seq, 終点seq, 始発区間か, みなし終点か]]
-// で持つ（2ヶ所なら両方、3ヶ所以上なら先頭のみ）。この項目が無い
-// 旧レコードは読み出し時に各停実績から再計算する。
+// 同点最大の全区間を incSegs [[始点seq, 終点seq, 始発区間か,
+// みなし終点か]] で持つ。この項目が無い旧レコードや、同点区間を
+// 先頭1ヶ所だけ保存していた旧レコードは、読み出し時に各停実績
+// から再計算して全区間を強調する。
 function rankingDetailArchiveRecord(header, core) {
   if (!core) return null;
   return {
@@ -2294,8 +2296,8 @@ function rankingDetailArchiveRecord(header, core) {
     veh: core.vehicleLabel || null,
     maxSeq: core.maxSeq ?? null, maxDelayMin: core.maxDelayMin ?? null,
     incMin: core.incMin ?? null, incCount: core.incCount ?? 0,
-    incSegs: detailIncDisplayedSegments(
-      core.incSegments || [], core.incCount ?? 0, core.incMin)
+    incSegs: detailIncHighlightSegments(
+      core.incSegments || [], core.incMin)
       .map((seg) => [seg.fromSeq, seg.toSeq,
         seg.origin ? 1 : 0, seg.pseudo ? 1 : 0]),
     terminusPseudo: !!core.terminusPseudo,
@@ -2377,14 +2379,21 @@ function rankingDetailRecordToApi(serviceDate, id, record, names) {
       }
     }
   }
-  // 最大増加区間の強調。保存済み区間があればそれを使い、無い旧
-  // レコードは各停実績から再計算する（過去日でも強調できる）。
+  // 最大増加区間の強調。各停実績から再計算した同点最大の全区間を
+  // 基本とする（同点区間を先頭1ヶ所だけ保存していた旧レコードでも
+  // 全区間を強調できる）。保存済み最大増加の方が大きい場合だけ
+  // 保存済み区間を使う（実績が詳細に残っていない等。その場合に
+  // 旧レコードで保存されていない同点区間は復元できない）。
   // 保存済み区間の端点が読み出し時の巻き戻り・異常注記調整で
   // 除外対象になっていたら再計算に切り替える
   {
-    let incSegments = null;
+    const computed = detailIncFromStops(core.stops);
+    let incSegments = computed.segments;
+    core.incMin = computed.incMin;
+    core.incCount = incSegments.length;
     if (Array.isArray(record.incSegs) && record.incSegs.length &&
-        Number.isFinite(record.incMin)) {
+        Number.isFinite(record.incMin) &&
+        (computed.incMin === null || computed.incMin < record.incMin)) {
       const bySeq = new Map(core.stops.map((st) => [st.seq, st]));
       const stored = record.incSegs.map((seg) => {
         const fromStop = bySeq.get(seg[0]);
@@ -2405,15 +2414,8 @@ function rankingDetailRecordToApi(serviceDate, id, record, names) {
           ? record.incCount : stored.length;
       }
     }
-    if (!incSegments) {
-      const computed = detailIncFromStops(core.stops);
-      incSegments = computed.segments;
-      core.incMin = computed.incMin;
-      core.incCount = incSegments.length;
-    }
     core.incSegments = incSegments;
-    markDetailIncStops(core.stops, incSegments,
-      core.incCount, core.incMin);
+    markDetailIncStops(core.stops, incSegments, core.incMin);
   }
   return rankingDetailToApi(serviceDate, id, record, core, true);
 }
