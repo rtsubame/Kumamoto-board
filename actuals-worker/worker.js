@@ -147,6 +147,10 @@ const RANKING_RETENTION_DAYS = 90;
 // rows_read が膨らむ（2026-12-15 朝、無料枠 5,000,000/日を超過し
 // 07:33〜09:00 JST に DO がブロックされた）。代わりに
 // k >= prefix AND k < prefixUpperBound(prefix) の範囲検索で索引を使う。
+// 同じ理由で、detailDay の日付一覧を取る SELECT DISTINCT substr(k,...)
+// のような保持中全行の走査も禁止（2026-12-17〜18、掃除の再実行と
+// 合わさって再び rows_read 無料枠を超過した）。日付で掃除する場合は
+// キーの日付順を使った範囲削除にすること。
 function prefixUpperBound(prefix) {
   return prefix.slice(0, -1) +
     String.fromCharCode(prefix.charCodeAt(prefix.length - 1) + 1);
@@ -3562,16 +3566,23 @@ export class ActualsStore {
         this.deleteDetailDay(dateStr);
       }
     }
-    // ランキングアーカイブと対になっていない詳細行も保持範囲で掃除する
-    const detailDates = this.sql.exec(
-      "SELECT DISTINCT substr(k, 11, 10) AS d FROM kv " +
-      "WHERE k >= 'detailDay:' AND k < 'detailDay;'")
-      .toArray().map((r) => r.d);
-    for (const dateStr of detailDates) {
-      if (!rankingDateRetained(dateStr, todayStr)) {
-        this.deleteDetailDay(dateStr);
-      }
-    }
+    // ランキングアーカイブと対になっていない詳細行も保持範囲で掃除する。
+    // detailDay は1日約4,100行×90日分あるため、日付一覧を取る
+    // DISTINCT substr(...) 走査は絶対にしない（保持中の全行を読む）。
+    // キーが detailDay:<YYYY-MM-DD>:<便ID> で日付順に並ぶことを使い、
+    // 保持範囲の外側だけを範囲削除する。削除対象が無い日は索引の
+    // 範囲確認だけで済み、保持中の行は読まない。
+    const retainedEarliest = addDaysStr(todayStr,
+      -(RANKING_RETENTION_DAYS - 1)) > RANKING_EARLIEST_DATE
+      ? addDaysStr(todayStr, -(RANKING_RETENTION_DAYS - 1))
+      : RANKING_EARLIEST_DATE;
+    this.sql.exec(
+      "DELETE FROM kv WHERE k >= 'detailDay:' AND k < ?",
+      `detailDay:${retainedEarliest}:`);
+    // 未来日付の詳細行（保持範囲外）も同様に範囲削除する
+    this.sql.exec(
+      "DELETE FROM kv WHERE k >= ? AND k < 'detailDay;'",
+      `detailDay:${addDaysStr(todayStr, 1)}:`);
     state.lastPurgeDate = todayStr;
     this.saveState(state);
   }
@@ -3579,7 +3590,19 @@ export class ActualsStore {
   loadState() {
     return this.getJson("state", { mode: "observing", emptyStreak: 0, lastEtaSeen: null, resumeAt: null });
   }
-  saveState(state) { this.putJson("state", state); }
+  saveState(state) {
+    // lastPurgeDate は purgeAndMigrateRanking が別途読み込んだ state へ
+    // 書くため、アラーム処理が開始時に読み込んだ古い state を終了時に
+    // 保存し直すと上書きで消え、掃除が毎分再実行されてしまう
+    // （2026-12-17〜18、rows_read 無料枠超過の主因）。保存直前に
+    // 読み直し、記録済みの新しい lastPurgeDate は巻き戻さない。
+    const stored = this.getJson("state", null);
+    if (stored && typeof stored.lastPurgeDate === "string" &&
+        stored.lastPurgeDate > (state.lastPurgeDate || "")) {
+      state.lastPurgeDate = stored.lastPurgeDate;
+    }
+    this.putJson("state", state);
+  }
 
   // --- デバッグモード用12時間前再現記録 ---
   // data.json の現在の版を確保する。版確認は data-version.json
