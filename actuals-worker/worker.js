@@ -455,8 +455,10 @@ function recordVehiclePositions(blob, op, feed, nowUnix, windowLo, windowHi) {
 //                         [{fs,ts,f,t,n,tm,te,sp,src}]（開始・終了
 //                         seq、開始・終了停名、停留所数、区間実績の
 //                         最初・最後の unix 秒、定刻所要秒、検知
-//                         方式 src="win"（時間窓）/"pos"（座標裏取り）。
-//                         旧蓄積分は te/src 無し。無ければ []。
+//                         方式 src="stamp"（一括刻印の証拠）/"pos"
+//                         （座標裏取り）。旧蓄積分は te/src 無し、
+//                         av=4 の蓄積分は src="win"（時間窓）の場合が
+//                         ある。無ければ []。
 //                         detectRankingAnomalies 参照）。除外するのは
 //                         異常区間の範囲内の実績だけ（区間の前後の
 //                         実績は通常どおり数える。2026-12-14 変更）
@@ -486,9 +488,13 @@ function recordVehiclePositions(blob, op, feed, nowUnix, windowLo, windowHi) {
 //   av                    異常区間除外ルールの版（2=区間のみ除外＋
 //                         終点無効化、3=区間の最後の停留所は正常に
 //                         戻った実績として数える。終点周りを除く、
-//                         4=時間窓＋座標裏取り検知）。
+//                         4=時間窓＋座標裏取り検知、5=一括刻印の
+//                         証拠必須＋座標裏取り。実際の通過時刻が
+//                         刻印されている実績は異常扱いしない）。
 //                         旧ルールで蓄積された便は、フィードに
-//                         残っていれば初回再評価で作り直す
+//                         残っていれば初回再評価で作り直し、当日分は
+//                         ブロブから再判定して誤って異常扱いになった
+//                         便も回復する（repairRankingAnomalyWindow）
 //   mv                    最大遅れ計算方式の版（2=発車原則・降車専用
 //                         と終点は到着）。旧方式で蓄積された到着最大が
 //                         新方式の候補外なら、フィードに残っている便は
@@ -581,7 +587,7 @@ function emptyRankingEntry(op) {
     fin: false, canc: false, termObs: false, eta: null, veh: null,
     lo: null, tsq: null, pv: null,
     run: false, p: null, vs: null, ans: [], tb: false, rb: [],
-    av: 4, mv: 2 };
+    av: 5, mv: 2 };
 }
 
 // ---------- 最大増加区間（同点区間を全て保持） ----------
@@ -950,19 +956,41 @@ function applyRankingEvent(e, seq, kind, delaySec, schedSec, stopName) {
   return min;
 }
 
-// 実績異常区間の検出（主判定は「実績の時間窓」、2026-12-17 変更）:
-// 連続する3停留所以上の代表実績時刻（発車、終点は到着）が60秒以内
-// の窓に収まり、かつその区間の定刻が表示分で合計3分以上ある区間は、
-// 車両側機器等の誤動作・通信途切れ復旧時の一括刻印で実績が信用
-// できない異常区間とする。
-// 従来条件は「同一の表示分に収まる」だったが、表示分の境界でランが
-// 割れるとすり抜けた（2026-12-17 牛深市民病院08:00発・本渡バス
-// センター行きで、天草中央総合病院前09:58:52・太田町09:58:52・
-// 本渡バスセンター09:59:36、定刻スパン3分の3停が44秒に圧縮されて
-// いたのに、同一表示分は2停だけで検知できず最大遅れ26分が残った）。
-// 同一表示分は60秒窓の部分集合なので、従来検知できていた区間は
-// 漏れない。定刻スパンの条件は従来どおり表示分の差で判定する
-// （定刻09:32→09:35 のような3分スパンを含む）。
+// 実績異常区間の検出（主判定は「一括刻印の証拠」、2026-12-17 修正）:
+// 実績異常区間は、欠測によりバス停通過が実際と異なる時刻で刻印
+// されてしまう問題への対策であり、実際の通過時刻が刻印されている
+// 実績を異常扱いにしてはいけない（ユーザー指示）。そのため、単に
+// 「短時間に集中している」だけでは検知せず、欠測復旧時の一括刻印
+// の証拠がある場合に限る。
+// 経緯: 当初は「連続3停以上が同一表示分＋定刻スパン表示分3分以上」
+// だったが、表示分の境界でランが割れるとすり抜けた（2026-12-17
+// 牛深市民病院08:00発・本渡バスセンター行きで、天草中央総合病院前
+// 09:58:52・太田町09:58:52・本渡バスセンター09:59:36、定刻スパン
+// 3分の3停が44秒に圧縮されていたのに同一表示分は2停だけだった）。
+// 次に「60秒以内の時間窓」へ一般化したが、定刻1分間隔の停留所を
+// 20秒間隔で実際に通過したような正常な実績まで拾い、2026-12-14
+// 実データで異常区間ありが大きく増えたため、証拠必須へ修正した。
+// 旧「同一表示分」条件も、停留所間隔が短く定刻に余裕がある区間を
+// 実際に速く通過した場合（例: グランド北入口→グランド前187mを
+// 23秒、→熊本テルサ前208mを22秒）を拾っていたため、そのままでは
+// 使わない。
+// 刻印の証拠は隣接する2停留所の代表実績（発車、終点は到着）の組で
+// 判定する。いずれも実際の通過では説明できない形に限る。
+// - 秒まで同一時刻で、定刻間隔が60秒以上（停留所座標が分かる場合は
+//   直線距離50m以上。同一地点のポール違い等を除く）。2026-12-14
+//   実データでは該当404組の停留所間距離は最小91m・中央値408mで、
+//   同一秒の通過は物理的にあり得ない
+// - 1〜2秒差で、定刻間隔60秒以上、停留所間直線距離200m以上
+//   （直線距離で360km/h以上。座標が無い場合は1秒差まで）
+// - 停留所間直線距離200m以上で、直線距離から求めた速度が
+//   120km/h超（実際の走行距離は直線より長いため、実速度はこれより
+//   さらに速くなる。2026-12-14実データの隣接組の直線速度は中央値
+//   約20km/h、99%点約61km/hで、120km/h超は刻印様の圧縮に限られる）
+// 証拠のある組を核に、その実績時刻から60秒以内にある前後の連続
+// 停留所まで区間を広げる（刻印ラン全体と、正常に戻った直後の
+// 停留所を区間の最後として含めるため。広げた先でさらに連鎖は
+// させない）。区間が3停以上で定刻表示分スパン3分以上の場合だけ
+// 異常区間とする。
 // 除外するのは異常区間そのものだけとし、区間より前の実績は実際の
 // 遅延として最大遅れ・最大増加の計算対象に戻す。区間より後の実績も
 // 従来どおり対象。さらに区間の最後の停留所は、刻印が終わって正常に
@@ -983,31 +1011,56 @@ function applyRankingEvent(e, seq, kind, delaySec, schedSec, stopName) {
 // 複数の異常区間が検知された場合はそれぞれの範囲を除外する。判定は
 // 観測のたびに再評価し、記録した区間は当日内に後退しない（フィードが
 // 後から修正しても、一度信用できないと判定した区間は除外したままに
-// する）。
-// 時間窓に届かない境界ケース（2停同一分＋終点近接など）は、車両
+// する。ただし検知条件の版が上がった場合は当日分を再判定し、証拠の
+// 無い区間は取り消して回復する）。
+// 証拠の組に届かない境界ケース（2停同一分＋終点近接など）は、車両
 // 座標による裏取りで追加検知する（detectCoordinateAnomalies 参照。
 // 座標が矛盾を示す場合だけ拾う片方向で、誤検知抑制には使わない）。
-// reps: seq昇順 [{seq, time(unix秒), sched(運行日開始からの秒), name}]
+// reps: seq昇順 [{seq, time(unix秒), sched(運行日開始からの秒), name,
+// pt([緯度*100000, 経度*100000]、無ければ null)}]
 // 異常区間の配列 [{fs, ts, f, t, n, tm, te, sp, src}]（fs/ts は
 // 開始・終了 seq、tm/te は区間実績の最初・最後の unix 秒、sp は
-// 定刻所要秒、src は "win"（時間窓）/ "pos"（座標裏取り））を返す。
+// 定刻所要秒、src は "stamp"（一括刻印の証拠）/ "pos"（座標裏取り））
+// を返す。
+function stampEvidencePair(a, b) {
+  const gap = b.time - a.time;
+  const schedGap = b.sched - a.sched;
+  const dist = (a.pt && b.pt)
+    ? haversineM(a.pt[0], a.pt[1], b.pt[0], b.pt[1]) : null;
+  if (gap === 0 && schedGap >= 60 && (dist === null || dist >= 50)) {
+    return true;
+  }
+  if (gap > 0 && gap <= 2 && schedGap >= 60 &&
+      (dist !== null ? dist >= 200 : gap <= 1)) {
+    return true;
+  }
+  if (gap > 0 && dist !== null && dist >= 200 &&
+      dist / gap * 3.6 > 120) {
+    return true;
+  }
+  return false;
+}
 function detectRankingAnomalies(reps) {
   const dispMin = (sec) => Math.floor(sec / 60);
   const intervals = []; // reps の index 区間 [i, j]
   let segStart = 0;
   const scanSegment = (segEnd) => { // [segStart, segEnd)
-    for (let i = segStart; i < segEnd; i++) {
-      let minT = reps[i].time, maxT = reps[i].time;
-      let j = i;
-      while (j + 1 < segEnd) {
-        const t = reps[j + 1].time;
-        const nextMin = Math.min(minT, t), nextMax = Math.max(maxT, t);
-        if (nextMax - nextMin > 60) break;
-        minT = nextMin; maxT = nextMax; j++;
+    for (let i = segStart; i + 1 < segEnd; i++) {
+      if (!stampEvidencePair(reps[i], reps[i + 1])) continue;
+      const mn = Math.min(reps[i].time, reps[i + 1].time);
+      const mx = Math.max(reps[i].time, reps[i + 1].time);
+      let lo = i, hi = i + 1;
+      while (lo > segStart &&
+          reps[lo - 1].time >= mn - 60 && reps[lo - 1].time <= mx + 60) {
+        lo--;
       }
-      if (j - i + 1 < 3) continue;
-      if (dispMin(reps[j].sched) - dispMin(reps[i].sched) < 3) continue;
-      intervals.push([i, j, minT, maxT]);
+      while (hi + 1 < segEnd &&
+          reps[hi + 1].time >= mn - 60 && reps[hi + 1].time <= mx + 60) {
+        hi++;
+      }
+      if (hi - lo + 1 < 3) continue;
+      if (dispMin(reps[hi].sched) - dispMin(reps[lo].sched) < 3) continue;
+      intervals.push([lo, hi]);
     }
   };
   for (let i = 1; i <= reps.length; i++) {
@@ -1016,9 +1069,9 @@ function detectRankingAnomalies(reps) {
       segStart = i;
     }
   }
-  // 重なる窓は1区間にまとめる（刻印ラン全体を1区間として扱う）
+  // 重なる区間は1区間にまとめる（刻印ラン全体を1区間として扱う）
   const hits = [];
-  for (const [i, j, minT, maxT] of intervals) {
+  for (const [i, j] of intervals) {
     const first = reps[i], last = reps[j];
     const prev = hits[hits.length - 1];
     if (prev && first.seq <= prev.ts) {
@@ -1028,14 +1081,17 @@ function detectRankingAnomalies(reps) {
         prev.n = prev.ts - prev.fs + 1;
         prev.sp = last.sched - reps[prev._i].sched;
       }
-      prev.tm = Math.min(prev.tm, minT);
-      prev.te = Math.max(prev.te, maxT);
+      prev.tm = Math.min(prev.tm,
+        ...reps.slice(i, j + 1).map((r) => r.time));
+      prev.te = Math.max(prev.te,
+        ...reps.slice(i, j + 1).map((r) => r.time));
       continue;
     }
+    const times = reps.slice(i, j + 1).map((r) => r.time);
     hits.push({ fs: first.seq, ts: last.seq, f: first.name, t: last.name,
       n: last.seq - first.seq + 1,
-      tm: minT, te: maxT,
-      sp: last.sched - first.sched, src: "win", _i: i });
+      tm: Math.min(...times), te: Math.max(...times),
+      sp: last.sched - first.sched, src: "stamp", _i: i });
   }
   for (const hit of hits) delete hit._i;
   return hits;
@@ -1063,15 +1119,16 @@ function anomalyLastCounted(range, terminusSeq) {
 }
 
 // ---------- 実績異常区間の座標裏取り（2026-12-17 追加） ----------
-// 時間窓（60秒）に届かない境界ケースだけを対象に、車両座標が
+// 一括刻印の証拠（秒まで同一等）に届かない境界ケースを対象に、
+// 車両座標が
 // 刻印時刻の停留所位置と矛盾する場合に追加で異常区間とみなす。
-// 座標が矛盾を示す場合だけ拾う片方向とし、時間窓ヒットの
+// 座標が矛盾を示す場合だけ拾う片方向とし、刻印証拠ヒットの
 // 誤検知抑制には使わない（欠測時は座標自体が来ないため、抑制
 // 条件にすると検知が漏れる。2026-12-17 実データ検証の結論）。
 // 候補: 連続2〜3停の代表実績で、定刻表示分スパン3分以上、実績の
 // 幅が120秒以内（終点で終わる区間は180秒以内。2停同一分＋終点が
-// 少し後、のような形を含む）。3停で60秒以内は時間窓が拾うため
-// 対象外。候補の全停留所について、次のいずれかで「その時刻に
+// 少し後、のような形を含む）。短時間に集中しているだけでは候補に
+// 過ぎず、候補の全停留所について、次のいずれかで「その時刻に
 // その停留所近くにいなかった」ことが示せた場合だけ異常とする。
 // - 刻印時刻±120秒以内に停留所500m以内の位置記録が無く、かつ
 //   最も近い時刻の位置記録が停留所から1km以上離れている
@@ -1193,7 +1250,6 @@ function coordinateCandidates(reps, terminusSeq) {
       if (dispMin(seg[len - 1].sched) - dispMin(seg[0].sched) < 3) continue;
       const times = seg.map((r) => r.time);
       const span = Math.max(...times) - Math.min(...times);
-      if (len === 3 && span <= 60) continue; // 時間窓の担当
       const limit = seg[len - 1].seq === terminusSeq ? 180 : 120;
       if (span > limit) continue;
       out.push(seg);
@@ -1309,12 +1365,15 @@ function processRankingEvents(e, meta, mt, events, vehSeq, nowUnix,
   // 捨てられていた実績（区間より前、区間の最後の停留所）や、汚染
   // された終点実績が最大値・最大増加に残っている可能性があるため、
   // 異常区間があった便は最大値・最大増加を無効化してこの観測の
-  // 実績から再計算する。フィードから消えた便はここを通らず旧値が
-  // 残る（当日分の蓄積済み便は repairRankingAnomalyLast でブロブ
-  // から補う。過去日の確定分は遡って再計算できない）。
-  if (!(e.av >= 3)) {
+  // 実績から再計算する。av=4（時間窓）の蓄積分は、実際の通過時刻が
+  // 刻印されている実績まで異常扱いになっている可能性があるため、
+  // 記録済み区間・終点無効化もいったん取り消して証拠必須の条件で
+  // 再判定する。フィードから消えた便はここを通らず旧値が残る
+  // （当日分の蓄積済み便は repairRankingAnomalyWindow がブロブから
+  // 再判定して回復する。過去日の確定分は遡って再計算できない）。
+  if (!(e.av >= 5)) {
     if (e.an || (e.ab !== null && e.ab !== undefined) ||
-        (e.ans && e.ans.length)) {
+        (e.ans && e.ans.length) || e.tb) {
       e.md = null; e.ms = null; e.mn = null; e.msc = null; e.mk = null;
       resetRankingInc(e);
     }
@@ -1323,11 +1382,7 @@ function processRankingEvents(e, meta, mt, events, vehSeq, nowUnix,
     delete e.an;
     delete e.ab;
   }
-  // av=3 以前の蓄積分も、記録済み異常区間は粘着性により保持したまま
-  // 時間窓＋座標裏取りで追加検知する（当日分の蓄積済み便は
-  // repairRankingAnomalyWindow が各停実績・座標から再判定する。
-  // 過去日の確定分は遡及できない）
-  e.av = 4;
+  e.av = 5;
   // 通過時刻の巻き戻り検出と、予測固定の撤回（未来へ修正された
   // イベント）への追随。巻き戻った停留所の実績と、未来へ修正された
   // 実績で作られた蓄積済みの最大値・最大増加は無効化し、この観測の
@@ -1410,6 +1465,8 @@ function processRankingEvents(e, meta, mt, events, vehSeq, nowUnix,
         seq: ev.seq, time: ev.time,
         sched: ev.seq === terminusSeq ? st[2] : st[3],
         name: meta.names[st[1]] ?? "",
+        pt: (Array.isArray(meta.pts) && Number.isInteger(st[4]) &&
+          st[4] >= 0) ? meta.pts[st[4]] : null,
       });
     }
     const reps = [...repTimeBySeq.values()].sort((a, b) => a.seq - b.seq);
@@ -1446,7 +1503,7 @@ function processRankingEvents(e, meta, mt, events, vehSeq, nowUnix,
         same.n = same.ts - same.fs + 1;
         same.tm = Math.min(same.tm, hit.tm);
         same.te = Math.max(same.te ?? same.tm, hit.te ?? hit.tm);
-        if (hit.src === "win") same.src = "win";
+        if (hit.src === "stamp") same.src = "stamp";
         else if (!same.src) same.src = hit.src;
         const spFrom = repSchedOf(same.fs), spTo = repSchedOf(same.ts);
         if (spFrom !== null && spTo !== null) same.sp = spTo - spFrom;
@@ -2071,12 +2128,17 @@ function repairRankingAnomalyLast(state, meta, blob, nowUnix) {
   return repaired;
 }
 
-// 時間窓＋座標裏取り検知（av=4、2026-12-17）の蓄積済み当日分への
-// 再判定。フィードに残っている便は processRankingEvents の再評価で
-// 追加検知されるが、既にフィードから消えた便は通らないため、各停
-// 実績ブロブと座標記録から再判定し、新たな異常区間が見つかった便
-// だけブロブの実績で作り直す（最大値・最大増加が新たに除外される
-// 区間由来なら無効化して再計算する処理は processRankingEvents 内）。
+// 一括刻印の証拠必須＋座標裏取り検知（av=5、2026-12-17 修正）の
+// 蓄積済み当日分への再判定。フィードに残っている便は
+// processRankingEvents の再評価で再判定されるが、既にフィードから
+// 消えた便は通らないため、各停実績ブロブと座標記録から再判定する。
+// - 新たな異常区間が見つかった便は、ブロブの実績で作り直す
+//   （最大値・最大増加が新たに除外される区間由来なら無効化して
+//   再計算する処理は processRankingEvents 内）
+// - av=5 より前の蓄積分で、証拠必須の条件では異常区間にならない
+//   区間が記録されている便（時間窓・同一表示分で実際の通過時刻まで
+//   異常扱いになった便）は、記録済み区間・終点無効化を取り消し、
+//   最大値・最大増加をブロブの実績から作り直して回復する
 // 座標の証拠は刻印時刻の後に届くこともあるため、av の版で
 // 打ち切らず観測ごとに再判定する（候補パターンが無い便は代表実績の
 // 走査だけで終わる）。過去日の確定分はブロブ・座標が残っていない
@@ -2106,9 +2168,11 @@ function repairRankingAnomalyWindow(state, meta, blob, nowUnix) {
           t > dayStart + 28 * 3600) continue;
       reps.push({ seq, time: t,
         sched: kind === "arr" ? st[2] : st[3],
-        name: meta.names[st[1]] ?? "" });
+        name: meta.names[st[1]] ?? "",
+        pt: (Array.isArray(meta.pts) && Number.isInteger(st[4]) &&
+          st[4] >= 0) ? meta.pts[st[4]] : null });
     }
-    if (reps.length < 2) { e.av = 4; continue; }
+    if (reps.length < 2) { e.av = 5; continue; }
     const hits = detectRankingAnomalies(reps);
     const track = coordinateCandidates(reps, terminusSeq).length
       ? posCtx.getTrack(id, e.op, e.veh || bt.vehLabel || null) : [];
@@ -2118,10 +2182,21 @@ function repairRankingAnomalyWindow(state, meta, blob, nowUnix) {
         hits.push(hit);
       }
     }
-    const newHits = hits.filter((hit) =>
-      !(e.ans || []).some((r) => hit.fs >= r.fs && hit.ts <= r.ts));
-    e.av = 4;
-    if (!newHits.length) continue;
+    hits.sort((a, b) => a.fs - b.fs || a.ts - b.ts);
+    const oldAns = Array.isArray(e.ans) ? e.ans : [];
+    const hasNew = hits.some((hit) =>
+      !oldAns.some((r) => hit.fs >= r.fs && hit.ts <= r.ts));
+    // 旧条件で記録された区間のうち、証拠必須の再判定で再現しない
+    // ものは、実際の通過時刻まで異常扱いになった区間として取り消す
+    const hasStale = !(e.av >= 5) && oldAns.some((r) =>
+      !hits.some((h) => r.fs >= h.fs && r.ts <= h.ts));
+    const termRep = reps.find((r) => r.seq === terminusSeq);
+    const tbJustified = hits.some((r) => r.ts >= terminusSeq - 1 ||
+      (termRep && termRep.time >= r.tm - 240 &&
+        termRep.time <= (r.te ?? r.tm) + 240));
+    const tbStale = !(e.av >= 5) && !!e.tb && !tbJustified;
+    e.av = 5;
+    if (!hasNew && !hasStale && !tbStale) continue;
     const events = [];
     for (const st of mt.s) {
       const seq = st[0];
@@ -2135,6 +2210,15 @@ function repairRankingAnomalyWindow(state, meta, blob, nowUnix) {
       }
     }
     const wasFin = e.fin;
+    if (hasStale || tbStale) {
+      // 誤って異常扱いになった区間を取り消し、除外されていた実績を
+      // 含めて最大値・最大増加を作り直す（単調更新のままでは
+      // 回復しないため、ここでいったん無効化する）
+      e.md = null; e.ms = null; e.mn = null; e.msc = null; e.mk = null;
+      resetRankingInc(e);
+      e.ans = [];
+      e.tb = false;
+    }
     if (processRankingEvents(e, meta, mt, events, bt.vehSeq ?? null,
         nowUnix, null,
         { id, label: e.veh || bt.vehLabel || null, posCtx })) {
@@ -4087,7 +4171,7 @@ export const __test = {
   accumulateRanking, emptyRanking, collapsePendingRanking,
   rankingDayToApi, selectRankingDays, delayMinutes, prevDateStr,
   feedHealthOf, normalizeRankingEntry, processRankingEvents,
-  detectRankingAnomalies, emptyRankingEntry,
+  detectRankingAnomalies, stampEvidencePair, emptyRankingEntry,
   archiveRankingState, noteRankingHealth, rankingDateRetained, addDaysStr,
   rankingDisplayRoute, refreshRankingDisplayFields, updateRankingPosition,
   rankingIncSchedSecFromMeta,
