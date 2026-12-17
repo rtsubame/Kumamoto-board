@@ -45,10 +45,15 @@ python3 build_data.py --download --out ../site/data.json
 - `ranking.json` は遅延ランキング用の全便メタ情報で、対象停留所を
   通らない便も含め、その運行日に運行する4事業者の全便（参考行は除く）が
   対象です。形式は `{serviceDate, generatedAt, names:[停留所名...],
+  pts:[[緯度*100000, 経度*100000]...]（停留所座標の辞書）,
   trips:{"<op>:<trip_id>":{r:系統表示名, o:始発地名, ot:始発発車秒,
   d:行先名, dt:終着到着秒, s:[[stop_sequence, namesのindex, 到着秒,
-  発車秒],...], np:[降車専用（pickup_type=1）のstop_sequence...]
+  発車秒, ptsのindex（座標が無ければ-1）],...],
+  np:[降車専用（pickup_type=1）のstop_sequence...]
   （ある便のみ）, of:営業所名（産交バス・熊本都市バスのみ）}}}`。
+  pts は遅延ランキングの実績異常区間の座標裏取りに使います
+  （2026-12-17 追加。同名でも乗り場ごとに座標が違うため名前辞書とは
+  別に辞書化）。
   np は最大遅れ・最大増加の代表実績を到着に
   する停留所の判定に使います。of は trips.txt の jp_office_id を
   office_jp.txt で解決した営業所名で、遅延ランキングの運行会社
@@ -61,7 +66,10 @@ python3 build_data.py --download --out ../site/data.json
   ディレクトリへ書くため `daily.yml` の変更なしで `site/` ごと
   デプロイされます。実測（2026-12-12土曜）: 3,362便・約2.95MB
   （gzip約683KB）。平日（2026-12-14月曜）は4,315便・約3.84MB
-  （gzip約864KB。rr 追加分を含む）でした
+  （gzip約864KB。rr 追加分を含む）でした。pts 追加後
+  （2026-12-17分をキャッシュ済みGTFSで生成）: 4,315便・
+  names 3,722・pts 5,885・約4.79MB（gzip約949KB）、
+  停留所147,061件すべてに座標がありました
 - 環状線（第一環状線O1-0/O2-0・中央環状線O3-0/O4-0）の連続運行ペアを
   `loop_timetable.json`（公式時刻表の「止＝熊本駅止め」マーク、2026-12-01改正）から
   事前計算し、`loopPairs`（次便ID→前便ID）と `loopTerminates`（止便ID一覧）として

@@ -80,6 +80,14 @@ function getSubOne(fields, num) {
   const s = getSub(fields, num);
   return s.length ? s[0] : null;
 }
+// fixed32 の float（VehiclePosition.position の latitude/longitude 用）
+function getFloat32(fields, num) {
+  const e = (fields.get(num) || []).find((x) => x.t === "fixed32");
+  if (!e || e.v.length < 4) return null;
+  const view = new DataView(e.v.buffer, e.v.byteOffset, 4);
+  const v = view.getFloat32(0, true);
+  return Number.isFinite(v) ? v : null;
+}
 
 function base64ToBytes(b64) {
   const bin = atob(b64);
@@ -153,6 +161,10 @@ function parseFeed(bytes) {
       // 4=current_status, 5=timestamp, 6=congestion_level, 7=stop_id, 8=vehicle
       const trip = parseTripDescriptor(getSubOne(vp, 1));
       const veh = getSubOne(vp, 8);
+      // Position: 1=latitude, 2=longitude（どちらも float）。
+      // 座標は遅延ランキングの実績異常区間の座標裏取りに使う
+      // （actuals-worker 側。フロント表示では使わない）。
+      const pos = getSubOne(vp, 2);
       if (trip.tripId) {
         result.vehicles.set(trip.tripId, {
           trip,
@@ -160,6 +172,11 @@ function parseFeed(bytes) {
           stopId: getStr(vp, 7),
           currentStatus: getVar(vp, 4) !== null ? Number(getVar(vp, 4)) : null, // 0=INCOMING_AT 1=STOPPED_AT 2=IN_TRANSIT_TO
           vehicleLabel: veh ? getStr(veh, 2) || getStr(veh, 1) : null,
+          // 位置時刻（timestamp）。欠測車両は古い座標・時刻のまま
+          // 残るため、使う側で鮮度チェックが必須
+          latitude: pos ? getFloat32(pos, 1) : null,
+          longitude: pos ? getFloat32(pos, 2) : null,
+          positionTimestamp: getVar(vp, 5) !== null ? Number(getVar(vp, 5)) : null,
         });
       }
       continue;

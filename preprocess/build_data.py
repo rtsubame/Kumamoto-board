@@ -82,6 +82,9 @@
   "serviceDate": "2026-12-12",
   "generatedAt": 1796... (unix秒),
   "names": ["停留所名", ...],   # s の第2要素が指す辞書
+  "pts": [[緯度*100000, 経度*100000], ...],  # s の第5要素が指す
+            # 停留所座標の辞書（整数。遅延ランキングの実績異常区間の
+            # 座標裏取り用。座標が無い停留所は第5要素が -1）
   "trips": {
     "<op>:<trip_id>": {
       "r": "系統表示名（フィード表記そのまま。スラッシュ併記は解決しない）",
@@ -90,7 +93,8 @@
       "of": "営業所名"（産交バス・熊本都市バスのみ。trips.txt の
             jp_office_id を office_jp.txt で解決。運行会社フィルター用。
             他事業者は省略）,
-      "s": [[stop_sequence, namesのindex, 到着秒, 発車秒], ...]  # 停車順
+      "s": [[stop_sequence, namesのindex, 到着秒, 発車秒, ptsのindex], ...]
+           # 停車順。第5要素は停留所座標（pts）の index（無ければ -1）
            # 到着秒は arrival_time（無ければ departure_time）、
            # 発車秒は departure_time（無ければ arrival_time）
     }, ...
@@ -874,6 +878,11 @@ def main():
     ranking_names = []
     ranking_name_index = {}
     ranking_trips = {}
+    # 停留所座標の辞書（遅延ランキングの実績異常区間の座標裏取り用）。
+    # 同名でも乗り場ごとに座標が違うため、名前辞書とは別に
+    # [緯度*100000, 経度*100000] の整数ペアで辞書化する
+    ranking_pts = []
+    ranking_pt_index = {}
 
     def ranking_name_idx(name):
         idx = ranking_name_index.get(name)
@@ -881,6 +890,20 @@ def main():
             idx = len(ranking_names)
             ranking_name_index[name] = idx
             ranking_names.append(name)
+        return idx
+
+    def ranking_pt_idx(lat, lon):
+        try:
+            key = (round(float(lat) * 100000), round(float(lon) * 100000))
+        except (TypeError, ValueError):
+            return -1
+        if key == (0, 0):
+            return -1
+        idx = ranking_pt_index.get(key)
+        if idx is None:
+            idx = len(ranking_pts)
+            ranking_pt_index[key] = idx
+            ranking_pts.append([key[0], key[1]])
         return idx
     yamabiko_gtfs_present = False  # やまびこ号復便GTFS便（駅前10:39発）の当日有無
     loop_trips = []       # 都市バスO系統便（連続運行ペア事前計算用）
@@ -907,10 +930,12 @@ def main():
                     active.add(r["service_id"])
                 elif r.get("exception_type") == "2":
                     active.discard(r["service_id"])
-        # --- 停留所名 ---
+        # --- 停留所名・座標 ---
         stops = {}
+        stop_coords = {}
         for r in rows(files, "stops.txt"):
             stops[r["stop_id"]] = r.get("stop_name", "")
+            stop_coords[r["stop_id"]] = (r.get("stop_lat"), r.get("stop_lon"))
         # --- 営業所（GTFS-JP: trips.jp_office_id + office_jp.txt）。
         # 運行会社フィルターで営業所でも絞り込めるのは産交バスと
         # 熊本都市バス（電鉄・熊本バスは営業所が1件のみのため省略） ---
@@ -973,11 +998,13 @@ def main():
                     r_no_pickup.append(int(r["stop_sequence"]))
                 arr = parse_hms(r.get("arrival_time"))
                 dep = parse_hms(r.get("departure_time"))
+                lat, lon = stop_coords.get(r["stop_id"], (None, None))
                 r_stops.append([
                     int(r["stop_sequence"]),
                     ranking_name_idx(stops.get(r["stop_id"], "")),
                     arr if arr is not None else dep,
                     dep if dep is not None else arr,
+                    ranking_pt_idx(lat, lon),
                 ])
             ranking_dest = stops.get(entries[-1]["stop_id"], "") or trow.get("trip_headsign", "")
             ranking_trips[f"{op}:{tid}"] = {
@@ -1161,6 +1188,7 @@ def main():
         "serviceDate": target.isoformat(),
         "generatedAt": generated_at,
         "names": ranking_names,
+        "pts": ranking_pts,
         "trips": ranking_trips,
     }
     ranking_path = os.path.join(os.path.dirname(os.path.abspath(args.out)), "ranking.json")
@@ -1168,11 +1196,13 @@ def main():
     with open(ranking_path, "wb") as f:
         f.write(ranking_raw)
     stats["ranking"] = {"trips": len(ranking_trips), "names": len(ranking_names),
+                        "pts": len(ranking_pts),
                         "bytes": len(ranking_raw),
                         "gzipBytes": len(gzip.compress(ranking_raw, 9))}
     print(f"wrote {ranking_path}: {len(ranking_raw)} bytes "
           f"(gzip {len(gzip.compress(ranking_raw, 9))} bytes), "
-          f"trips={len(ranking_trips)} names={len(ranking_names)}")
+          f"trips={len(ranking_trips)} names={len(ranking_names)} "
+          f"pts={len(ranking_pts)}")
     print(json.dumps(stats, ensure_ascii=False))
 
 
