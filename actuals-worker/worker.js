@@ -969,6 +969,25 @@ function delayMinutes(schedSec, delaySec) {
   return Math.floor((schedSec + delaySec) / 60) - Math.floor(schedSec / 60);
 }
 
+// みなし終点到着の妥当性（2026-12-19 ユーザー指摘）。途中で
+// フィードから消えた便（例: 阿蘇駅前16:00発→高千穂18:08着が
+// 16:26に消失）にも、確定日というだけで最後の観測時刻が終点
+// 到着とみなされ「102分早い」のような極端な早着になっていた。
+// 最後の観測が終点定刻より15分以上早い場合は、到着ではなく
+// 途中消失とみなしてみなし終点到着を適用しない（観測済み実績
+// のみで計算する）。根拠: 2026-12-14確定分のみなし終点1,936便
+// では早着幅の中央値約1.5分・99%点約7.2分で、15分以上早いのは
+// 11便（0.6%）だけだった（阿蘇〜高千穂等、途中消失が疑われる
+// 便が中心）。遅い側には上限を置かない（遅延便が終点手前で
+// 消えた場合も、最後の観測は実到着より早い側で安全側のため）。
+// 読み出し時（API変換・詳細生成・アーカイブ詳細読み出し）に
+// 判定するため、確定アーカイブ済みの過去日にもそのまま効く。
+const PSEUDO_TERMINUS_MAX_EARLY_SEC = 15 * 60;
+function pseudoTerminusPlausible(pseudoSec, destSchedSec) {
+  return Number.isFinite(pseudoSec) && Number.isFinite(destSchedSec) &&
+    pseudoSec >= destSchedSec - PSEUDO_TERMINUS_MAX_EARLY_SEC;
+}
+
 // メタの便 s（[[seq, namesのindex, 到着秒, 発車秒], ...]、seq昇順）から
 // seq の行を引く。通常は seq が1から連番なので直接参照で当たる。
 function metaStopOf(mt, seq) {
@@ -2723,6 +2742,7 @@ function rankingDayToApi(state, live, catSig = null) {
         Number.isFinite(e.lo) && Number.isFinite(e.dt) && e.d &&
         Number.isFinite(e.tsq) && dayStart !== null &&
         e.lo >= dayStart - 3600 && e.lo <= dayStart + 28 * 3600 &&
+        pseudoTerminusPlausible(e.lo - dayStart, e.dt) &&
         !(e.pv && Number.isFinite(e.pv.time) && e.lo < e.pv.time) &&
         !ansRanges.some((r) => r.ts >= e.tsq - 1)) {
       terminusPseudo = true;
@@ -2998,6 +3018,7 @@ function rankingDetailCore(meta, mt, blobTrip, entry, finalized, dayStart) {
       Number.isFinite(e.lo) && Number.isFinite(e.dt) &&
       Number.isFinite(e.tsq) && e.tsq === terminusSeq &&
       e.lo >= dayStart - 3600 && e.lo <= dayStart + 28 * 3600 &&
+      pseudoTerminusPlausible(e.lo - dayStart, e.dt) &&
       e.lo - dayStart >= prevActualMax &&
       !ansRanges.some((r) => r.ts >= terminusSeq - 1) &&
       (terminusStop.actual === null || terminusStop.rollback)) {
@@ -3221,6 +3242,32 @@ function rankingDetailRecordToApi(serviceDate, id, record, names) {
       inc: false, incStart: false, incEnd: false, incOrigin: false,
     })),
   };
+  // 極端なみなし早着の抑止（2026-12-19 ユーザー指摘）。確定
+  // アーカイブに保存済みのみなし終点でも、終点定刻より15分以上
+  // 早いものは途中消失とみなして外し、終点行は未観測に戻す
+  // （最大遅れ強調・最大増加はこの後の再計算で作り直される）。
+  {
+    const termStop = core.stops[core.stops.length - 1];
+    if (termStop && termStop.pseudo && termStop.actual !== null &&
+        !pseudoTerminusPlausible(termStop.actual, termStop.sched)) {
+      termStop.actual = null;
+      termStop.pseudo = false;
+      core.terminusPseudo = false;
+      if (core.maxSeq === termStop.seq) {
+        core.maxSeq = null;
+        core.maxDelayMin = null;
+        for (const st of core.stops) {
+          if (st.actual === null || st.anomaly ||
+              (st.invalid && !st.pseudo)) continue;
+          const min = delayMinutes(st.sched, st.actual - st.sched);
+          if (core.maxDelayMin === null || min > core.maxDelayMin) {
+            core.maxDelayMin = min;
+            core.maxSeq = st.seq;
+          }
+        }
+      }
+    }
+  }
   // 異常区間そのものを保存していない旧レコードは、保存済み各停
   // 実績（秒）から同一秒刻印で再判定して区間・除外範囲・回復停を
   // 復元する。再判定で拾えない区間（位置記録判定・旧仕様等）は
@@ -3347,7 +3394,9 @@ function rankingDetailRecordToApi(serviceDate, id, record, names) {
       const usableStop = (st) => st && !st.rollback && !st.anomaly &&
         !(st.invalid && !st.pseudo);
       if (stored.every((seg) =>
-          usableStop(seg.fromStop) && usableStop(seg.toStop))) {
+          usableStop(seg.fromStop) && usableStop(seg.toStop) &&
+          // 抑止された極端なみなし終点由来の区間は使わない
+          !(seg.pseudo && !core.terminusPseudo))) {
         incSegments = stored;
         core.incMin = record.incMin;
         core.incCount = Number.isFinite(record.incCount)
@@ -4765,6 +4814,7 @@ export const __test = {
   serviceDateOf, nextResumeUnix, isBeforeResume, dayStartUnix,
   accumulateRanking, emptyRanking, collapsePendingRanking,
   rankingDayToApi, selectRankingDays, delayMinutes, prevDateStr,
+  pseudoTerminusPlausible, PSEUDO_TERMINUS_MAX_EARLY_SEC,
   rankingCatSignature, rankingEntryCategory,
   feedHealthOf, normalizeRankingEntry, processRankingEvents,
   detectRankingAnomalies, stampEvidencePair, emptyRankingEntry,
