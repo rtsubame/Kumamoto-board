@@ -2196,10 +2196,12 @@ if (typeof document !== "undefined") {
   let rankingOperatorFilters = new Map(); // "op|office" -> {op, office}
   let rankingOperatorFilterOpen = false;
   // 便タップ詳細（各停留所の定刻・通過時刻・遅れ、車両番号）。
-  // 開閉状態と取得済み詳細は "運行日|便ID" キーで描画外に保持し、
-  // 定期更新の再描画でも開いたままにする。当日分の詳細は
-  // ランキング再取得のたびに破棄して取り直す（運行中便の追随）。
-  let rankingDetailOpen = new Set();
+  // スペース版と同じく全画面パネル（詳細オーバーレイ）で表示する。
+  // 選択中の便と取得済み詳細は描画外に保持し、定期更新の再描画でも
+  // 開いたままにする。当日分の詳細はランキング再取得のたびに
+  // 破棄して取り直す（運行中便の追随）。
+  let rankingDetailSelection = null; // {key, entry, rank, serviceDate}
+  let rankingEntryByKey = new Map(); // key -> {entry, rank, serviceDate}
   let rankingDetailCache = new Map(); // key -> {status, detail}
   const RANKING_DETAIL_URL = new URLSearchParams(location.search).get("rankingDetail")
     || "/api/ranking/detail";
@@ -2224,7 +2226,9 @@ if (typeof document !== "undefined") {
     } catch (e) {
       rankingDetailCache.set(key, { status: "error", detail: null });
     } finally {
-      if (viewMode === "ranking") render();
+      if (rankingDetailSelection && rankingDetailSelection.key === key) {
+        renderRankingDetailPanel(true);
+      }
     }
   }
   async function loadRanking(force) {
@@ -2250,6 +2254,12 @@ if (typeof document !== "undefined") {
       const todayKey = `${currentServiceDateStr()}|`;
       for (const key of [...rankingDetailCache.keys()]) {
         if (key.startsWith(todayKey)) rankingDetailCache.delete(key);
+      }
+      // 詳細パネルを開いたまま当日分を見ている場合は取り直す
+      if (rankingDetailSelection &&
+          rankingDetailSelection.key.startsWith(todayKey)) {
+        loadRankingDetail(rankingDetailSelection.serviceDate,
+          rankingDetailSelection.entry.id);
       }
       rankingError = false;
     } catch (e) {
@@ -2784,79 +2794,191 @@ if (typeof document !== "undefined") {
       new Date(Date.UTC(+m[1], +m[2] - 1, +m[3])).getUTCDay()];
     return `${+m[1]}年${+m[2]}月${+m[3]}日（${dow}）`;
   }
-  // 便タップ詳細: 全停留所の定刻・通過時刻・遅れと車両番号。
-  // 代表実績は最大遅れと同基準（原則発車、降車専用停留所と終点は
-  // 到着）で発／着を併記する。最大遅れ地点を強調し、最大増加区間は
-  // 始点・終点を別の色とバッジで強調する（同点最大の全区間を
-  // 同じように強調。便行の「他全○ヶ所」ルールは各停詳細には
-  // 適用しない）。バッジ・注記は停留所名と同じ行に収まる小さな
-  // インライン表示にし、行数を増やさない。異常区間内・
-  // 無効化した終点・みなし終点到着・通過時刻が巻き戻った停留所
-  // には注記を付ける。未観測
-  // 停留所は定刻のみ（通過時刻・遅れは空欄、推定で埋めない）。
+  // 便タップ詳細: スペース版と同じ全画面パネル表示（2026-12-18
+  // ユーザー指示でスペース版に統一）。ヘッダーは順位・事業者・系統・
+  // 閉じる、始発→終点、日付、営業所・車両番号、最大遅れと
+  // 「最大遅れ地点へ」ボタン。説明文の下に停留所／定刻／通過／遅れの
+  // 表を置く。代表実績は最大遅れと同基準（原則発車、降車専用
+  // 停留所と終点は到着）で発／着を併記する。最大増加区間は左端の
+  // 赤帯＋始点の「→」／終点の「最大増加+○分」バッジ（同点最大の
+  // 全区間を同じように強調。便行の「他全○ヶ所」ルールは各停詳細
+  // には適用しない。始発発車時点で最大の区間は始発に
+  // 「最大増加+○分」を表示）。最大遅れ地点は背景強調＋金色バッジ。
+  // 異常区間内・無効化した終点・みなし終点到着・通過時刻が
+  // 巻き戻った停留所には注記バッジを付ける。未観測停留所は
+  // 定刻のみ（通過時刻・遅れは空欄、推定で埋めない）。
   // 運行中便は観測済みまで実績、未通過は定刻のみ（予測なし）。
-  function rankingDetailHtml(e, serviceDate) {
-    const key = `${serviceDate || ""}|${e.id || ""}`;
-    if (!rankingDetailOpen.has(key)) return "";
-    let cached = rankingDetailCache.get(key);
+  function rankingDetailPanelHtml(sel) {
+    const e = sel.entry;
+    const serviceDate = sel.serviceDate;
+    let cached = rankingDetailCache.get(sel.key);
     if (!cached) {
       loadRankingDetail(serviceDate, e.id);
       cached = { status: "loading", detail: null };
     }
+    const d = cached.status === "ok" ? cached.detail : null;
+    const stops = d && Array.isArray(d.stops) ? d.stops : [];
+    const maxStop = stops.find((st) => st.max) || null;
+    const office = (d && d.office) || e.office || null;
+    const vehicle = d
+      ? (d.vehicleLabel
+        ? `<span class="rank-detail-meta-label">車両番号</span> <span class="tnum">${escapeHtml(d.vehicleLabel)}</span>`
+        : `<span class="rank-detail-meta-label">車両番号</span> 観測できていません`)
+      : `<span class="rank-detail-meta-label">車両番号</span> 読み込み中…`;
+    const metaLine =
+      (office
+        ? `<span><span class="rank-detail-meta-label">営業所</span> <strong>${escapeHtml(office)}</strong></span>`
+        : "") +
+      `<span>${vehicle}</span>`;
+    const maxDelayMin = Number.isFinite(e.maxDelayMin)
+      ? e.maxDelayMin : (d ? d.maxDelayMin : null);
+    const tc = tierClass(maxDelayMin);
+    const maxBadge = `<span class="${tc ? "delay-chip " + tc : "delay-plain st-ontime"} rank-detail-max-chip">${delayLabel(maxDelayMin)}</span>`;
+    const maxKind = maxStop ? maxStop.kind : e.maxKind;
+    const maxLine = `<div class="rank-detail-maxline">` +
+      `<span class="rank-detail-meta-label">最大遅れ：</span>${maxBadge}` +
+      `<strong>${escapeHtml(e.maxStop || (maxStop && maxStop.name) || "")}</strong>` +
+      `<span class="rank-detail-meta-label">定刻<span class="tnum">${fmtTime(e.maxStopSched ?? (maxStop && maxStop.sched))}</span>${maxKind === "arr" ? "着" : "発"}</span>` +
+      (e.maxPseudo
+        ? `<span class="rank-detail-meta-label">（最後に観測した運行中の時刻を到着とみなして計算）</span>`
+        : "") +
+      `</div>` +
+      (maxStop
+        ? `<button class="rank-detail-jump" data-rank-detail-jump="1" type="button">最大遅れ地点へ</button>`
+        : "");
+    const head = `<div class="rank-detail-head">` +
+      `<div class="rank-detail-top">` +
+        `<span class="rank-detail-rank tnum">${sel.rank}位</span>` +
+        opChip(e.op, false) +
+        (e.route
+          ? `<span class="route-chip rank-detail-route">${escapeHtml(e.route)}</span>`
+          : "") +
+        `<button class="rank-detail-close" data-rank-detail-close="1" type="button">閉じる</button>` +
+      `</div>` +
+      `<div class="rank-detail-title">` +
+        `<strong>${escapeHtml(e.origin || "")}</strong> ` +
+        `<span class="rank-detail-meta-label"><span class="tnum">${fmtTime(e.originTime)}</span>発</span> → ` +
+        `<strong>${escapeHtml(e.dest || "")}</strong> ` +
+        `<span class="rank-detail-meta-label"><span class="tnum">${fmtTime(e.destTime)}</span>着</span>` +
+      `</div>` +
+      `<div class="rank-detail-date">${escapeHtml(fmtServiceDate(serviceDate))}</div>` +
+      `<div class="rank-detail-meta">${metaLine}</div>` +
+      maxLine +
+      `</div>`;
     if (cached.status === "loading") {
-      return `<div class="rank-detail"><div class="rank-detail-note">各停留所の実績を読み込み中…</div></div>`;
+      return head +
+        `<div class="rank-detail-note">各停留所の実績を読み込み中…</div>`;
     }
     if (cached.status === "unavailable") {
-      return `<div class="rank-detail"><div class="rank-detail-note">この日の各停留所の実績は保存されていません（各停実績の記録は2026年12月14日途中からで、完全な記録は2026年12月15日運行日からです。過去日へは遡れません）。</div></div>`;
+      return head +
+        `<div class="rank-detail-note">この日の各停留所の実績は保存されていません（各停実績の記録は2026年12月14日途中からで、完全な記録は2026年12月15日運行日からです。過去日へは遡れません）。</div>`;
     }
-    if (cached.status !== "ok" || !cached.detail) {
-      return `<div class="rank-detail"><div class="rank-detail-note">各停留所の実績を取得できませんでした。便をタップし直すと再取得します。</div></div>`;
+    if (!d) {
+      return head +
+        `<div class="rank-detail-note">各停留所の実績を取得できませんでした。閉じて便をタップし直すと再取得します。</div>`;
     }
-    const d = cached.detail;
-    const veh = d.vehicleLabel
-      ? `車両番号：${escapeHtml(d.vehicleLabel)}`
-      : "車両番号は観測できていません";
-    const rows = (d.stops || []).map((st) => {
+    const incMin = Number.isFinite(d.incMin) ? d.incMin : e.incMin;
+    const rows = stops.map((st, i) => {
       const kindLabel = st.kind === "arr" ? "着" : "発";
       const actual = Number.isFinite(st.actual)
         ? `<span class="tnum">${fmtTime(st.actual)}</span>` : "";
       let delay = "";
       if (Number.isFinite(st.delayMin)) {
-        delay = st.delayMin > 0 ? `${st.delayMin}分遅れ`
-          : st.delayMin < 0 ? `${-st.delayMin}分早着` : "定刻";
+        if (st.delayMin > 0) {
+          const stc = tierClass(st.delayMin);
+          delay = `<span class="${stc ? "delay-chip " + stc : "delay-plain"} rank-detail-delay">${st.delayMin}分遅れ</span>`;
+        } else if (st.delayMin < 0) {
+          delay = `<span class="rank-detail-ontime tnum">${-st.delayMin}分早着</span>`;
+        } else {
+          delay = `<span class="rank-detail-ontime">定刻</span>`;
+        }
       }
-      // バッジ・注記は短い表記で停留所名の横にインライン表示し、
-      // 行の高さを増やさない（全文は title と詳細下部の説明で補う）
-      const notes = [];
-      if (st.max) notes.push(`<span class="rank-detail-max-badge">最大遅れ</span>`);
+      // 停留所名と同じ行のバッジ: 始発・終点、最大増加区間の
+      // 始点「→」・終点「最大増加+○分」（始発時点は始発に表示）
+      const badges = [];
+      if (i === 0) {
+        badges.push(`<span class="rank-detail-badge rank-detail-badge-origin">始発</span>`);
+      }
       if (st.incOrigin) {
-        notes.push(`<span class="rank-detail-inc-badge" title="最大増加（始発発車時点）">最大増加・始発</span>`);
-      } else if (st.incStart && st.incEnd) {
-        notes.push(`<span class="rank-detail-inc-badge" title="最大増加区間の始点と終点">増加始点・終点</span>`);
-      } else if (st.incStart) {
-        notes.push(`<span class="rank-detail-inc-badge" title="最大増加区間始点">増加始点</span>`);
-      } else if (st.incEnd) {
-        notes.push(`<span class="rank-detail-inc-badge" title="最大増加区間終点">増加終点</span>`);
+        badges.push(`<span class="rank-detail-badge rank-detail-badge-inc" title="最大増加（始発発車時点）">最大増加+${incMin}分</span>`);
+      } else {
+        if (st.incEnd) {
+          badges.push(`<span class="rank-detail-badge rank-detail-badge-inc" title="最大増加区間の終点">最大増加+${incMin}分</span>`);
+        }
+        if (st.incStart) {
+          badges.push(`<span class="rank-detail-badge rank-detail-badge-inc" title="最大増加区間の始点（次停留所へ）">→</span>`);
+        }
       }
-      if (st.anomaly) notes.push(`<span class="rank-detail-flag" title="実績異常区間（一括刻印とみられる記録・計算から除外）">異常区間・除外</span>`);
-      if (st.invalid) notes.push(`<span class="rank-detail-flag" title="終点到着実績は異常区間の影響を受けた可能性があるため除外">終点除外</span>`);
-      if (st.pseudo) notes.push(`<span class="rank-detail-flag" title="最後に観測した運行中の時刻を到着とみなして計算">みなし到着</span>`);
-      if (st.rollback) notes.push(`<span class="rank-detail-flag" title="通過時刻が前停留所より早いため計算から除外">巻き戻り・除外</span>`);
+      if (i === stops.length - 1 && stops.length > 1) {
+        badges.push(`<span class="rank-detail-badge rank-detail-badge-terminus">終点</span>`);
+      }
+      // 停留所名の下の注記バッジ: 最大遅れ・異常区間等の除外・
+      // みなし終点到着・巻き戻り
+      const flags = [];
+      if (st.max) flags.push(`<span class="rank-detail-max-badge">最大遅れ</span>`);
+      if (st.anomaly) flags.push(`<span class="rank-detail-flag" title="実績異常区間（一括刻印とみられる記録・計算から除外）">異常区間・除外</span>`);
+      if (st.invalid) flags.push(`<span class="rank-detail-flag" title="終点到着実績は異常区間の影響を受けた可能性があるため除外">終点除外</span>`);
+      if (st.pseudo || (i === stops.length - 1 && e.terminusPseudo)) {
+        flags.push(`<span class="rank-detail-flag rank-detail-flag-pseudo" title="最後に観測した運行中の時刻を到着とみなして計算">みなし終点到着</span>`);
+      }
+      if (st.rollback) flags.push(`<span class="rank-detail-flag" title="通過時刻が前停留所より早いため計算から除外">巻き戻り・除外</span>`);
       return `<div class="rank-detail-row${st.max ? " rank-detail-max" : ""}${st.inc ? " rank-detail-inc" : ""}">` +
-        `<span class="rank-detail-stop">${escapeHtml(st.name || "")}` +
-        (notes.length ? `<span class="rank-detail-flags">${notes.join("")}</span>` : "") +
+        `<span class="rank-detail-stop"><span class="rank-detail-stop-line">` +
+        `<strong>${escapeHtml(st.name || "")}</strong>` +
+        (badges.length ? badges.join("") : "") +
         `</span>` +
-        `<span class="tnum">${fmtTime(st.sched)}${kindLabel}</span>` +
+        (flags.length
+          ? `<span class="rank-detail-flags">${flags.join("")}</span>` : "") +
+        `</span>` +
+        `<span class="tnum">${fmtTime(st.sched)} <span class="rank-detail-kind">${kindLabel}</span></span>` +
         `<span>${actual}</span>` +
-        `<span class="tnum">${delay}</span>` +
+        `<span>${delay}</span>` +
         `</div>`;
     }).join("");
-    return `<div class="rank-detail">` +
-      `<div class="rank-detail-head">各停留所の定刻・通過時刻・遅れ（${veh}）</div>` +
+    return head +
+      `<div class="rank-detail-explain">` +
+      `<p>時刻は発車（降車専用・終点は到着）。未観測は定刻のみ。</p>` +
+      `<p>赤帯＝最大増加区間（同点全区間・「→」から次停留所へ、始発時点は始発に表示）／背景＝最大遅れ地点。</p>` +
+      `</div>` +
       `<div class="rank-detail-row rank-detail-cols"><span>停留所</span><span>定刻</span><span>通過</span><span>遅れ</span></div>` +
-      rows +
-      `<div class="rank-detail-note">「増加始点／終点」は最大増加区間の始点・終点（同点全区間）、「最大増加・始発」は始発発車時点で最大。「異常区間・除外」「巻き戻り・除外」「終点除外」は計算から除外した実績、「みなし到着」は最後に観測した運行中時刻を到着とみなした終点。通過は発車実績、降車専用・終点は到着実績。未観測は定刻のみ。</div>` +
-      `</div>`;
+      rows;
+  }
+  // 詳細パネルの再描画。preserveScroll の場合はオーバーレイの
+  // スクロール位置を保つ（当日分の取り直しで位置を失わないため）
+  function renderRankingDetailPanel(preserveScroll) {
+    if (!rankingDetailSelection) return;
+    const overlay = $("detail-overlay");
+    const top = preserveScroll ? overlay.scrollTop : 0;
+    $("detail-panel").innerHTML =
+      rankingDetailPanelHtml(rankingDetailSelection);
+    bindRankingDetailButtons();
+    overlay.scrollTop = top;
+  }
+  function openRankingDetail(key) {
+    const sel = rankingEntryByKey.get(key);
+    if (!sel) return;
+    detailKey = null;
+    rankingDetailSelection = sel;
+    const cached = rankingDetailCache.get(key);
+    if (!cached || cached.status === "error") {
+      rankingDetailCache.delete(key);
+      loadRankingDetail(sel.serviceDate, sel.entry.id);
+    }
+    renderRankingDetailPanel(false);
+    $("detail-overlay").classList.add("open");
+    $("detail-overlay").scrollTop = 0;
+  }
+  function bindRankingDetailButtons() {
+    const panel = $("detail-panel");
+    const closeBtn = panel.querySelector("[data-rank-detail-close]");
+    if (closeBtn) closeBtn.onclick = closeDetail;
+    const jumpBtn = panel.querySelector("[data-rank-detail-jump]");
+    if (jumpBtn) {
+      jumpBtn.onclick = () => {
+        const target = panel.querySelector(".rank-detail-max");
+        if (target) target.scrollIntoView({ block: "center" });
+      };
+    }
   }
   function rankingEntryHtml(e, rank, serviceDate) {
     // 3行構成: 1行目 順位・運行会社・系統番号・始発→終点（マーキーなし、
@@ -2923,7 +3045,7 @@ if (typeof document !== "undefined") {
     const incHtml = incLines
       .map((line) => `<div class="rank-sub">${line}</div>`).join("");
     const detailKey = `${serviceDate || ""}|${e.id || ""}`;
-    const detailOpen = rankingDetailOpen.has(detailKey);
+    rankingEntryByKey.set(detailKey, { key: detailKey, entry: e, rank, serviceDate });
     return `<div class="rank-row rank-row-tap" data-rank-trip="${escapeHtml(detailKey)}" data-rank-trip-date="${escapeHtml(serviceDate || "")}" data-rank-trip-id="${escapeHtml(e.id || "")}" title="タップで各停留所の定刻・通過時刻・遅れを表示">` +
       `<div class="rank-main">` +
         `<span class="rank-no tnum">${rank}</span>` +
@@ -2943,8 +3065,7 @@ if (typeof document !== "undefined") {
           `<div class="rank-sub">${maxLine.join("")}</div>`
         : `<div class="rank-sub">${headLine.concat(maxLine).join("")}</div>`) +
       incHtml +
-      `<div class="rank-sub"><button class="rank-ref-badge" data-rank-detail-toggle="${escapeHtml(detailKey)}" type="button" aria-expanded="${detailOpen}">各停実績 ${detailOpen ? "△" : "▽"}</button></div>` +
-      rankingDetailHtml(e, serviceDate) +
+      `<div class="rank-sub"><button class="rank-ref-badge" data-rank-detail-toggle="${escapeHtml(detailKey)}" type="button">各停実績</button></div>` +
     `</div>`;
   }
   function rankingAggHtml(title, groups, isRoute, id) {
@@ -2980,7 +3101,7 @@ if (typeof document !== "undefined") {
     notes.push("当日・前日のほか2026年12月13日以降は日付指定可（90日保持、古い分は削除）。確定済みは「確定」表示。フィルター並びは運行中・時間帯・運行会社・系統で、異種同士はAND。系統・運行会社は複数選択（いずれかに合う便が対象）、産交・都市バスは営業所でも可。会社全体＋その営業所は会社全体が対象。営業所情報なしは営業所選択時に対象外、会社全体選択時に対象。集計はフィルターにかかわらず全便が母数です。");
     notes.push("時間帯フィルターは最大増加区間の終点時刻（始発最大は始発時刻、同点はいずれかの終点）が選択時間帯（1時間刻み・複数可）に入る便のみ。定刻／実績基準を選択可。最大増加なし・基準時刻なし（追加前の実績時刻など）は対象外です。");
     notes.push("運行中フィルターは現在運行中の便のみ。系統・時間帯・運行会社と併用可。過去日・確定日は使えず、前日・過去日へ切替で自動解除されます。");
-    notes.push("便タップで全停の定刻・通過時刻・遅れ・車両番号。通過は発車実績、降車専用・終点は到着実績（発／着併記）。最大遅れを強調し、最大増加区間は始点・終点を別色で同点全区間を強調。異常区間・終点除外・みなし到着は注記。巻き戻り実績は予測固定とみなして除外・注記（終点巻き戻りはみなし対象に戻すが、最後の観測が手前実績より早ければみなしません）。未観測は定刻のみで空欄（推定しません）。運行中は観測済み実績・未通過は定刻のみ（予測なし）。車両番号は観測時のみ。各停記録は2026年12月14日途中から、完全な記録は12月15日からで、それ以前は表示できません。");
+    notes.push("便タップで全停の定刻・通過時刻・遅れ・営業所・車両番号を全画面パネルで表示。通過は発車実績、降車専用・終点は到着実績（発／着併記）。最大遅れ地点は背景で強調し「最大遅れ地点へ」で移動でき、最大増加区間は赤帯と始点「→」・終点「最大増加+○分」で同点全区間を強調（始発時点は始発に表示）。異常区間・終点除外・みなし終点到着は注記。巻き戻り実績は予測固定とみなして除外・注記（終点巻き戻りはみなし対象に戻すが、最後の観測が手前実績より早ければみなしません）。未観測は定刻のみで空欄（推定しません）。運行中は観測済み実績・未通過は定刻のみ（予測なし）。車両番号は観測時のみ。各停記録は2026年12月14日途中から、完全な記録は12月15日からで、それ以前は表示できません。");
     notes.push("円グラフは0〜2分（遅延なし含む、実績なし除く）・3〜5分・以降5分ずつ。末尾は残り合計2%未満の範囲を「○分以上」に集約。母数は観測全便、フィルター時はフィルター後（時間帯時は最大増加時刻がない便は母数外）。系統別・事業者別集計は全便が母数です。");
     if (view) {
       if (view.health && view.health.staleObservations > 0) {
@@ -3538,6 +3659,7 @@ if (typeof document !== "undefined") {
 
   // --- 詳細 ---
   function openDetail(key) {
+    rankingDetailSelection = null;
     detailKey = key;
     loadActuals(false); // 詳細を開いた時に実績を最新化（60秒スロットル）
     renderDetail();
@@ -3545,6 +3667,7 @@ if (typeof document !== "undefined") {
   }
   function closeDetail() {
     detailKey = null;
+    rankingDetailSelection = null;
     $("detail-overlay").classList.remove("open");
   }
   function predText(row, dayStart) {
@@ -3874,19 +3997,8 @@ if (typeof document !== "undefined") {
       }
       const tripRow = ev.target.closest("[data-rank-trip]");
       if (tripRow) {
-        const key = tripRow.getAttribute("data-rank-trip");
-        if (rankingDetailOpen.has(key)) {
-          rankingDetailOpen.delete(key);
-        } else {
-          rankingDetailOpen.add(key);
-          const cached = rankingDetailCache.get(key);
-          if (!cached || cached.status === "error") {
-            rankingDetailCache.delete(key);
-            loadRankingDetail(tripRow.getAttribute("data-rank-trip-date"),
-              tripRow.getAttribute("data-rank-trip-id"));
-          }
-        }
-        render();
+        // 便タップでスペース版と同じ全画面の便詳細パネルを開く
+        openRankingDetail(tripRow.getAttribute("data-rank-trip"));
         return;
       }
       const el = ev.target.closest("[data-dep]");
