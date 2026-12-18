@@ -85,6 +85,13 @@
   "pts": [[緯度*100000, 経度*100000], ...],  # s の第5要素が指す
             # 停留所座標の辞書（整数。遅延ランキングの実績異常区間の
             # 座標裏取り用。座標が無い停留所は第5要素が -1）
+  "catSig": {  # GTFS収録全便（運行日によらない）の区分署名→区分。
+            # 署名は事業者・系統生コード・始発地・始発発車秒・終着地・
+            # 終着到着秒を \u001f で連結したもの。区分が記録されて
+            # いない旧蓄積分（過去日）を読み出し時に区分付けする用。
+            # 同じ署名で区分が食い違う便がある署名は含めない
+    "<署名>": "intercity" | "airport" | "city" | "noncity", ...
+  },
   "trips": {
     "<op>:<trip_id>": {
       "r": "系統表示名（フィード表記そのまま。スラッシュ併記は解決しない）",
@@ -446,8 +453,11 @@ def point_in_kumamoto_city(lat, lon):
 
 
 def ranking_category(label, raw_code, long_name, parent_route_id,
-                     stop_coords):
-    """便の区分を返す。stop_coords は [(lat, lon), ...]（停車順）。"""
+                     stop_coords=(), has_city_stop=None):
+    """便の区分を返す。stop_coords は [(lat, lon), ...]（停車順）。
+
+    has_city_stop が与えられた場合は座標列の代わりにそれで
+    市内停留所の有無を判定する（全便分の署名生成用）。"""
     code = (raw_code or "").strip()
     parent = (parent_route_id or "").strip()
     route = long_name or ""
@@ -457,10 +467,28 @@ def ranking_category(label, raw_code, long_name, parent_route_id,
     if (label in INTERCITY_LABELS or parent in INTERCITY_PARENT_IDS
             or (parent == "741" and code == "特急")):
         return "intercity"
+    if has_city_stop is not None:
+        return "city" if has_city_stop else "noncity"
     for lat, lon in stop_coords:
         if point_in_kumamoto_city(lat, lon):
             return "city"
     return "noncity"
+
+
+# 区分署名の区切り文字。蓄積 Worker 側の rankingCatSignature と揃える。
+CAT_SIG_SEP = "\u001f"
+
+
+def ranking_cat_signature(op, raw_code, origin, origin_time, dest, dest_time):
+    """区分が記録されていない旧蓄積分を後から区分付けするための署名。
+
+    便IDは曜日パターンごとに変わる（平日便と土日便で別ID）ため、
+    事業者・系統生コード・始発地・始発発車秒・終着地・終着到着秒の
+    組で照合する。アーカイブ entry にはこの全項目が残っている。
+    """
+    return CAT_SIG_SEP.join(
+        [op, raw_code or "", origin or "", str(origin_time),
+         dest or "", str(dest_time)])
 
 
 # ---------------------------------------------------------------------------
@@ -963,6 +991,9 @@ def main():
     ranking_names = []
     ranking_name_index = {}
     ranking_trips = {}
+    # 区分署名（GTFS収録全便分。過去日の旧蓄積分の区分付け用）
+    ranking_cat_sig = {}
+    ranking_cat_sig_ambiguous = set()
     # 停留所座標の辞書（遅延ランキングの実績異常区間の座標裏取り用）。
     # 同名でも乗り場ごとに座標が違うため、名前辞書とは別に
     # [緯度*100000, 経度*100000] の整数ペアで辞書化する
@@ -1040,16 +1071,71 @@ def main():
             route_parent[r["route_id"]] = r.get("jp_parent_route_id", "") or ""
         # --- 便 ---
         trips = {}
+        trips_all = {}
         for r in rows(files, "trips.txt"):
+            trips_all[r["trip_id"]] = r
             if r["service_id"] in active:
                 trips[r["trip_id"]] = r
+        # 停留所ごとの市域内判定（全便分の署名生成で繰り返し使う）
+        stop_in_city = {
+            sid: point_in_kumamoto_city(lat, lon)
+            for sid, (lat, lon) in stop_coords.items()}
         # --- 停車順序 ---
+        # あわせて全便（運行日によらない）の始発・終着と市内停留所の
+        # 有無を集め、区分署名を作る。便IDは曜日パターンごとに変わる
+        # ため、過去日の旧蓄積分は署名で照合する（2026-12-19）。
         seq = {}
+        cat_info = {}  # trip_id -> [最小seq行, 最大seq行, 市内停留所あり]
         for r in rows(files, "stop_times.txt"):
-            t = trips.get(r["trip_id"])
+            tid = r["trip_id"]
+            if tid in trips_all:
+                sq = int(r["stop_sequence"])
+                info = cat_info.get(tid)
+                if info is None:
+                    info = cat_info[tid] = [r, r, False]
+                if sq < int(info[0]["stop_sequence"]):
+                    info[0] = r
+                if sq > int(info[1]["stop_sequence"]):
+                    info[1] = r
+                if not info[2] and stop_in_city.get(r["stop_id"]):
+                    info[2] = True
+            t = trips.get(tid)
             if t is None:
                 continue
-            seq.setdefault(r["trip_id"], []).append(r)
+            seq.setdefault(tid, []).append(r)
+        for tid, trow in trips_all.items():
+            info = cat_info.get(tid)
+            if info is None:
+                continue
+            first, last, has_city = info
+            f_arr = parse_hms(first.get("arrival_time"))
+            f_dep = parse_hms(first.get("departure_time"))
+            l_arr = parse_hms(last.get("arrival_time"))
+            l_dep = parse_hms(last.get("departure_time"))
+            origin = stops.get(first["stop_id"], "")
+            dest = (stops.get(last["stop_id"], "")
+                    or trow.get("trip_headsign", ""))
+            label = ranking_route_label(
+                route_code.get(trow["route_id"], ""),
+                route_long.get(trow["route_id"], ""), dest)
+            cat = ranking_category(
+                label, route_code.get(trow["route_id"], ""),
+                route_long.get(trow["route_id"], ""),
+                route_parent.get(trow["route_id"], ""),
+                has_city_stop=has_city)
+            sig = ranking_cat_signature(
+                op, route_code.get(trow["route_id"], ""), origin,
+                f_dep if f_dep is not None else f_arr, dest,
+                l_arr if l_arr is not None else l_dep)
+            if sig in ranking_cat_sig_ambiguous:
+                continue
+            prev = ranking_cat_sig.get(sig)
+            if prev is not None and prev != cat:
+                # 同じ署名で区分が食い違う場合は誤分類を避けて外す
+                del ranking_cat_sig[sig]
+                ranking_cat_sig_ambiguous.add(sig)
+            else:
+                ranking_cat_sig[sig] = cat
         kept = 0
         dep_count = {p: 0 for p in TARGET_PARENTS}
         kept_route_ids = set()
@@ -1283,6 +1369,7 @@ def main():
         "generatedAt": generated_at,
         "names": ranking_names,
         "pts": ranking_pts,
+        "catSig": ranking_cat_sig,
         "trips": ranking_trips,
     }
     ranking_path = os.path.join(os.path.dirname(os.path.abspath(args.out)), "ranking.json")
@@ -1290,6 +1377,8 @@ def main():
     with open(ranking_path, "wb") as f:
         f.write(ranking_raw)
     stats["ranking"] = {"trips": len(ranking_trips), "names": len(ranking_names),
+                        "catSig": len(ranking_cat_sig),
+                        "catSigAmbiguous": len(ranking_cat_sig_ambiguous),
                         "pts": len(ranking_pts),
                         "bytes": len(ranking_raw),
                         "gzipBytes": len(gzip.compress(ranking_raw, 9))}

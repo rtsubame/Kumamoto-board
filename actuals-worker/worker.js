@@ -67,7 +67,11 @@
 //   生コードは rr に分けて保持する。
 //   保存キー: "ranking"（当日分の作業コピー）、
 //   "rankingDay:<運行日>"（確定済み過去日付のアーカイブ。1日1コピー）、
-//   "rankingMeta"（ranking.json の保持コピー）。いずれも大きな JSON の
+//   "rankingMeta"（ranking.json の保持コピー）、
+//   "rankingCatSig"（区分署名→区分の蓄積マップ。区分が記録されて
+//   いない旧蓄積分を読み出し時に区分付けする用で、ranking.json の
+//   catSig（GTFS収録全便分）をマージして蓄積する。ダイヤ改正で
+//   署名が消えても過去日分が引けるよう消さない）。いずれも大きな JSON の
 //   ためチャンク分割して kv に保存する（putJsonChunked 参照）。
 //   アーカイブは 2026-12-13 分から90日分保持し、それより古いものと
 //   2026-12-12 の部分データは削除する（90日保持・日付指定表示）。
@@ -407,7 +411,9 @@ function recordVehiclePositions(blob, op, feed, nowUnix, windowLo, windowHi) {
 //                         リムジンバス / "city"=熊本市内を通る一般
 //                         路線バス / "noncity"=熊本市を通らない一般
 //                         路線バス。区分フィルター用。旧メタ・旧
-//                         蓄積分では null で区分フィルター対象外）
+//                         蓄積分では null だが、API 変換時に区分署名
+//                         （rankingCatSig）で補完する。署名で引けない
+//                         便だけ区分フィルター対象外）
 //   md, ms, mn, msc, mk   最大遅れ分・その seq・停留所名・定刻秒・種別
 //                         ("arr"|"dep")。実績未観測なら md=null
 //   iF, iT, iM, iO, iOrd, iSched, iST, iAT
@@ -2341,7 +2347,29 @@ function repairRankingIncTies(state, meta, blob, nowUnix) {
 // live: 当日分の未確定作業コピーか。過去日付・確定済み日では運行中
 // バッジと現在位置を出さない（アーカイブには位置を保持していないが、
 // 切替直後の前日分作業コピー等でも出ないようここで落とす）。
-function rankingDayToApi(state, live) {
+// 区分署名（前処理 build_data.py の ranking_cat_signature と揃える）。
+// 便IDは曜日パターンごとに変わるため、事業者・系統生コード・
+// 始発地・始発発車秒・終着地・終着到着秒の組で照合する。
+// 2026-12-19 実測: GTFS収録全便の署名マップ（9,551署名・区分の
+// 食い違い0件）で、区分未記録の2026-12-13〜18分は全便一致した。
+const RANKING_CATEGORIES = new Set(
+  ["intercity", "airport", "city", "noncity"]);
+function rankingCatSignature(op, rawCode, origin, originTime, dest, destTime) {
+  if (!op || typeof origin !== "string" || typeof dest !== "string" ||
+      !Number.isFinite(originTime) || !Number.isFinite(destTime)) {
+    return null;
+  }
+  return [op, rawCode || "", origin, String(originTime), dest,
+    String(destTime)].join("\u001f");
+}
+function rankingEntryCategory(e, catSig) {
+  if (RANKING_CATEGORIES.has(e.cat)) return e.cat;
+  if (!catSig) return null;
+  const sig = rankingCatSignature(e.op, e.rr, e.o, e.ot, e.d, e.dt);
+  const cat = sig ? catSig[sig] : null;
+  return RANKING_CATEGORIES.has(cat) ? cat : null;
+}
+function rankingDayToApi(state, live, catSig = null) {
   if (!state) return null;
   const isLive = live !== undefined ? !!live : !state.finalized;
   const entries = [];
@@ -2441,8 +2469,8 @@ function rankingDayToApi(state, live) {
       // null）。運行会社フィルターの営業所絞り込み用
       office: e.of ?? null,
       // 便の区分（都市間／空港リムジン／市内一般／市外一般。
-      // 旧蓄積分は null で区分フィルター対象外）
-      category: e.cat ?? null,
+      // 旧蓄積分は区分署名で補完し、引けない便だけ null）
+      category: rankingEntryCategory(e, catSig),
       // 愛称変換前のメタで蓄積された分もここで表示名を直す。
       // 生コードが無い旧 entry は元の r を生コードとして返す
       // （系統別集計・フィルターの単位を保つ）。
@@ -2987,7 +3015,7 @@ function rankingDetailRecordToApi(serviceDate, id, record, names) {
 // prev として返り、当日分は null になる。保持範囲外（2026-12-12 以前
 // や90日より古い日）は返さない。
 // slots: { ranking（作業コピー）, archiveOf(dateStr) -> state|null }
-function selectRankingDays(slots, serviceDate) {
+function selectRankingDays(slots, serviceDate, catSig = null) {
   const yesterday = prevDateStr(serviceDate);
   const work = slots.ranking && slots.ranking.serviceDate === serviceDate
     ? slots.ranking : null;
@@ -3001,8 +3029,8 @@ function selectRankingDays(slots, serviceDate) {
   }
   return {
     today: rankingDayToApi(todayState,
-      !!work && todayState === work && !work.finalized),
-    prev: rankingDayToApi(prevState, false),
+      !!work && todayState === work && !work.finalized, catSig),
+    prev: rankingDayToApi(prevState, false, catSig),
   };
 }
 
@@ -3375,6 +3403,7 @@ export class ActualsStore {
     this.env = env;
     this.sql = ctx.storage.sql;
     this.rankingMeta = null; // ranking.json のメモリ保持分（運行日で照合）
+    this.catSigCache = null; // 区分署名マップのメモリ保持分 {sigs, sources}
     // デバッグ再現記録のメモリ保持分（DO再起動時は最新スナップ
     // ショットと保存済み data.json 版から復元する）
     this.debugDataCache = null; // {versionId, serviceDate, generatedAt, index, lastCheckAt, metaSavedAt}
@@ -3470,6 +3499,7 @@ export class ActualsStore {
     const nowSec = Math.floor(Date.now() / 1000);
     if (stored && Number.isFinite(stored.fetchedAt) &&
         nowSec - stored.fetchedAt < RANKING_META_REFRESH_SEC) {
+      this.mergeCatSigFromMeta(stored);
       return stored;
     }
     try {
@@ -3491,10 +3521,57 @@ export class ActualsStore {
       meta.totalTrips = totalTrips;
       meta.fetchedAt = fetchedAt;
       this.rankingMeta = meta;
+      this.mergeCatSigFromMeta(meta);
       return meta;
     } catch (_e) {
       return stored;
     }
+  }
+  // --- 区分署名マップ（旧蓄積分の区分付け用） ---
+  // ranking.json の catSig（GTFS収録全便分）を蓄積マージする。
+  // ダイヤ改正で署名が消えても、改正前の過去日が引けるよう消さない。
+  // 書き込みはマージで変わった時だけ（通常は1日1回・2行程度）。
+  loadCatSig() {
+    if (this.catSigCache) return this.catSigCache;
+    const stored = this.getJsonChunked("rankingCatSig", null);
+    this.catSigCache = stored && stored.sigs &&
+      typeof stored.sigs === "object"
+      ? { sigs: stored.sigs,
+          sources: Array.isArray(stored.sources) ? stored.sources : [] }
+      : { sigs: {}, sources: [] };
+    return this.catSigCache;
+  }
+  mergeCatSigFromMeta(meta) {
+    if (!meta || !meta.catSig || typeof meta.catSig !== "object") return;
+    const source = `${meta.serviceDate || ""}@${meta.generatedAt || ""}`;
+    const cache = this.loadCatSig();
+    if (cache.sources.includes(source)) return;
+    let changed = false;
+    for (const [sig, cat] of Object.entries(meta.catSig)) {
+      if (RANKING_CATEGORIES.has(cat) && cache.sigs[sig] !== cat) {
+        cache.sigs[sig] = cat;
+        changed = true;
+      }
+    }
+    cache.sources = [...cache.sources.slice(-9), source];
+    if (changed) {
+      this.putJsonChunked("rankingCatSig", cache,
+        { count: Object.keys(cache.sigs).length });
+    }
+  }
+  // 読み出し用の区分署名マップ。蓄積が空の間は保持中メタ（前運行日分
+  // でもよい）から一度だけ取り込む（デプロイ直後・観測マージ前でも
+  // 過去日が引けるように）。
+  catSigForRead() {
+    const cache = this.loadCatSig();
+    if (!Object.keys(cache.sigs).length) {
+      const header = this.getJsonHeader("rankingMeta");
+      if (header && header.serviceDate) {
+        const meta = this.getJsonChunked("rankingMeta", null);
+        if (meta) this.mergeCatSigFromMeta(meta);
+      }
+    }
+    return this.loadCatSig().sigs;
   }
   // --- 遅延ランキング90日アーカイブ ---
   archiveKey(dateStr) { return `rankingDay:${dateStr}`; }
@@ -4037,14 +4114,15 @@ export class ActualsStore {
         await this.ensureAlarm(nowUnix);
         return new Response(JSON.stringify({
           day: rankingDayToApi(dayState,
-            dateParam === sd && !!work && dayState === work && !work.finalized),
+            dateParam === sd && !!work && dayState === work && !work.finalized,
+            this.catSigForRead()),
           feedHealth: this.loadState().feedHealth || null,
         }), { headers: { "Content-Type": "application/json" } });
       }
       const days = selectRankingDays({
         ranking: work,
         archiveOf: (d) => this.loadArchive(d),
-      }, sd);
+      }, sd, this.catSigForRead());
       await this.ensureAlarm(nowUnix);
       days.feedHealth = this.loadState().feedHealth || null;
       days.earliestDate = RANKING_EARLIEST_DATE;
@@ -4293,6 +4371,7 @@ export const __test = {
   serviceDateOf, nextResumeUnix, isBeforeResume, dayStartUnix,
   accumulateRanking, emptyRanking, collapsePendingRanking,
   rankingDayToApi, selectRankingDays, delayMinutes, prevDateStr,
+  rankingCatSignature, rankingEntryCategory,
   feedHealthOf, normalizeRankingEntry, processRankingEvents,
   detectRankingAnomalies, stampEvidencePair, emptyRankingEntry,
   archiveRankingState, noteRankingHealth, rankingDateRetained, addDaysStr,
