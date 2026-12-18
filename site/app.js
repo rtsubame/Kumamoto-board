@@ -1970,15 +1970,28 @@ function rankingSectionChartPoints(entries, metrics) {
 }
 // 区間折れ線グラフの傾向線（2026-12-19 ユーザー要望）: 便数が多いと
 // 各便を結ぶ生データの線が見にくいため、始点通過時刻順に並べた
-// 便列で前後±2便の計5便の移動平均を太線で重ねる。端の便は
-// 取れる範囲（先頭は3便、次は4便）で平均する。戻り値は便ごとの
+// 便列の移動平均を太線で重ねる。窓幅（対象便数）は便数に応じて
+// 自動で変える: 39便前後で5便を基準に便数の平方根に比例させ、
+// 奇数に丸めて最小3便・最大21便に制限する（例: 20便→3便、
+// 62便→7便、120便→9便、360便→15便、700便以上→21便）。
+// 平方根比例なのは、便数が増えるほど窓を広げて滑らかにしつつ、
+// 広げすぎて時間帯の変化（朝夕の山）を潰さないため。端の便は
+// 取れる範囲で平均する。戻り値は便ごとの
 // {t（その便の始点通過実績時刻）, value, count（平均した便数）}。
+function rankingSectionChartTrendWindow(count) {
+  const n = Number.isFinite(count) ? Math.max(0, Math.floor(count)) : 0;
+  if (n <= 2) return n;
+  const raw = 5 * Math.sqrt(n / 40);
+  const half = Math.round((raw - 1) / 2);
+  return Math.min(21, Math.max(3, half * 2 + 1));
+}
 function rankingSectionChartTrend(points, key) {
   const pts = (points || []).filter((p) => p &&
     Number.isFinite(p.fromActual) && Number.isFinite(p[key]));
+  const half = (rankingSectionChartTrendWindow(pts.length) - 1) / 2;
   return pts.map((p, i) => {
-    const from = Math.max(0, i - 2);
-    const to = Math.min(pts.length, i + 3);
+    const from = Math.max(0, i - half);
+    const to = Math.min(pts.length, i + half + 1);
     let sum = 0;
     for (let j = from; j < to; j++) sum += pts[j][key];
     return { t: p.fromActual, value: sum / (to - from), count: to - from };
@@ -2267,7 +2280,8 @@ if (typeof module !== "undefined" && module.exports) {
     RANKING_CATEGORIES, rankingCategoryLabel, filterRankingCategory,
     rankingCategoryOptions, RANKING_SECTION_SORTS, filterRankingSection,
     sortRankingSectionEntries, rankingSectionMetricOf,
-    rankingSectionChartPoints, rankingSectionChartTrend, rankingChartAxis,
+    rankingSectionChartPoints, rankingSectionChartTrend,
+    rankingSectionChartTrendWindow, rankingChartAxis,
     filterRankingSectionRoutes, rankingSectionRouteDiffs,
     dayStartUnix, operatingDayStartUnix, isBeforeOperatingDay,
     fmtTime, fmtDayTime, FEATURED_DESTINATIONS,
@@ -2489,7 +2503,7 @@ if (typeof document !== "undefined") {
   // 始点・終点が変わったらリセットし、日付切替では同じ経路IDで
   // 引き継ぐ（経路IDは経由並びのハッシュで日付によらない）
   let rankingSectionRouteExcluded = new Set();
-  // 区間折れ線グラフの表示: both（生データ＋5便移動平均）／raw／trend
+  // 区間折れ線グラフの表示: both（生データ＋移動平均）／raw／trend
   let rankingSectionChartMode = "both";
   let rankingSectionChartWidthBucket = null; // 横幅に応じた viewBox 幅の区分
   // グラフ画像化（共有用PNG）のメタ情報。グラフ描画時に更新する
@@ -3811,7 +3825,7 @@ if (typeof document !== "undefined") {
     notes.push("実績異常区間は欠測で実際と異なる時刻に刻印された場合の対策で、実際の通過時刻は異常扱いしません。一括刻印の証拠（秒まで同一時刻、間隔に対してあり得ない速さなど）があり定刻合計3分以上の区間だけを除外し、前後の実績は数えます。区間の最後の停留所は正常として数えますが、終点直前・終点まで及ぶ場合は最後まで除外します。最大増加は異常区間をまたいで判定しません。証拠に届かない形でも位置記録がその時刻に停留所近くでなかったことを示せば除外。終点到着が異常実績から約3分以内なら終点実績も除外。残る実績がある便は通常どおり含め（バッジ詳細はタップ時）、無い便は対象外で件数のみ注記。当日蓄積分は再判定・回復し、過去確定分は変更前計算のままです。");
     notes.push("当日・前日のほか2026年12月13日以降は日付指定可（90日保持、古い分は削除）。確定済みは「確定」表示。フィルター並びは運行中・時間帯・運行会社・区間・系統で、異種同士はAND。系統・運行会社は複数選択（いずれかに合う便が対象）、産交・都市バスは営業所でも可。会社全体＋その営業所は会社全体が対象。営業所情報なしは営業所選択時に対象外、会社全体選択時に対象。集計はフィルターにかかわらず全便が母数です。");
     notes.push("系統フィルターのパネル内の区分ボタンで、都市間バス（ひのくに号・やまびこ号・九州横断バス・あまくさ号・たかもり号・たかちほ号・あまぽ・阿蘇山上特急・高千穂〜阿蘇線等）／空港リムジンバス（AP系統と空港直行便）／熊本市内を通る一般路線バス／熊本市を通らない一般路線バスをワンタッチで選択できます（複数選択可）。一般路線の市内・市外は停留所座標が熊本市域内にあるかで判定します。区分が記録されていない過去日の便も、事業者・系統・始発終着・時刻の照合で区分付けして対象にします（照合できない便だけ対象外）。");
-    notes.push("区間フィルターは始点と終点の停留所名を指定し、その順に両方を通る便だけを抽出します（逆方向は対象外。同名の停留所は名前単位で扱い、同じ便で複数回現れる場合は両端とも実績が使える最も早い組み合わせを使います）。着目点は区間内で遅れがどのくらい増えたかと区間内の所要時間で、並び替えは区間遅れ増加順（標準。終点の遅れ分−始点の遅れ分の降順）、区間所要時間順（終点通過実績−始点通過実績の降順）、始点通過時刻順（昇順）から選べます。便全体の最大遅れ・最大増加は補助情報として小さく表示します。代表実績は最大遅れと同基準（原則発車、降車専用・終点は到着。みなし終点・みなし早着含む）で、未観測・異常区間・巻き戻りの実績は使わず、その便は区間実績なしとして抽出対象に残り並び替えでは末尾になります。始点・終点のどちらかを確定すると、もう片方は直通バスがある停留所だけが候補に出て、両方を確定すると自動で適用されます。経路違い（始点→終点間の経由停留所の並びが違う便）がある場合は、表示する経路を複数選択できます（デフォルト全選択。経路の違い＝異なる停留所を太字で表示し、共通部分は薄く表示します。区間実績が無い便も経路選択の対象です）。区間フィルター適用中は円グラフの代わりに、横軸が始点の通過実績時間の折れ線グラフを2つ（区間所要時間と区間遅れ時間＝区間内の遅れ増加、画面の横幅いっぱいに表示）表示します。太線は前後±2便の計5便の移動平均、細線・点は各便の生データで、表示は「両方／生データのみ／移動平均のみ」を切り替えられます（区間実績が無い便はグラフに入れず件数だけ注記）。折れ線グラフと円グラフは「画像で共有／保存」で、対象日と適用中フィルターを埋め込んだPNG画像にできます。各停実績の記録が無い日（2026年12月13日等）は使えません。");
+    notes.push("区間フィルターは始点と終点の停留所名を指定し、その順に両方を通る便だけを抽出します（逆方向は対象外。同名の停留所は名前単位で扱い、同じ便で複数回現れる場合は両端とも実績が使える最も早い組み合わせを使います）。着目点は区間内で遅れがどのくらい増えたかと区間内の所要時間で、並び替えは区間遅れ増加順（標準。終点の遅れ分−始点の遅れ分の降順）、区間所要時間順（終点通過実績−始点通過実績の降順）、始点通過時刻順（昇順）から選べます。便全体の最大遅れ・最大増加は補助情報として小さく表示します。代表実績は最大遅れと同基準（原則発車、降車専用・終点は到着。みなし終点・みなし早着含む）で、未観測・異常区間・巻き戻りの実績は使わず、その便は区間実績なしとして抽出対象に残り並び替えでは末尾になります。始点・終点のどちらかを確定すると、もう片方は直通バスがある停留所だけが候補に出て、両方を確定すると自動で適用されます。経路違い（始点→終点間の経由停留所の並びが違う便）がある場合は、表示する経路を複数選択できます（デフォルト全選択。経路の違い＝異なる停留所を太字で表示し、共通部分は薄く表示します。区間実績が無い便も経路選択の対象です）。区間フィルター適用中は円グラフの代わりに、横軸が始点の通過実績時間の折れ線グラフを2つ（区間所要時間と区間遅れ時間＝区間内の遅れ増加、画面の横幅いっぱいに表示）表示します。太線は便数に応じて窓幅が変わる移動平均（39便前後で5便、360便で15便、最小3便・最大21便）、細線・点は各便の生データで、表示は「両方／生データのみ／移動平均のみ」を切り替えられます（区間実績が無い便はグラフに入れず件数だけ注記）。折れ線グラフと円グラフは「画像で共有／保存」で、対象日と適用中フィルターを埋め込んだPNG画像にできます。各停実績の記録が無い日（2026年12月13日等）は使えません。");
     notes.push("時間帯フィルターは最大増加区間の終点時刻（始発最大は始発時刻、同点はいずれかの終点）が選択時間帯（1時間刻み・複数可）に入る便のみ。定刻／実績基準を選択可。最大増加なし・基準時刻なし（追加前の実績時刻など）は対象外です。");
     notes.push("運行中フィルターは現在運行中の便のみ。系統・時間帯・運行会社と併用可。過去日・確定日は使えず、前日・過去日へ切替で自動解除されます。");
     notes.push("便タップで全停の定刻・通過時刻・遅れ・営業所・車両番号を全画面パネルで表示。通過は発車実績、降車専用・終点は到着実績（発／着併記）。最大遅れ地点は背景で強調し「最大遅れ地点へ」で移動でき、最大増加区間は赤帯と始点「→」・終点「最大増加+○分」で同点全区間を強調（始発時点は始発に表示）。異常区間・終点実績無効化・みなし終点到着・みなし早着は注記。巻き戻り実績は予測固定とみなして除外・注記（終点巻き戻りはみなし対象に戻すが、最後の観測が手前実績より早ければみなしません）。未観測は通過・遅れとも「—」（推定しません）。運行中は観測済み実績・未通過は定刻のみ（予測なし）。車両番号は観測できなければ「不明」。各停記録は2026年12月14日途中から、完全な記録は12月15日からで、それ以前は表示できません。");
@@ -4109,11 +4123,13 @@ if (typeof document !== "undefined") {
     const { points, noActualCount } =
       rankingSectionChartPoints(population, metrics);
     const mode = rankingSectionChartMode;
+    const trendWindow = rankingSectionChartTrendWindow(points.length);
+    const trendHalf = (trendWindow - 1) / 2;
     const modeNote = mode === "raw"
       ? "各便の生データを表示しています。"
       : mode === "trend"
-        ? "前後±2便の計5便の移動平均（太線）だけを表示しています。"
-        : "太線は前後±2便の計5便の移動平均、細線・点は各便の生データです。";
+        ? `前後±${trendHalf}便の計${trendWindow}便の移動平均（太線）だけを表示しています。`
+        : `太線は前後±${trendHalf}便の計${trendWindow}便の移動平均、細線・点は各便の生データです。`;
     const head = `<div class="rank-pie" id="rank-distribution">` +
       `<h3>区間所要時間・区間遅れ時間の推移</h3>` +
       `<div class="rank-count">${escapeHtml(rankingSectionApplied.from)}→${escapeHtml(rankingSectionApplied.to)}。横軸はどちらも始点の通過実績時間で、上が区間所要時間（分）、下が区間遅れ時間（区間内で増えた遅れ・分）の折れ線グラフです。${modeNote}母数 ${population.length.toLocaleString("ja-JP")}便（フィルター後の便）` +
@@ -4133,8 +4149,8 @@ if (typeof document !== "undefined") {
       serviceDate: view.serviceDate,
       lines: rankingChartMetaLines(view, population.length,
         (mode === "raw" ? "各便の生データ"
-          : mode === "trend" ? "太線：5便移動平均"
-          : "太線：5便移動平均／細線：各便") +
+          : mode === "trend" ? `太線：${trendWindow}便移動平均`
+          : `太線：${trendWindow}便移動平均／細線：各便`) +
         (noActualCount
           ? `（実績なし${noActualCount.toLocaleString("ja-JP")}便除く）`
           : "")),
@@ -4215,7 +4231,7 @@ if (typeof document !== "undefined") {
         ).join("");
         rawHtml = line + dots;
       }
-      // 傾向線（前後±2便の計5便の移動平均。便の間隔が空いても
+      // 傾向線（便数に応じた窓幅の移動平均。便の間隔が空いても
       // 線は切らずにつなぐ。点は打たない）
       let trendHtml = "";
       if (mode !== "raw") {
@@ -4227,7 +4243,7 @@ if (typeof document !== "undefined") {
       // 凡例（表示中の線だけ出す）
       const legendItems = [];
       if (mode !== "raw") {
-        legendItems.push({ cls: cfg.trendCls, label: "5便移動平均" });
+        legendItems.push({ cls: cfg.trendCls, label: `${trendWindow}便移動平均` });
       }
       if (mode !== "trend") {
         legendItems.push({ cls: mode === "raw" ? cfg.rawOnlyCls : cfg.rawCls,
