@@ -3404,6 +3404,7 @@ export class ActualsStore {
     this.sql = ctx.storage.sql;
     this.rankingMeta = null; // ranking.json のメモリ保持分（運行日で照合）
     this.catSigCache = null; // 区分署名マップのメモリ保持分 {sigs, sources}
+    this.catSigFetchAttemptAt = 0; // 読み出し時 catSig 取得の試行時刻（秒）
     // デバッグ再現記録のメモリ保持分（DO再起動時は最新スナップ
     // ショットと保存済み data.json 版から復元する）
     this.debugDataCache = null; // {versionId, serviceDate, generatedAt, index, lastCheckAt, metaSavedAt}
@@ -3560,15 +3561,38 @@ export class ActualsStore {
     }
   }
   // 読み出し用の区分署名マップ。蓄積が空の間は保持中メタ（前運行日分
-  // でもよい）から一度だけ取り込む（デプロイ直後・観測マージ前でも
-  // 過去日が引けるように）。
-  catSigForRead() {
+  // でもよい）から取り込む。保持中メタ自体が catSig 導入前の旧版
+  // （運行終了後のスリープ中にデプロイされた場合など、観測による
+  // メタ再取得が次回再開まで走らない）なら、最新 ranking.json を
+  // 直接取得して取り込む。取得失敗時は次回読み出しで再試行するが、
+  // 毎回 5MB 超を取得しないよう試行は5分に1回までにする。
+  async catSigForRead() {
     const cache = this.loadCatSig();
     if (!Object.keys(cache.sigs).length) {
       const header = this.getJsonHeader("rankingMeta");
       if (header && header.serviceDate) {
         const meta = this.getJsonChunked("rankingMeta", null);
         if (meta) this.mergeCatSigFromMeta(meta);
+      }
+    }
+    if (!Object.keys(this.loadCatSig().sigs).length) {
+      const nowSec = Math.floor(Date.now() / 1000);
+      if (nowSec - this.catSigFetchAttemptAt >= 300) {
+        this.catSigFetchAttemptAt = nowSec;
+        try {
+          const res = await fetch(
+            `${RANKING_META_URL}?t=${nowSec}`, {
+              cf: { cacheTtl: 0, cacheEverything: false },
+              headers: { "Cache-Control": "no-cache" },
+            });
+          if (res.ok) {
+            const meta = await res.json();
+            if (meta && meta.catSig &&
+                typeof meta.catSig === "object") {
+              this.mergeCatSigFromMeta(meta);
+            }
+          }
+        } catch (_e) { /* 次回読み出しで再試行 */ }
       }
     }
     return this.loadCatSig().sigs;
@@ -4115,14 +4139,14 @@ export class ActualsStore {
         return new Response(JSON.stringify({
           day: rankingDayToApi(dayState,
             dateParam === sd && !!work && dayState === work && !work.finalized,
-            this.catSigForRead()),
+            await this.catSigForRead()),
           feedHealth: this.loadState().feedHealth || null,
         }), { headers: { "Content-Type": "application/json" } });
       }
       const days = selectRankingDays({
         ranking: work,
         archiveOf: (d) => this.loadArchive(d),
-      }, sd, this.catSigForRead());
+      }, sd, await this.catSigForRead());
       await this.ensureAlarm(nowUnix);
       days.feedHealth = this.loadState().feedHealth || null;
       days.earliestDate = RANKING_EARLIEST_DATE;
