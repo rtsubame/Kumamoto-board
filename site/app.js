@@ -3082,7 +3082,7 @@ if (typeof document !== "undefined") {
         (i === stops.length - 1 && e.terminusPseudo && !st.invalid);
       if (isPseudo) {
         chips.push(chip("rank-detail-chip-pseudo", "みなし終点到着",
-          "みなし終点到着（最後に観測した運行中の時刻）"));
+          "みなし終点到着（ひとつ前通過記録あり。最後に観測した運行中の時刻に距離補正を掛けた値）"));
       }
       if (st.earlyPseudo) {
         chips.push(chip("rank-detail-chip-pseudo", "みなし早着",
@@ -3291,7 +3291,7 @@ if (typeof document !== "undefined") {
     const notes = [];
     notes.push("対象は4事業者（産交・電鉄・熊本バス・都市バス）フィード全便で、桜町BT・熊本駅前を通らない便も含みます。実績を観測できた便だけが対象です。");
     notes.push("最大遅れは各停発車実績と定刻の差の最大（降車専用・終点は到着実績）。観測できた範囲での最大で、未観測区間は含みません。運行中は途中経過です。");
-    notes.push("終点前に運行情報から消えた便は、最後に観測した運行中時刻を終点到着とみなして最大遅れ・最大増加の候補に含めます。実到着より早い側のため過大評価になりません。最後の観測が終点定刻より15分以上早い便は途中消失とみなして適用しません。運休便と異常区間で終点実績を除外した便には適用しません。この扱いの追加前に蓄積された便は対象になりません。");
+    notes.push("終点前に運行情報から消えた便は、終点のひとつ前を通過した記録がある場合に限り、最後に観測した運行中時刻に距離補正（最後の観測点から終点までの直線距離を、最終区間1km以上または定刻所要5分以上は時速30km、それ以外は時速50kmで換算した時間を位置時刻に加えた値との大きい方）を掛けて終点到着とみなし、最大遅れ・最大増加の候補に含めます。ひとつ前の通過記録が無い便はデータ欠測扱いで適用せず、観測済み実績のみで計算します（終点行は未観測表示）。補正後も終点定刻より15分以上早い便は途中消失とみなして適用しません。運休便と異常区間で終点実績を除外した便にも適用しません。ひとつ前必須は過去日にも適用するため、2026年12月19日の変更を境にみなし終点の件数は減ります。距離補正は座標が残っていない過去日には適用できず、過去日は最後に観測した時刻のままです。");
     notes.push("都市間バス・空港リムジンバスの降車専用停では、公式フィードの実績が定刻より早い時刻を返さず定刻に張り付くため、早着・定刻前発車も定刻表示になる場合があります。車両位置が定刻前に停留所より先にあったことが座標で示せる場合は、その位置時刻を通過時刻とみなして計算します（みなし早着）。位置時刻は実際の通過より後なので、早着を過小評価する安全側です。異常区間・巻き戻り・運休の停留所には適用せず、過去日には遡って適用できません。");
     notes.push("最大増加は遅れが最も増えた区間と増加分（定刻所要時間併記）。各停の遅れは発車実績、降車専用・終点は到着実績。始発発車時の遅れも候補。同点2ヶ所は両方、3ヶ所以上は先頭1ヶ所＋改行「他全○ヶ所」。追加前の過去日は先頭区間のみ保存のため他区間は出ません（当日分は各停実績から補います）。");
     notes.push("運行中便は次停と現在遅れ（直近通過実績）も表示。終点到着済みは運行中とみなさず、過去日・確定日は表示しません。");
@@ -3310,7 +3310,7 @@ if (typeof document !== "undefined") {
       let counts = `観測できた便は${view.observedCount.toLocaleString("ja-JP")}便（うち最大遅れ1分以上が${view.delayedCount.toLocaleString("ja-JP")}便、定刻便が${view.onTimeCount.toLocaleString("ja-JP")}便`;
       if (view.anomalyCount > 0) counts += `、実績異常区間を除外した便が${view.anomalyCount.toLocaleString("ja-JP")}便`;
       if (view.anomalyExcludedCount > 0) counts += `、異常区間除外後に残る実績が無く対象外となった便が${view.anomalyExcludedCount.toLocaleString("ja-JP")}便`;
-      if (view.pseudoTerminusCount > 0) counts += `、終点到着を検知できず最後に観測した時刻を到着とみなした便が${view.pseudoTerminusCount.toLocaleString("ja-JP")}便`;
+      if (view.pseudoTerminusCount > 0) counts += `、終点到着を検知できずひとつ前通過記録のある便で到着とみなした便が${view.pseudoTerminusCount.toLocaleString("ja-JP")}便`;
       if (view.pseudoEarlyCount > 0) counts += `、みなし早着を適用した降車専用停が${view.pseudoEarlyCount.toLocaleString("ja-JP")}停（${view.pseudoEarlyTripCount.toLocaleString("ja-JP")}便）`;
       if (view.runningCount > 0) counts += `、運行中が${view.runningCount.toLocaleString("ja-JP")}便`;
       counts += "）です。";
