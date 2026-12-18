@@ -56,6 +56,28 @@
   由来（`lo` を更新しない）は対象外です。`lo` はこの機能の追加前は
   保存されていないため過去日への遡及はできず、実装した運行日の
   観測分から有効です（アーカイブにも `lo`/`tsq`/`pv` を保持）
+- みなし早着（2026-12-19 ユーザー指示）: 公式フィードの実績は
+  遅れ0秒未満にならず定刻に張り付くため、都市間・空港リムジンの
+  降車専用停で実績が定刻ちょうど（秒まで一致）でも、同一便IDの
+  車両位置が定刻前に停留所より先にあったことが座標で示せる場合は、
+  最初に「先」と判定できた位置時刻 `T` を通過時刻とみなして
+  最大遅れ・最大増加へ負遅れの到着イベントとして注入します
+  （張り付いた発車実績は抑止）。`T` は実際の通過より後なので
+  早着を過小評価する安全側で、補間はしません。判定は `T` が定刻
+  30秒以上前で表示分でも負、次停留所方向への射影200m以上・
+  余弦0.5以上・次停留所までの距離が停留所間距離より150m以上
+  縮小、直前位置記録180秒以内ではまだ先でなく推定速度120km/h
+  以下、前停実績≦`T`≦次停実績、を全て満たす場合のみです。
+  異常区間・巻き戻り・運休・始発・終点は対象外で、巻き戻り検出
+  にはみなし値を入れません。結果は entry の `ep`（{seq: 位置時刻}）
+  に保持し、実績が定刻超へ修正されたり前後実績と矛盾したりしたら
+  みなしと由来区間を取り消して作り直します。当日分はブロブと座標
+  記録から観測ごと・確定アーカイブ時に再判定する
+  （`repairRankingEarlyPseudo`）ため実装当日分も遡って付きますが、
+  過去日は座標軌跡が残っていないため遡及できません。確定
+  アーカイブには `ep` と詳細 flags ビット32 が残ります。新規の
+  kv 行は増やさず既存行へ相乗りするため rows_read への影響は
+  ありません
 - 遅れ（分）は表示時刻同士の差 `floor((定刻+遅れ秒)/60)-floor(定刻/60)`
 - 運休便・通過停留所は実績にせず、`start_date` が運行日と違う便は対象外。
   実績はスペース版と同方式で、毎回の観測でフィード内の過去実績を
@@ -183,10 +205,15 @@
   maxDelayMin, maxStop, maxStopSched, maxKind, running, nextStop,
   currentDelayMin, incFrom, incTo, incMin, incOrigin, incSchedSec,
   incSchedTime, incActualTime, incSegments, incCount, anomalies, anomaly,
-  terminusInvalid, terminusPseudo, maxPseudo, incPseudo }` です
-  （RankingDay には anomalyExcludedCount と pseudoTerminusCount も
-  付きます。terminusPseudo は終点到着の擬似実績を適用したか、
-  maxPseudo / incPseudo は最大遅れ・最大増加が擬似終点由来か。nextStop／currentDelayMin は当日分未確定時の
+  terminusInvalid, terminusPseudo, maxPseudo, incPseudo,
+  earlyPseudoStops, maxEarlyPseudo, incEarlyPseudo }` です
+  （RankingDay には anomalyExcludedCount と pseudoTerminusCount、
+  pseudoEarlyCount、pseudoEarlyTripCount も付きます。
+  terminusPseudo は終点到着の擬似実績を適用したか、
+  maxPseudo / incPseudo は最大遅れ・最大増加が擬似終点由来か。
+  earlyPseudoStops はみなし早着を適用した停留所の seq 一覧、
+  maxEarlyPseudo / incEarlyPseudo は最大遅れ・最大増加が
+  みなし早着由来か。incSegments の各区間にも earlyPseudo が付きます。nextStop／currentDelayMin は当日分未確定時の
   運行中便のみ、他は null。incSchedSec は最大増加区間の定刻所要秒で、
   始発区間は null。旧蓄積分はメタから補完。incSchedTime／
   incActualTime は最大増加の先頭区間終点の代表定刻・実績（00:00からの秒。
@@ -248,7 +275,9 @@
   二重書きは回避）。代表実績は最大遅れと同基準（原則発車、
   降車専用停留所と終点は到着。表示では発／着を併記）。異常区間に
   含まれる停留所には注記フラグ、無効化した終点到着には invalid、
-  みなし終点到着の便は終点行に pseudo、通過時刻が巻き戻った
+  みなし終点到着の便は終点行に pseudo、みなし早着の停留所には
+  earlyPseudo（アーカイブ flags のビット32、通過時刻は位置時刻で
+  遅れ秒は負値）、通過時刻が巻き戻った
   停留所には rollback を付け（時刻は隠さず表示し、最大遅れの
   強調・計算からは除外。アーカイブ flags のビット8）、最大遅れ
   地点も保持します。最大増加区間は始点・終点を強調し（同点最大の
