@@ -542,6 +542,54 @@
   .rank-detail-chip-rt { border: 1px solid var(--rt); color: var(--rt); }
   .rank-detail-note { color: var(--dim); font-size: 11px; line-height: 1.6; padding: 12px; }
   .rank-detail-retry { margin-left: 8px; background: var(--surface-raised); color: var(--text); border: none; padding: 2px 8px; font-size: 11px; font-weight: 700; min-height: 0; }
+  /* PCなど画面幅が広い場合は便詳細の文字を大きくする（モバイルの
+     小さめ表示はスクロール量削減のためそのまま）。既存の640px／
+     1024pxブレークポイントに合わせ、ヘッダーとバス停一覧の両方を
+     段階的に拡大する */
+  @media (min-width: 640px) {
+    .rank-detail-head { padding: 12px 16px; }
+    .rank-detail-rank { font-size: 12px; }
+    .op-chip.rank-detail-op { width: 24px; height: 24px; font-size: 9.5px; }
+    .rank-detail-running { font-size: 10px; line-height: 17px; padding: 0 5px; }
+    .rank-detail-close { font-size: 14px; min-height: 32px; padding: 5px 14px; }
+    .rank-detail-title { font-size: 15px; margin-top: 8px; }
+    .rank-detail-meta { font-size: 12.5px; margin-top: 5px; }
+    .rank-detail-max-chip { font-size: 13.5px; padding: 2px 7px; }
+    .rank-detail-jump { font-size: 11px; padding: 3px 9px; }
+    .rank-detail-explain { padding: 10px 16px; font-size: 10.5px; line-height: 16px; }
+    .rank-detail-row { grid-template-columns: minmax(0, 1fr) 52px 45px 64px; column-gap: 6px; padding: 5px 10px; }
+    .rank-detail-cols { font-size: 9.5px; line-height: 13px; padding-top: 3px; padding-bottom: 3px; }
+    .rank-detail-stop, .rank-detail-sched, .rank-detail-actual { font-size: 13px; line-height: 18px; }
+    .rank-detail-kind { font-size: 9.5px; }
+    .rank-detail-delaycell, .rank-detail-delay { font-size: 12px; line-height: 18px; }
+    .rank-detail-delay { padding: 0 4px; }
+    .rank-detail-chip { margin-left: 4px; padding: 0 2px; font-size: 8.5px; line-height: 11px; }
+    .rank-detail-note { font-size: 12.5px; padding: 16px; }
+    .rank-detail-retry { font-size: 12px; }
+  }
+  @media (min-width: 1024px) {
+    .detail-panel.rank-detail-panel { max-width: 56rem; }
+    .rank-detail-head { padding: 14px 18px; }
+    .rank-detail-rank { font-size: 13px; }
+    .op-chip.rank-detail-op { width: 26px; height: 26px; font-size: 10px; }
+    .rank-detail-route { font-size: 12px; padding: 2px 8px; }
+    .rank-detail-running { font-size: 11px; line-height: 19px; padding: 0 6px; }
+    .rank-detail-close { font-size: 15px; min-height: 34px; padding: 6px 16px; }
+    .rank-detail-title { font-size: 17px; margin-top: 9px; }
+    .rank-detail-meta { font-size: 14px; margin-top: 6px; }
+    .rank-detail-max-chip { font-size: 15px; padding: 2px 8px; }
+    .rank-detail-jump { font-size: 12px; padding: 3px 10px; }
+    .rank-detail-explain { padding: 12px 18px; font-size: 12px; line-height: 18px; }
+    .rank-detail-row { grid-template-columns: minmax(0, 1fr) 58px 50px 72px; column-gap: 8px; padding: 6px 12px; }
+    .rank-detail-cols { font-size: 11px; line-height: 14px; padding-top: 4px; padding-bottom: 4px; }
+    .rank-detail-stop, .rank-detail-sched, .rank-detail-actual { font-size: 15px; line-height: 21px; }
+    .rank-detail-kind { font-size: 10.5px; }
+    .rank-detail-delaycell, .rank-detail-delay { font-size: 14px; line-height: 21px; }
+    .rank-detail-delay { padding: 0 5px; }
+    .rank-detail-chip { margin-left: 5px; padding: 0 3px; font-size: 9.5px; line-height: 13px; }
+    .rank-detail-note { font-size: 14px; padding: 18px; }
+    .rank-detail-retry { font-size: 13px; }
+  }
   .rank-more { display: block; width: 100%; margin: 0.625rem 0; background: var(--surface-raised); color: var(--text); border: 1px solid var(--border); border-radius: 0.375rem; padding: 0.5rem; font-size: 0.875rem; font-weight: 700; }
   .rank-hour-basis { display: flex; align-items: center; gap: 0.375rem; flex-wrap: wrap; font-size: 0.8125rem; font-weight: 700; color: var(--dim); margin-bottom: 0.5rem; }
   .rank-hour-chips { display: flex; gap: 0.375rem; flex-wrap: wrap; margin-bottom: 0.375rem; }
