@@ -3610,6 +3610,48 @@ function rankingSectionMetric(stops, fromName, toName) {
   };
 }
 
+// 区間フィルター候補の絞り込み（2026-12-19 ユーザー要望）:
+// 始点（または終点）を確定したら、もう片方は直通バスがある
+// （その2停留所をその順に通る便が存在する）停留所だけを候補に出す。
+// stopIndexLists は便ごとの停留所名index列、names は名前辞書。
+// side="from": anchorName を始点として後ろに現れる停留所、
+// side="to": anchorName を終点として前に現れる停留所を返す。
+// 同じ便で複数回現れても便数は1便と数える。戻り値は
+// [{name, count}]（便数降順、同数は名前順）。
+function rankingSectionReachable(stopIndexLists, names, anchorName, side) {
+  if (!Array.isArray(stopIndexLists) || !Array.isArray(names) ||
+      !anchorName || (side !== "from" && side !== "to")) return [];
+  const anchorIdx = names.indexOf(anchorName);
+  if (anchorIdx < 0) return [];
+  const counts = new Map(); // nameIdx -> 便数
+  for (const list of stopIndexLists) {
+    if (!Array.isArray(list)) continue;
+    const seen = new Set();
+    if (side === "from") {
+      let after = false;
+      for (const idx of list) {
+        if (after && idx !== anchorIdx) seen.add(idx);
+        if (idx === anchorIdx) after = true;
+      }
+    } else {
+      let before = [];
+      for (const idx of list) {
+        if (idx === anchorIdx) {
+          for (const b of before) if (b !== anchorIdx) seen.add(b);
+        } else {
+          before.push(idx);
+        }
+      }
+    }
+    for (const idx of seen) counts.set(idx, (counts.get(idx) || 0) + 1);
+  }
+  return [...counts.entries()]
+    .filter(([idx]) => names[idx])
+    .map(([idx, count]) => ({ name: names[idx], count }))
+    .sort((a, b) => b.count - a.count ||
+      String(a.name).localeCompare(String(b.name), "ja"));
+}
+
 // 当日分の作業コピーと過去日付アーカイブから、現在の運行日に対する
 // today / prev を選ぶ。運行日切替直後（再開観測前）でも、前日分が
 // prev として返り、当日分は null になる。保持範囲外（2026-12-12 以前
@@ -4368,25 +4410,61 @@ export class ActualsStore {
   // 区間フィルター用の停留所名一覧。当日分は保持中メタの名前辞書、
   // 過去日は detailDay の名前辞書を返す（各停実績が無い日は
   // stops=null）。名前辞書は1行読みで済む。
-  rankingStops(dateStr, nowUnix) {
+  // anchor（{side:"from"|"to", name}）が指定された場合は、もう片方
+  // の候補を直通バスがある停留所だけに絞って返す（stops は候補名、
+  // counts は候補名→直通便数）。当日分は保持中メタ（DOメモリ保持）
+  // から計算するため追加の行読みはほぼ無く、過去日は detailDay を
+  // 日付範囲で読む（1日約4,100行。Pages側共有キャッシュで同じ
+  // アンカーの再計算を抑える。確定日は長期キャッシュ）。
+  rankingStops(dateStr, nowUnix, anchor = null) {
     const sd = serviceDateOf(nowUnix);
     if (!/^\d{4}-\d{2}-\d{2}$/.test(dateStr || "") ||
-        !rankingDateRetained(dateStr, sd)) {
+        !rankingDateRetained(dateStr, sd) ||
+        (anchor && ((anchor.side !== "from" && anchor.side !== "to") ||
+          !anchor.name || anchor.name.length > 100))) {
       return { stops: null, error: "date out of range", status: 400 };
     }
+    const reachableResult = (lists, names, finalized) => {
+      const reachable = rankingSectionReachable(
+        lists, names, anchor.name, anchor.side);
+      const counts = {};
+      for (const r of reachable) counts[r.name] = r.count;
+      return { date: dateStr, stops: reachable.map((r) => r.name),
+        counts, anchor: { side: anchor.side, name: anchor.name },
+        finalized, status: 200 };
+    };
     if (dateStr === sd) {
       const meta = this.loadStoredRankingMeta(sd);
       if (meta && Array.isArray(meta.names)) {
         const work = this.getJsonChunked("ranking", null);
-        return { date: dateStr, stops: meta.names,
-          finalized: !!(work && work.serviceDate === sd && work.finalized),
-          status: 200 };
+        const finalized = !!(work && work.serviceDate === sd && work.finalized);
+        if (!anchor) {
+          return { date: dateStr, stops: meta.names, finalized, status: 200 };
+        }
+        const lists = Object.values(meta.trips || {})
+          .map((mt) => (mt.s || []).map((st) => st[1]));
+        return reachableResult(lists, meta.names, finalized);
       }
     }
     const namesRow = this.getJson(this.detailNamesKey(dateStr), null);
     if (namesRow && Array.isArray(namesRow.names)) {
-      return { date: dateStr, stops: namesRow.names,
-        finalized: dateStr !== sd, status: 200 };
+      if (!anchor) {
+        return { date: dateStr, stops: namesRow.names,
+          finalized: dateStr !== sd, status: 200 };
+      }
+      // detailDay を日付範囲で読む（索引範囲検索。全表走査ではない）
+      const prefix = `detailDay:${dateStr}:`;
+      const rows = this.sql.exec(
+        "SELECT k, v FROM kv WHERE k >= ? AND k < ?",
+        prefix, prefixUpperBound(prefix)).toArray();
+      const lists = [];
+      for (const row of rows) {
+        if (row.k.slice(prefix.length) === "__names") continue;
+        let record = null;
+        try { record = JSON.parse(row.v); } catch { continue; }
+        if (record && Array.isArray(record.n)) lists.push(record.n);
+      }
+      return reachableResult(lists, namesRow.names, true);
     }
     return { stops: null,
       error: "no stop-level actuals for this date", status: 404 };
@@ -4859,7 +4937,12 @@ export class ActualsStore {
       const result = url.pathname === "/ranking/section"
         ? this.rankingSection(url.searchParams.get("date"),
             url.searchParams.get("from"), url.searchParams.get("to"), nowUnix)
-        : this.rankingStops(url.searchParams.get("date"), nowUnix);
+        : this.rankingStops(url.searchParams.get("date"), nowUnix,
+            url.searchParams.get("from")
+              ? { side: "from", name: url.searchParams.get("from") }
+              : url.searchParams.get("to")
+                ? { side: "to", name: url.searchParams.get("to") }
+                : null);
       await this.ensureAlarm(nowUnix);
       const { status, ...body } = result;
       return new Response(JSON.stringify(body), {
@@ -5169,6 +5252,7 @@ export const __test = {
   decodePosTrack, haversineM, mergeIncCandidates, normalizeIncSegs,
   anomalyExclusionEnd, inAnomalyExclusion, anomalyLastCounted,
   rankingDetailRecordToApi, detailIncFromStops, rankingSectionMetric,
+  rankingSectionReachable,
   buildDebugDataIndex, updateDebugPredDeps, updateDebugVehHistory,
   encodeDebugSnapshotPayload, debugSnapKey, debugDataVersionId,
   gzipToBase64, gunzipBase64ToBytes,

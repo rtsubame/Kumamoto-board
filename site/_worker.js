@@ -207,7 +207,10 @@ const ACTUALS_CACHE_TTL_SECONDS = 90;
 // detailDay アーカイブを日付範囲で読むため、同じ区間は共有キャッシュ
 // （確定日は長期、当日分は90秒）で再計算を抑える。
 // GET /api/ranking/stops?date=YYYY-MM-DD: 区間フィルターの停留所名
-// 候補一覧（名前辞書1行読み）。
+// 候補一覧（名前辞書1行読み）。from=<停留所名>（始点確定時）または
+// to=<停留所名>（終点確定時）を付けると、もう片方の候補を直通バス
+// がある停留所だけに絞って返す（過去日は detailDay 範囲読みのため
+// 共有キャッシュで再計算を抑える。確定日は長期、当日分は90秒）。
 const RANKING_FINAL_CACHE_TTL_SECONDS = 86400;
 async function handleActuals(request, env, ctx) {
   return handleDoJson(env, ctx, "/actuals", ACTUALS_CACHE_KEY_URL,
@@ -259,14 +262,21 @@ async function handleRankingSection(request, env, ctx) {
     "ranking not configured", { longCacheIfFinalized: true });
 }
 async function handleRankingStops(request, env, ctx) {
-  const date = new URL(request.url).searchParams.get("date");
-  if (!date || !/^\d{4}-\d{2}-\d{2}$/.test(date)) {
+  const params = new URL(request.url).searchParams;
+  const date = params.get("date");
+  const from = params.get("from");
+  const to = params.get("to");
+  if (!date || !/^\d{4}-\d{2}-\d{2}$/.test(date) ||
+      (from && to) ||
+      (from && from.length > 100) || (to && to.length > 100)) {
     return new Response(JSON.stringify({ stops: null, error: "invalid date" }), {
       status: 400, headers: { "Content-Type": "application/json" },
     });
   }
-  return handleDoJson(env, ctx, `/ranking/stops?date=${date}`,
-    `${RANKING_CACHE_KEY_URL}/stops?date=${date}`,
+  const anchor = from ? `&from=${encodeURIComponent(from)}`
+    : to ? `&to=${encodeURIComponent(to)}` : "";
+  return handleDoJson(env, ctx, `/ranking/stops?date=${date}${anchor}`,
+    `${RANKING_CACHE_KEY_URL}/stops?date=${date}${anchor}`,
     "ranking not configured", { longCacheIfFinalized: true });
 }
 async function handleDebugSnapshot(request, env, ctx) {

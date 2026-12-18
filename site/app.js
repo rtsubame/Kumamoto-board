@@ -1830,6 +1830,55 @@ function sortRankingSectionEntries(entries, metrics, mode) {
       String(a.id || "").localeCompare(String(b.id || ""));
   });
 }
+// 区間フィルター適用時の折れ線グラフ用データ（2026-12-19 ユーザー
+// 要望）: 横軸は始点の通過実績時間、縦2軸は区間所要時間（分）と
+// 区間遅れ時間＝区間内の遅れ増加（分）。区間実績が無い便
+// （未観測・異常区間等で指標 null）はグラフに入れず件数だけ返す。
+// 点は始点通過実績の昇順に並べる（折れ線はこの順に結ぶ）。
+function rankingSectionChartPoints(entries, metrics) {
+  const points = [];
+  let noActualCount = 0;
+  for (const e of entries || []) {
+    const m = rankingSectionMetricOf(metrics, e);
+    if (!m) continue;
+    if (!Number.isFinite(m.fromActual) || !Number.isFinite(m.travelSec) ||
+        !Number.isFinite(m.sectionDelayMin)) {
+      noActualCount += 1;
+      continue;
+    }
+    points.push({
+      id: e.id,
+      fromActual: m.fromActual,
+      travelMin: m.travelSec / 60,
+      sectionDelayMin: m.sectionDelayMin,
+      schedTravelMin: Number.isFinite(m.schedTravelSec)
+        ? m.schedTravelSec / 60 : null,
+    });
+  }
+  points.sort((a, b) => a.fromActual - b.fromActual ||
+    String(a.id || "").localeCompare(String(b.id || "")));
+  return { points, noActualCount };
+}
+// グラフ軸の目盛り（きりのよい刻み）。min/max を含む範囲を
+// 4〜6目盛り程度に刻む。戻り値は {lo, hi, ticks}。
+function rankingChartAxis(min, max, opts = {}) {
+  let lo = Number.isFinite(min) ? min : 0;
+  let hi = Number.isFinite(max) ? max : 1;
+  if (opts.includeZero) { lo = Math.min(lo, 0); hi = Math.max(hi, 0); }
+  if (hi <= lo) { hi = lo + 1; }
+  const span = hi - lo;
+  const rawStep = span / 4;
+  const steps = [0.5, 1, 2, 2.5, 5, 10, 15, 20, 30, 60, 120];
+  const step = steps.find((s) => s >= rawStep) || 120;
+  lo = Math.floor(lo / step) * step;
+  hi = Math.ceil(hi / step) * step;
+  if (hi <= lo) hi = lo + step;
+  const ticks = [];
+  for (let v = lo; v <= hi + step / 1000; v += step) {
+    ticks.push(Math.round(v * 1000) / 1000);
+  }
+  return { lo, hi, step, ticks };
+}
 // 同点最大の最大増加区間（早い区間順）。incSegments が無い旧形式
 // 応答では先頭区間だけを復元する。最大増加が無い・0以下の便は
 // 表示対象外のため空配列を返す。
@@ -2093,6 +2142,7 @@ if (typeof module !== "undefined" && module.exports) {
     RANKING_CATEGORIES, rankingCategoryLabel, filterRankingCategory,
     rankingCategoryOptions, RANKING_SECTION_SORTS, filterRankingSection,
     sortRankingSectionEntries, rankingSectionMetricOf,
+    rankingSectionChartPoints, rankingChartAxis,
     dayStartUnix, operatingDayStartUnix, isBeforeOperatingDay,
     fmtTime, fmtDayTime, FEATURED_DESTINATIONS,
   };
@@ -2311,6 +2361,9 @@ if (typeof document !== "undefined") {
   let rankingSectionSort = "delay"; // delay | travel | fromTime
   let rankingSectionCache = new Map(); // "日付|始点|終点" -> {status, trips}
   let rankingStopsCache = new Map(); // 日付 -> {status, stops}
+  // 直通候補キャッシュ: "日付|from|停留所名"（始点確定→終点候補）／
+  // "日付|to|停留所名"（終点確定→始点候補） -> {status, stops, counts}
+  let rankingSectionReachCache = new Map();
   const RANKING_SECTION_URL = "/api/ranking/section";
   const RANKING_STOPS_URL = "/api/ranking/stops";
   function rankingSectionKey(dateStr, from, to) {
@@ -2366,7 +2419,127 @@ if (typeof document !== "undefined") {
     } finally {
       if (viewMode === "ranking" && rankingSectionOpen &&
           !rankingInputFocused()) render();
+      else updateRankingSectionDatalists();
     }
+  }
+  // 表示中ランキングの運行日（区間候補の取得日付用）
+  function rankingViewServiceDate() {
+    if (rankingDay === "date") {
+      return rankingCustom && rankingCustom.date === rankingDateStr &&
+        rankingCustom.view ? rankingCustom.view.serviceDate : rankingDateStr;
+    }
+    const view = rankingData ? rankingData[rankingDay] : null;
+    return view ? view.serviceDate : null;
+  }
+  // 入力値が停留所名として確定しているか（候補一覧に完全一致）。
+  // 候補一覧が未取得の間は確定扱いしない（絞り込みを誤らないため）。
+  function rankingSectionStopConfirmed(dateStr, name) {
+    const info = dateStr ? rankingStopsCache.get(dateStr) : null;
+    return !!(info && info.status === "ok" && name &&
+      info.stops.includes(name));
+  }
+  function rankingSectionReachKey(dateStr, side, name) {
+    return `${dateStr}|${side}|${name}`;
+  }
+  // 始点（side="from"）または終点（side="to"）を確定したとき、
+  // もう片方の直通候補を取得する。取得後は入力フォーカスを保った
+  // まま datalist と注記だけを直接書き換える（再描画しない）。
+  async function loadRankingSectionReach(dateStr, side, name) {
+    if (!dateStr || !name) return;
+    const key = rankingSectionReachKey(dateStr, side, name);
+    const cur = rankingSectionReachCache.get(key);
+    if (cur && (cur.status === "loading" || cur.status === "ok" ||
+        cur.status === "unavailable")) return;
+    rankingSectionReachCache.set(key,
+      { status: "loading", stops: null, counts: null });
+    try {
+      const res = await fetch(
+        `${RANKING_STOPS_URL}?date=${encodeURIComponent(dateStr)}` +
+        `&${side}=${encodeURIComponent(name)}`);
+      const json = await res.json().catch(() => null);
+      if (json && Array.isArray(json.stops)) {
+        rankingSectionReachCache.set(key, { status: "ok",
+          stops: json.stops, counts: json.counts || {} });
+      } else if (res.status === 404) {
+        rankingSectionReachCache.set(key,
+          { status: "unavailable", stops: null, counts: null });
+      } else {
+        rankingSectionReachCache.set(key,
+          { status: "error", stops: null, counts: null });
+      }
+    } catch (e) {
+      rankingSectionReachCache.set(key,
+        { status: "error", stops: null, counts: null });
+    } finally {
+      updateRankingSectionDatalists();
+    }
+  }
+  // 始点・終点それぞれの候補（名前配列＋直通便数）を決める。
+  // 相手側が確定していれば直通候補だけ、そうでなければ全停留所。
+  // 直通候補が取得中・取得失敗の間は全停留所のままにし、注記で示す。
+  function rankingSectionCandidates(view) {
+    const dateStr = view ? view.serviceDate : null;
+    const stopsInfo = dateStr ? rankingStopsCache.get(dateStr) : null;
+    const all = stopsInfo && stopsInfo.status === "ok" ? stopsInfo.stops : [];
+    const fromName = rankingSectionFrom.trim();
+    const toName = rankingSectionTo.trim();
+    const fromConfirmed = rankingSectionStopConfirmed(dateStr, fromName);
+    const toConfirmed = rankingSectionStopConfirmed(dateStr, toName);
+    const sideCandidates = (anchorSide, anchorName, anchorConfirmed) => {
+      if (!anchorConfirmed) return { stops: all, counts: null, state: "all" };
+      if (dateStr) loadRankingSectionReach(dateStr, anchorSide, anchorName);
+      const reach = rankingSectionReachCache.get(
+        rankingSectionReachKey(dateStr, anchorSide, anchorName));
+      if (reach && reach.status === "ok") {
+        return { stops: reach.stops, counts: reach.counts, state: "reach" };
+      }
+      return { stops: all, counts: null,
+        state: reach && reach.status === "error" ? "error" : "loading" };
+    };
+    return {
+      dateStr, all, fromName, toName, fromConfirmed, toConfirmed,
+      // 始点候補は終点確定時に、終点候補は始点確定時に絞る
+      from: sideCandidates("to", toName, toConfirmed),
+      to: sideCandidates("from", fromName, fromConfirmed),
+    };
+  }
+  function rankingSectionOptionsHtml(cand) {
+    return cand.stops.map((name) => {
+      const count = cand.counts ? cand.counts[name] : null;
+      const label = Number.isFinite(count) ? ` label="${count}便"` : "";
+      return `<option value="${escapeHtml(name)}"${label}></option>`;
+    }).join("");
+  }
+  function rankingSectionReachNote(cand) {
+    const parts = [];
+    if (cand.fromConfirmed) {
+      parts.push(cand.to.state === "reach"
+        ? `始点「${cand.fromName}」から直通バスがある終点だけを候補に出しています（${cand.to.stops.length}停留所）。`
+        : cand.to.state === "error"
+          ? "直通候補を取得できませんでした（候補は全停留所のままです）。"
+          : "直通候補を取得中です…");
+    }
+    if (cand.toConfirmed) {
+      parts.push(cand.from.state === "reach"
+        ? `終点「${cand.toName}」へ直通バスがある始点だけを候補に出しています（${cand.from.stops.length}停留所）。`
+        : cand.from.state === "error"
+          ? "直通候補を取得できませんでした（候補は全停留所のままです）。"
+          : "直通候補を取得中です…");
+    }
+    return parts.join("");
+  }
+  // 入力中の再描画を避け、datalist と注記だけを直接更新する
+  function updateRankingSectionDatalists() {
+    const fromList = document.getElementById("rank-section-stops-from");
+    const toList = document.getElementById("rank-section-stops-to");
+    if (!fromList && !toList) return;
+    const dateStr = rankingViewServiceDate();
+    const cand = rankingSectionCandidates(
+      dateStr ? { serviceDate: dateStr } : null);
+    if (fromList) fromList.innerHTML = rankingSectionOptionsHtml(cand.from);
+    if (toList) toList.innerHTML = rankingSectionOptionsHtml(cand.to);
+    const note = document.getElementById("rank-section-reach-note");
+    if (note) note.textContent = rankingSectionReachNote(cand);
   }
   // 便タップ詳細（各停留所の定刻・通過時刻・遅れ、車両番号）。
   // スペース版と同じく全画面パネル（詳細オーバーレイ）で表示する。
@@ -3443,7 +3616,7 @@ if (typeof document !== "undefined") {
     notes.push("実績異常区間は欠測で実際と異なる時刻に刻印された場合の対策で、実際の通過時刻は異常扱いしません。一括刻印の証拠（秒まで同一時刻、間隔に対してあり得ない速さなど）があり定刻合計3分以上の区間だけを除外し、前後の実績は数えます。区間の最後の停留所は正常として数えますが、終点直前・終点まで及ぶ場合は最後まで除外します。最大増加は異常区間をまたいで判定しません。証拠に届かない形でも位置記録がその時刻に停留所近くでなかったことを示せば除外。終点到着が異常実績から約3分以内なら終点実績も除外。残る実績がある便は通常どおり含め（バッジ詳細はタップ時）、無い便は対象外で件数のみ注記。当日蓄積分は再判定・回復し、過去確定分は変更前計算のままです。");
     notes.push("当日・前日のほか2026年12月13日以降は日付指定可（90日保持、古い分は削除）。確定済みは「確定」表示。フィルター並びは運行中・時間帯・運行会社・区間・系統で、異種同士はAND。系統・運行会社は複数選択（いずれかに合う便が対象）、産交・都市バスは営業所でも可。会社全体＋その営業所は会社全体が対象。営業所情報なしは営業所選択時に対象外、会社全体選択時に対象。集計はフィルターにかかわらず全便が母数です。");
     notes.push("系統フィルターのパネル内の区分ボタンで、都市間バス（ひのくに号・やまびこ号・九州横断バス・あまくさ号・たかもり号・たかちほ号・あまぽ・阿蘇山上特急・高千穂〜阿蘇線等）／空港リムジンバス（AP系統と空港直行便）／熊本市内を通る一般路線バス／熊本市を通らない一般路線バスをワンタッチで選択できます（複数選択可）。一般路線の市内・市外は停留所座標が熊本市域内にあるかで判定します。区分が記録されていない過去日の便も、事業者・系統・始発終着・時刻の照合で区分付けして対象にします（照合できない便だけ対象外）。");
-    notes.push("区間フィルターは始点と終点の停留所名を指定し、その順に両方を通る便だけを抽出します（逆方向は対象外。同名の停留所は名前単位で扱い、同じ便で複数回現れる場合は両端とも実績が使える最も早い組み合わせを使います）。着目点は区間内で遅れがどのくらい増えたかと区間内の所要時間で、並び替えは区間遅れ増加順（標準。終点の遅れ分−始点の遅れ分の降順）、区間所要時間順（終点通過実績−始点通過実績の降順）、始点通過時刻順（昇順）から選べます。便全体の最大遅れ・最大増加は補助情報として小さく表示します。代表実績は最大遅れと同基準（原則発車、降車専用・終点は到着。みなし終点・みなし早着含む）で、未観測・異常区間・巻き戻りの実績は使わず、その便は区間実績なしとして抽出対象に残り並び替えでは末尾になります。各停実績の記録が無い日（2026年12月13日等）は使えません。");
+    notes.push("区間フィルターは始点と終点の停留所名を指定し、その順に両方を通る便だけを抽出します（逆方向は対象外。同名の停留所は名前単位で扱い、同じ便で複数回現れる場合は両端とも実績が使える最も早い組み合わせを使います）。着目点は区間内で遅れがどのくらい増えたかと区間内の所要時間で、並び替えは区間遅れ増加順（標準。終点の遅れ分−始点の遅れ分の降順）、区間所要時間順（終点通過実績−始点通過実績の降順）、始点通過時刻順（昇順）から選べます。便全体の最大遅れ・最大増加は補助情報として小さく表示します。代表実績は最大遅れと同基準（原則発車、降車専用・終点は到着。みなし終点・みなし早着含む）で、未観測・異常区間・巻き戻りの実績は使わず、その便は区間実績なしとして抽出対象に残り並び替えでは末尾になります。始点・終点のどちらかを確定すると、もう片方は直通バスがある停留所だけが候補に出ます。区間フィルター適用中は円グラフの代わりに、横軸が始点の通過実績時間、左軸が区間所要時間、右軸が区間遅れ時間（区間内の遅れ増加）の縦2軸折れ線グラフを表示します（区間実績が無い便はグラフに入れず件数だけ注記）。各停実績の記録が無い日（2026年12月13日等）は使えません。");
     notes.push("時間帯フィルターは最大増加区間の終点時刻（始発最大は始発時刻、同点はいずれかの終点）が選択時間帯（1時間刻み・複数可）に入る便のみ。定刻／実績基準を選択可。最大増加なし・基準時刻なし（追加前の実績時刻など）は対象外です。");
     notes.push("運行中フィルターは現在運行中の便のみ。系統・時間帯・運行会社と併用可。過去日・確定日は使えず、前日・過去日へ切替で自動解除されます。");
     notes.push("便タップで全停の定刻・通過時刻・遅れ・営業所・車両番号を全画面パネルで表示。通過は発車実績、降車専用・終点は到着実績（発／着併記）。最大遅れ地点は背景で強調し「最大遅れ地点へ」で移動でき、最大増加区間は赤帯と始点「→」・終点「最大増加+○分」で同点全区間を強調（始発時点は始発に表示）。異常区間・終点実績無効化・みなし終点到着・みなし早着は注記。巻き戻り実績は予測固定とみなして除外・注記（終点巻き戻りはみなし対象に戻すが、最後の観測が手前実績より早ければみなしません）。未観測は通過・遅れとも「—」（推定しません）。運行中は観測済み実績・未通過は定刻のみ（予測なし）。車両番号は観測できなければ「不明」。各停記録は2026年12月14日途中から、完全な記録は12月15日からで、それ以前は表示できません。");
@@ -3598,9 +3771,12 @@ if (typeof document !== "undefined") {
     if (view && view.serviceDate) loadRankingStops(view.serviceDate);
     const stopsInfo = view && view.serviceDate
       ? rankingStopsCache.get(view.serviceDate) : null;
-    const stops = stopsInfo && stopsInfo.status === "ok" ? stopsInfo.stops : [];
-    const options = stops.map((name) =>
-      `<option value="${escapeHtml(name)}"></option>`).join("");
+    // 始点・終点のどちらかを確定したら、もう片方は直通バスがある
+    // 区間の停留所だけを候補に出す
+    const cand = rankingSectionCandidates(view);
+    const fromOptions = rankingSectionOptionsHtml(cand.from);
+    const toOptions = rankingSectionOptionsHtml(cand.to);
+    const reachNote = rankingSectionReachNote(cand);
     const sortChips = RANKING_SECTION_SORTS.map((s) =>
       `<button class="chip${rankingSectionSort === s.key ? " active" : ""}" data-rank-section-sort="${s.key}" type="button" aria-pressed="${rankingSectionSort === s.key}">${s.label}</button>`
     ).join("");
@@ -3608,14 +3784,16 @@ if (typeof document !== "undefined") {
       ? `<div class="rank-count">この日は各停実績の記録が無いため、区間フィルターは使えません（各停記録は2026年12月14日途中から、完全な記録は12月15日からです）。</div>`
       : "";
     return `<div class="rank-filter-panel">` +
-      `<div class="rank-count">始点と終点を指定すると、その順に両方を通るバスだけを抽出します（逆方向は対象外）。同名の停留所は名前単位で扱います。</div>` +
+      `<div class="rank-count">始点と終点を指定すると、その順に両方を通るバスだけを抽出します（逆方向は対象外）。同名の停留所は名前単位で扱います。始点・終点のどちらかを確定すると、もう片方は直通バスがある停留所だけが候補に出ます。</div>` +
       unavailable +
       `<div class="rank-section-inputs">` +
-      `<label>始点 <input id="rank-section-from" class="rank-filter-search rank-section-input" type="search" list="rank-section-stops" placeholder="停留所名（例：桜町バスターミナル）" value="${escapeHtml(rankingSectionFrom)}" autocomplete="off"></label>` +
+      `<label>始点 <input id="rank-section-from" class="rank-filter-search rank-section-input" type="search" list="rank-section-stops-from" placeholder="停留所名（例：桜町バスターミナル）" value="${escapeHtml(rankingSectionFrom)}" autocomplete="off"></label>` +
       `<button class="chip" data-rank-section-swap="1" type="button" title="始点と終点を入れ替える">⇄ 入れ替え</button>` +
-      `<label>終点 <input id="rank-section-to" class="rank-filter-search rank-section-input" type="search" list="rank-section-stops" placeholder="停留所名（例：熊本駅前）" value="${escapeHtml(rankingSectionTo)}" autocomplete="off"></label>` +
-      `<datalist id="rank-section-stops">${options}</datalist>` +
+      `<label>終点 <input id="rank-section-to" class="rank-filter-search rank-section-input" type="search" list="rank-section-stops-to" placeholder="停留所名（例：熊本駅前）" value="${escapeHtml(rankingSectionTo)}" autocomplete="off"></label>` +
+      `<datalist id="rank-section-stops-from">${fromOptions}</datalist>` +
+      `<datalist id="rank-section-stops-to">${toOptions}</datalist>` +
       `</div>` +
+      `<div class="rank-count" id="rank-section-reach-note">${escapeHtml(reachNote)}</div>` +
       `<div class="rank-hour-basis">並び替え：${sortChips}</div>` +
       `<div class="rank-hour-chips">` +
       `<button class="chip" data-rank-section-apply="1" type="button">区間フィルターを適用</button>` +
@@ -3626,9 +3804,113 @@ if (typeof document !== "undefined") {
       `<div class="rank-count">着目点は区間内の遅れ増加（終点の遅れ分−始点の遅れ分）と区間内の所要時間（終点通過実績−始点通過実績）です。便全体の最大遅れは補助情報として小さく表示します。実績が取れない便は抽出対象に残り、並び替えでは末尾になります。</div>` +
       `</div>`;
   }
+  // 区間フィルター適用時の折れ線グラフ（2026-12-19 ユーザー要望）:
+  // 横軸は始点の通過実績時間、縦2軸は区間所要時間（左軸・分）と
+  // 区間遅れ時間＝区間内の遅れ増加（右軸・分）。区間実績が無い便は
+  // 点を打たず件数だけ注記する。定刻所要が全便同じ場合は破線で示す。
+  function rankingSectionChartHtml(view, population, metrics) {
+    const { points, noActualCount } =
+      rankingSectionChartPoints(population, metrics);
+    const head = `<div class="rank-pie" id="rank-distribution">` +
+      `<h3>区間所要時間・区間遅れ時間の推移</h3>` +
+      `<div class="rank-count">${escapeHtml(rankingSectionApplied.from)}→${escapeHtml(rankingSectionApplied.to)}。横軸は始点の通過実績時間、左軸は区間所要時間（分）、右軸は区間遅れ時間（区間内で増えた遅れ・分）です。母数 ${population.length.toLocaleString("ja-JP")}便（フィルター後の便）` +
+      (noActualCount
+        ? `、うち区間実績が無い${noActualCount.toLocaleString("ja-JP")}便はグラフに入れていません`
+        : "") +
+      `。</div>`;
+    if (!points.length) {
+      return head +
+        `<div class="empty">区間実績がある便が無いため、グラフは表示できません。</div></div>`;
+    }
+    const W = 640, H = 400;
+    const ml = 58, mr = 58, mt = 36, mb = 52;
+    const pw = W - ml - mr, ph = H - mt - mb;
+    const xMin0 = Math.min(...points.map((p) => p.fromActual));
+    const xMax0 = Math.max(...points.map((p) => p.fromActual));
+    const xPad = Math.max(900, (xMax0 - xMin0) * 0.04);
+    const xMin = xMin0 - xPad, xMax = xMax0 + xPad;
+    const x = (v) => ml + ((v - xMin) / (xMax - xMin)) * pw;
+    const travelAxis = rankingChartAxis(
+      Math.min(...points.map((p) => p.travelMin)),
+      Math.max(...points.map((p) => p.travelMin)),
+      { includeZero: true });
+    const delayAxis = rankingChartAxis(
+      Math.min(...points.map((p) => p.sectionDelayMin)),
+      Math.max(...points.map((p) => p.sectionDelayMin)),
+      { includeZero: true });
+    const yTravel = (v) => mt + ph -
+      ((v - travelAxis.lo) / (travelAxis.hi - travelAxis.lo)) * ph;
+    const yDelay = (v) => mt + ph -
+      ((v - delayAxis.lo) / (delayAxis.hi - delayAxis.lo)) * ph;
+    const fmtTick = (v) => Number.isInteger(v) ? String(v)
+      : String(Math.round(v * 10) / 10);
+    // 横軸目盛り（1時間刻みを基本に、範囲に応じて間引く）
+    const spanH = (xMax - xMin) / 3600;
+    const xStepH = spanH <= 6 ? 1 : spanH <= 12 ? 2 : spanH <= 18 ? 3 : 6;
+    const xTicks = [];
+    for (let t = Math.ceil(xMin / 3600) * 3600; t <= xMax; t += 3600) {
+      if ((t / 3600) % xStepH === 0) xTicks.push(t);
+    }
+    if (!xTicks.length) xTicks.push(xMin0);
+    const grid = travelAxis.ticks.map((v) =>
+      `<line class="rank-chart-grid" x1="${ml}" y1="${yTravel(v).toFixed(1)}" x2="${ml + pw}" y2="${yTravel(v).toFixed(1)}"/>` +
+      `<text class="rank-chart-tick rank-chart-travel" x="${ml - 6}" y="${(yTravel(v) + 5).toFixed(1)}" text-anchor="end">${fmtTick(v)}</text>`
+    ).join("");
+    const delayTicks = delayAxis.ticks.map((v) =>
+      `<text class="rank-chart-tick rank-chart-delay" x="${ml + pw + 6}" y="${(yDelay(v) + 5).toFixed(1)}">${fmtTick(v)}</text>`
+    ).join("");
+    const xTickHtml = xTicks.map((t) =>
+      `<line class="rank-chart-grid" x1="${x(t).toFixed(1)}" y1="${mt}" x2="${x(t).toFixed(1)}" y2="${mt + ph}"/>` +
+      `<text class="rank-chart-tick" x="${x(t).toFixed(1)}" y="${mt + ph + 22}" text-anchor="middle">${fmtTime(t)}</text>`
+    ).join("");
+    const zeroLine = delayAxis.lo < 0 && delayAxis.hi > 0
+      ? `<line class="rank-chart-zero" x1="${ml}" y1="${yDelay(0).toFixed(1)}" x2="${ml + pw}" y2="${yDelay(0).toFixed(1)}"/>`
+      : "";
+    // 定刻所要が全便ほぼ同じなら破線で示す
+    const schedVals = points.map((p) => p.schedTravelMin)
+      .filter((v) => Number.isFinite(v));
+    const schedSame = schedVals.length === points.length && schedVals.length &&
+      Math.max(...schedVals) - Math.min(...schedVals) < 0.01;
+    const schedLine = schedSame
+      ? `<line class="rank-chart-sched" x1="${ml}" y1="${yTravel(schedVals[0]).toFixed(1)}" x2="${ml + pw}" y2="${yTravel(schedVals[0]).toFixed(1)}"/>`
+      : "";
+    const line = (yFn, key, cls) => points.length < 2 ? "" :
+      `<polyline class="${cls}" points="${points.map((p) =>
+        `${x(p.fromActual).toFixed(1)},${yFn(p[key]).toFixed(1)}`).join(" ")}" fill="none"/>`;
+    const dots = (yFn, key, cls) => points.map((p) =>
+      `<circle class="${cls}" cx="${x(p.fromActual).toFixed(1)}" cy="${yFn(p[key]).toFixed(1)}" r="3.5">` +
+      `<title>始点通過 ${fmtTime(p.fromActual)}／区間所要 ${Math.round(p.travelMin)}分／区間遅れ ${p.sectionDelayMin > 0 ? "+" : ""}${p.sectionDelayMin}分</title></circle>`
+    ).join("");
+    const legend =
+      `<line class="rank-chart-line-travel" x1="${ml}" y1="16" x2="${ml + 28}" y2="16"/>` +
+      `<text class="rank-chart-legend" x="${ml + 34}" y="21">区間所要時間（左軸）</text>` +
+      `<line class="rank-chart-line-delay" x1="${ml + 230}" y1="16" x2="${ml + 258}" y2="16"/>` +
+      `<text class="rank-chart-legend" x="${ml + 264}" y="21">区間遅れ時間（右軸）</text>` +
+      (schedSame
+        ? `<line class="rank-chart-sched" x1="${ml + 430}" y1="16" x2="${ml + 458}" y2="16"/>` +
+          `<text class="rank-chart-legend" x="${ml + 464}" y="21">定刻所要 ${Math.round(schedVals[0])}分</text>`
+        : "");
+    const svg =
+      `<svg class="rank-section-chart" viewBox="0 0 ${W} ${H}" role="img" ` +
+      `aria-label="${escapeHtml(rankingSectionApplied.from)}から${escapeHtml(rankingSectionApplied.to)}の区間所要時間と区間遅れ時間の推移グラフ">` +
+      legend + grid + xTickHtml + zeroLine + schedLine + delayTicks +
+      `<line class="rank-chart-axis" x1="${ml}" y1="${mt}" x2="${ml}" y2="${mt + ph}"/>` +
+      `<line class="rank-chart-axis" x1="${ml + pw}" y1="${mt}" x2="${ml + pw}" y2="${mt + ph}"/>` +
+      `<line class="rank-chart-axis" x1="${ml}" y1="${mt + ph}" x2="${ml + pw}" y2="${mt + ph}"/>` +
+      line(yTravel, "travelMin", "rank-chart-line-travel") +
+      line(yDelay, "sectionDelayMin", "rank-chart-line-delay") +
+      dots(yTravel, "travelMin", "rank-chart-dot-travel") +
+      dots(yDelay, "sectionDelayMin", "rank-chart-dot-delay") +
+      `<text class="rank-chart-axis-title rank-chart-travel" transform="rotate(-90 16 ${mt + ph / 2})" x="16" y="${mt + ph / 2}" text-anchor="middle">区間所要時間（分）</text>` +
+      `<text class="rank-chart-axis-title rank-chart-delay" transform="rotate(90 ${W - 16} ${mt + ph / 2})" x="${W - 16}" y="${mt + ph / 2}" text-anchor="middle">区間遅れ時間（分）</text>` +
+      `<text class="rank-chart-axis-title" x="${ml + pw / 2}" y="${H - 6}" text-anchor="middle">始点の通過実績時間</text>` +
+      `</svg>`;
+    return head + svg + `</div>`;
+  }
   // 最大遅れ時間の頻度別円グラフ（系統別集計の手前）。
   // 区分は0〜2分（遅延なし含む）、3〜5分、以降5分ずつ。
   // 母数は定刻便含む全観測便、フィルター適用中はフィルター後の便。
+  // 区間フィルター適用時は円グラフではなく区間の折れ線グラフを出す。
   function rankingDelayPieHtml(view) {
     let population = view.allEntries || [];
     population = filterRankingEntries(population, rankingRouteFilters);
@@ -3643,7 +3925,13 @@ if (typeof document !== "undefined") {
         rankingSectionApplied.to));
       if (sec && sec.status === "ok") {
         population = filterRankingSection(population, sec.trips);
+        // 区間フィルター適用時は円グラフではなく、区間所要時間と
+        // 区間遅れ時間の縦2軸折れ線グラフを出す
+        return rankingSectionChartHtml(view, population, sec.trips);
       }
+      // 区間データ取得中・取得不可の間は円グラフも出さない
+      // （区間フィルター未適用の母数で誤解させないため）
+      return "";
     }
     if (!population.length) return "";
     const pie = rankingDelayPie(population);
@@ -4542,12 +4830,16 @@ if (typeof document !== "undefined") {
       }
     });
     $("content").addEventListener("input", (ev) => {
-      if (ev.target.id === "rank-section-from") {
-        rankingSectionFrom = ev.target.value;
-        return;
-      }
-      if (ev.target.id === "rank-section-to") {
-        rankingSectionTo = ev.target.value;
+      if (ev.target.id === "rank-section-from" ||
+          ev.target.id === "rank-section-to") {
+        if (ev.target.id === "rank-section-from") {
+          rankingSectionFrom = ev.target.value;
+        } else {
+          rankingSectionTo = ev.target.value;
+        }
+        // 停留所名が確定したら、もう片方の候補を直通区間だけに
+        // 絞る（再描画せず datalist と注記だけ更新して入力を保つ）
+        updateRankingSectionDatalists();
         return;
       }
       if (ev.target.id === "rank-filter-search") {
