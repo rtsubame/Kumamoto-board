@@ -214,7 +214,12 @@
   行います。office は営業所名（産交バス・熊本都市バスのみ。
   前処理が GTFS trips.jp_office_id を office_jp.txt で解決して
   ranking.json に入れ、entry の `of` に保持。運行会社フィルターの
-  営業所絞り込み用。他事業者・旧メタでは null）。`incMin` は増加区間が特定できない場合 null、増加が無い場合は
+  営業所絞り込み用。他事業者・旧メタでは null）。category は
+  便の区分（"intercity"=都市間バス / "airport"=空港リムジン
+  バス / "city"=熊本市内を通る一般路線バス / "noncity"=熊本市を
+  通らない一般路線バス。前処理が判定して ranking.json の cat に
+  入れ、entry の `cat` に保持。区分フィルター用。旧メタ・旧
+  蓄積分では null で区分フィルター適用時の対象外）。`incMin` は増加区間が特定できない場合 null、増加が無い場合は
   0以下。`totalTrips` は静的データ由来のその運行日の全便数
   （メタ未取得なら null）、`startedAt` はその運行日の最初の観測時刻です
 - 運行終了判定は従来どおり全フィード便が対象です（対象停留所を通らない

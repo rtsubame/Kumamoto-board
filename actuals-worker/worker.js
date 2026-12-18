@@ -402,6 +402,12 @@ function recordVehiclePositions(blob, op, feed, nowUnix, windowLo, windowHi) {
 //                         メタ ranking.json の of 由来。運行会社
 //                         フィルターの営業所絞り込み用。他事業者・
 //                         旧メタでは null）
+//   cat                   便の区分（メタ ranking.json の cat 由来。
+//                         "intercity"=都市間バス / "airport"=空港
+//                         リムジンバス / "city"=熊本市内を通る一般
+//                         路線バス / "noncity"=熊本市を通らない一般
+//                         路線バス。区分フィルター用。旧メタ・旧
+//                         蓄積分では null で区分フィルター対象外）
 //   md, ms, mn, msc, mk   最大遅れ分・その seq・停留所名・定刻秒・種別
 //                         ("arr"|"dep")。実績未観測なら md=null
 //   iF, iT, iM, iO, iOrd, iSched, iST, iAT
@@ -556,7 +562,7 @@ function archiveRankingState(state, nowUnix) {
     if (e.md === null || e.r === null) continue;
     entries[id] = {
       op: e.op, r: e.r, rr: e.rr, o: e.o, ot: e.ot, d: e.d, dt: e.dt,
-      of: e.of ?? null,
+      of: e.of ?? null, cat: e.cat ?? null,
       md: e.md, ms: e.ms, mn: e.mn, msc: e.msc, mk: e.mk,
       iF: e.iF, iT: e.iT, iM: e.iM, iO: !!e.iO, iOrd: e.iOrd,
       iSched: e.iSched ?? null, iST: e.iST ?? null, iAT: e.iAT ?? null,
@@ -583,7 +589,7 @@ function archiveRankingState(state, nowUnix) {
 }
 function emptyRankingEntry(op) {
   return { op, r: null, rr: null, o: null, ot: null, d: null, dt: null,
-    of: null,
+    of: null, cat: null,
     md: null, ms: null, mn: null, msc: null, mk: null,
     iF: null, iT: null, iM: null, iO: false, iOrd: null, iSched: null,
     iST: null, iAT: null, iSegs: [], iv: 2,
@@ -777,6 +783,7 @@ function normalizeRankingEntry(e) {
   if (e.cd === undefined) e.cd = null;
   if (e.rr === undefined) e.rr = null;
   if (e.of === undefined) e.of = null; // 営業所名。旧蓄積分には無い
+  if (e.cat === undefined) e.cat = null; // 便の区分。旧蓄積分には無い
   if (e.vs === undefined) e.vs = null;
   if (e.ans === undefined) e.ans = [];
   if (e.tb === undefined) e.tb = false;
@@ -883,10 +890,11 @@ function refreshRankingDisplayFields(state, meta) {
     let changed = false;
     const rr = mt.rr !== undefined ? mt.rr : null;
     const of = mt.of !== undefined ? mt.of : null;
+    const cat = mt.cat !== undefined ? mt.cat : null;
     if (e.r !== mt.r || e.rr !== rr || e.o !== mt.o || e.ot !== mt.ot ||
-        e.d !== mt.d || e.dt !== mt.dt || e.of !== of) {
+        e.d !== mt.d || e.dt !== mt.dt || e.of !== of || e.cat !== cat) {
       e.r = mt.r; e.rr = rr; e.o = mt.o; e.ot = mt.ot; e.d = mt.d; e.dt = mt.dt;
-      e.of = of;
+      e.of = of; e.cat = cat;
       changed = true;
     }
     if (e.iM !== null && e.iM !== undefined && e.iM > 0) {
@@ -1345,6 +1353,7 @@ function processRankingEvents(e, meta, mt, events, vehSeq, nowUnix,
   e.r = mt.r; e.rr = mt.rr !== undefined ? mt.rr : null;
   e.o = mt.o; e.ot = mt.ot; e.d = mt.d; e.dt = mt.dt;
   e.of = mt.of !== undefined ? mt.of : null;
+  e.cat = mt.cat !== undefined ? mt.cat : null;
   if (!mt.s || !mt.s.length) return false;
   const originSeq = mt.s[0][0];
   const terminusSeq = mt.s[mt.s.length - 1][0];
@@ -2431,6 +2440,9 @@ function rankingDayToApi(state, live) {
       // 営業所名（産交バス・熊本都市バスのみ。他事業者・旧蓄積分は
       // null）。運行会社フィルターの営業所絞り込み用
       office: e.of ?? null,
+      // 便の区分（都市間／空港リムジン／市内一般／市外一般。
+      // 旧蓄積分は null で区分フィルター対象外）
+      category: e.cat ?? null,
       // 愛称変換前のメタで蓄積された分もここで表示名を直す。
       // 生コードが無い旧 entry は元の r を生コードとして返す
       // （系統別集計・フィルターの単位を保つ）。
@@ -3612,7 +3624,8 @@ export class ActualsStore {
       if (meta && mt && blob && blob.serviceDate === sd) {
         const header = entry && entry.r !== null ? entry
           : { op: id.split(":")[0], r: mt.r, rr: mt.rr ?? null,
-              o: mt.o, ot: mt.ot, d: mt.d, dt: mt.dt, of: mt.of ?? null };
+              o: mt.o, ot: mt.ot, d: mt.d, dt: mt.dt, of: mt.of ?? null,
+              cat: mt.cat ?? null };
         const core = rankingDetailCore(meta, mt,
           blob.trips ? blob.trips[id] || null : null,
           entry, !!(work && work.finalized), dayStartUnix(sd));

@@ -93,6 +93,11 @@
       "of": "営業所名"（産交バス・熊本都市バスのみ。trips.txt の
             jp_office_id を office_jp.txt で解決。運行会社フィルター用。
             他事業者は省略）,
+      "cat": 便の区分（遅延ランキングの区分フィルター用）。
+            "intercity"（都市間バス）/ "airport"（空港リムジンバス）/
+            "city"（熊本市内を通る一般路線バス）/
+            "noncity"（熊本市を通らない一般路線バス）。
+            ranking_category() 参照,
       "s": [[stop_sequence, namesのindex, 到着秒, 発車秒, ptsのindex], ...]
            # 停車順。第5要素は停留所座標（pts）の index（無ければ -1）
            # 到着秒は arrival_time（無ければ departure_time）、
@@ -376,6 +381,86 @@ def ranking_route_label(raw_code, long_name, dest_name):
     if (code == "特急" or "特急" in route) and ("大分" in route or "大分" in head):
         return "やまびこ号"
     return code
+
+
+# ---------------------------------------------------------------------------
+# 遅延ランキングの区分（都市間バス／空港リムジンバス／熊本市内を通る
+# 一般路線バス／熊本市を通らない一般路線バス。2026-12-19 ユーザー指示）
+#
+# 都市間・空港は愛称（ranking_route_label）と産交バスの
+# jp_parent_route_id（7xx が特急・高速系のグループ）で判定する。
+# りんどう号・なんぷう号・きりしま号・サンライズ号は現行GTFSに無く
+# 参考行のみ（ランキング対象外）だが、将来GTFSに入った場合に備えて
+# 愛称一覧に含める。あまぽ（天草〜阿蘇くまもと空港）と阿蘇山上特急、
+# 高千穂〜阿蘇線は一般路線ではないため都市間バスに含める。
+# 空港直行便（西部車庫〜空港の直行、AP系統とは別）も空港リムジン。
+# 一般路線は停留所座標が熊本市域ポリゴン内にある停留所が1つでも
+# あれば「熊本市内を通る」とする。市域は
+# kumamoto_city_boundary.json（国土数値情報・行政区域データ由来、
+# 簡略化済み）を使う。
+
+INTERCITY_LABELS = {
+    "ひのくに号", "やまびこ号", "りんどう号", "なんぷう号",
+    "きりしま号", "サンライズ号", "九州横断バス", "あまくさ号",
+    "たかもり号", "たかちほ号", "あまぽ",
+}
+# 産交バス jp_parent_route_id の特急・高速系グループ
+# （741 は阿蘇山上特急のグループだが、火の山温泉〜阿蘇山上の
+# シャトル便も同じグループに入っているため、741 は系統コードが
+# 「特急」の便だけを都市間とする）
+INTERCITY_PARENT_IDS = {"701", "704", "705", "720", "722", "723",
+                        "750", "751"}
+AIRPORT_PARENT_IDS = {"721", "731"}
+
+_city_boundary = None
+
+
+def city_boundary_polygon():
+    global _city_boundary
+    if _city_boundary is None:
+        here = os.path.dirname(os.path.abspath(__file__))
+        with open(os.path.join(here, "kumamoto_city_boundary.json"),
+                  encoding="utf-8") as f:
+            _city_boundary = json.load(f)["polygon"]
+    return _city_boundary
+
+
+def point_in_kumamoto_city(lat, lon):
+    """停留所座標（度）が熊本市域内か。ポリゴンは [経度*1e5, 緯度*1e5]。"""
+    try:
+        x = float(lon) * 100000
+        y = float(lat) * 100000
+    except (TypeError, ValueError):
+        return False
+    if x == 0 or y == 0:
+        return False
+    poly = city_boundary_polygon()
+    inside = False
+    x1, y1 = poly[-1]
+    for x2, y2 in poly:
+        if (y1 > y) != (y2 > y):
+            if x < (x2 - x1) * (y - y1) / (y2 - y1) + x1:
+                inside = not inside
+        x1, y1 = x2, y2
+    return inside
+
+
+def ranking_category(label, raw_code, long_name, parent_route_id,
+                     stop_coords):
+    """便の区分を返す。stop_coords は [(lat, lon), ...]（停車順）。"""
+    code = (raw_code or "").strip()
+    parent = (parent_route_id or "").strip()
+    route = long_name or ""
+    if (code in ("AP-1", "AP-2", "AP-3") or parent in AIRPORT_PARENT_IDS
+            or "空港直行便" in route or "熊本駅直行便" in route):
+        return "airport"
+    if (label in INTERCITY_LABELS or parent in INTERCITY_PARENT_IDS
+            or (parent == "741" and code == "特急")):
+        return "intercity"
+    for lat, lon in stop_coords:
+        if point_in_kumamoto_city(lat, lon):
+            return "city"
+    return "noncity"
 
 
 # ---------------------------------------------------------------------------
@@ -946,11 +1031,13 @@ def main():
         # --- 路線（系統コードは route_long_name の接頭辞） ---
         route_code = {}
         route_long = {}
+        route_parent = {}
         for r in rows(files, "routes.txt"):
             ln = r.get("route_long_name", "") or ""
             code = ln.split("：")[0].split(":")[0].strip() if ln else (r.get("route_short_name", "") or "")
             route_code[r["route_id"]] = code
             route_long[r["route_id"]] = ln
+            route_parent[r["route_id"]] = r.get("jp_parent_route_id", "") or ""
         # --- 便 ---
         trips = {}
         for r in rows(files, "trips.txt"):
@@ -1007,11 +1094,18 @@ def main():
                     ranking_pt_idx(lat, lon),
                 ])
             ranking_dest = stops.get(entries[-1]["stop_id"], "") or trow.get("trip_headsign", "")
+            ranking_label = ranking_route_label(
+                route_code.get(trow["route_id"], ""),
+                route_long.get(trow["route_id"], ""), ranking_dest)
             ranking_trips[f"{op}:{tid}"] = {
-                "r": ranking_route_label(route_code.get(trow["route_id"], ""),
-                                         route_long.get(trow["route_id"], ""),
-                                         ranking_dest),
+                "r": ranking_label,
                 "rr": route_code.get(trow["route_id"], ""),
+                "cat": ranking_category(
+                    ranking_label, route_code.get(trow["route_id"], ""),
+                    route_long.get(trow["route_id"], ""),
+                    route_parent.get(trow["route_id"], ""),
+                    [stop_coords.get(r["stop_id"], (None, None))
+                     for r in entries]),
                 "o": stops.get(entries[0]["stop_id"], ""),
                 "ot": r_stops[0][3],
                 "d": stops.get(entries[-1]["stop_id"], "") or trow.get("trip_headsign", ""),
