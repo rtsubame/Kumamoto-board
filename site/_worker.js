@@ -202,6 +202,12 @@ const ACTUALS_CACHE_TTL_SECONDS = 90;
 // GET /api/ranking/detail?date=YYYY-MM-DD&id=<便ID>: 便タップ詳細
 // （各停留所の定刻・通過時刻・遅れ、車両番号）。確定日は日付＋便ID
 // キーで長期キャッシュ、当日分は90秒キャッシュ。
+// GET /api/ranking/section?date=YYYY-MM-DD&from=<停留所名>&to=<停留所名>:
+// 区間フィルター用の便別区間実績（蓄積側で計算）。過去日は
+// detailDay アーカイブを日付範囲で読むため、同じ区間は共有キャッシュ
+// （確定日は長期、当日分は90秒）で再計算を抑える。
+// GET /api/ranking/stops?date=YYYY-MM-DD: 区間フィルターの停留所名
+// 候補一覧（名前辞書1行読み）。
 const RANKING_FINAL_CACHE_TTL_SECONDS = 86400;
 async function handleActuals(request, env, ctx) {
   return handleDoJson(env, ctx, "/actuals", ACTUALS_CACHE_KEY_URL,
@@ -234,6 +240,33 @@ async function handleRankingDetail(request, env, ctx) {
   const q = `date=${encodeURIComponent(date)}&id=${encodeURIComponent(id)}`;
   return handleDoJson(env, ctx, `/ranking/detail?${q}`,
     `${RANKING_CACHE_KEY_URL}/detail?${q}`,
+    "ranking not configured", { longCacheIfFinalized: true });
+}
+async function handleRankingSection(request, env, ctx) {
+  const params = new URL(request.url).searchParams;
+  const date = params.get("date");
+  const from = params.get("from");
+  const to = params.get("to");
+  if (!date || !/^\d{4}-\d{2}-\d{2}$/.test(date) ||
+      !from || !to || from === to || from.length > 100 || to.length > 100) {
+    return new Response(JSON.stringify({ section: null, error: "invalid date or stops" }), {
+      status: 400, headers: { "Content-Type": "application/json" },
+    });
+  }
+  const q = `date=${encodeURIComponent(date)}&from=${encodeURIComponent(from)}&to=${encodeURIComponent(to)}`;
+  return handleDoJson(env, ctx, `/ranking/section?${q}`,
+    `${RANKING_CACHE_KEY_URL}/section?${q}`,
+    "ranking not configured", { longCacheIfFinalized: true });
+}
+async function handleRankingStops(request, env, ctx) {
+  const date = new URL(request.url).searchParams.get("date");
+  if (!date || !/^\d{4}-\d{2}-\d{2}$/.test(date)) {
+    return new Response(JSON.stringify({ stops: null, error: "invalid date" }), {
+      status: 400, headers: { "Content-Type": "application/json" },
+    });
+  }
+  return handleDoJson(env, ctx, `/ranking/stops?date=${date}`,
+    `${RANKING_CACHE_KEY_URL}/stops?date=${date}`,
     "ranking not configured", { longCacheIfFinalized: true });
 }
 async function handleDebugSnapshot(request, env, ctx) {
@@ -279,7 +312,9 @@ async function handleDoJson(env, ctx, path, cacheKeyUrl, notConfiguredError, opt
     try {
       const json = JSON.parse(body);
       if (json && ((json.day && json.day.finalized) ||
-          (json.detail && json.detail.finalized))) {
+          (json.detail && json.detail.finalized) ||
+          (json.section && json.section.finalized) ||
+          json.finalized)) {
         ttl = RANKING_FINAL_CACHE_TTL_SECONDS;
       }
     } catch (_e) { /* 短期キャッシュのまま */ }
@@ -337,6 +372,19 @@ export default {
         });
       }
       return handleRankingDetail(request, env, ctx);
+    }
+
+    if (url.pathname === "/api/ranking/section" ||
+        url.pathname === "/api/ranking/stops") {
+      if (request.method !== "GET") {
+        return new Response("Not Found", {
+          status: 404,
+          headers: { "Content-Type": "text/plain; charset=utf-8" },
+        });
+      }
+      return url.pathname === "/api/ranking/section"
+        ? handleRankingSection(request, env, ctx)
+        : handleRankingStops(request, env, ctx);
     }
 
     if (url.pathname === "/api/ranking") {

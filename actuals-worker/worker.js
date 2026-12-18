@@ -3551,6 +3551,65 @@ function rankingDetailRecordToApi(serviceDate, id, record, names) {
   return rankingDetailToApi(serviceDate, id, record, core, true);
 }
 
+// ---------- 区間フィルター（2026-12-19 ユーザー要望） ----------
+// 始点・終点の停留所名を指定し、その順に両方を通る便を抽出する。
+// 停留所は名前で指定する（同名の停留所が複数ある場合は名前単位で
+// まとめて扱う。のりば・事業者ごとの区別はしない）。逆方向に通る便は
+// 対象外。同じ便で始点・終点が複数回現れる場合（環状線等）は、
+// 両端とも実績が使える組み合わせを優先し、その中で最も早い
+// 始点→終点の組み合わせを使う。
+// 区間内の遅れ時間は「終点の遅れ分 − 始点の遅れ分」（区間での
+// 遅れ増加）で、代表実績は最大遅れと同基準（原則発車、降車専用・
+// 終点は到着。みなし終点・みなし早着も含む）。異常区間・巻き戻り・
+// 無効化された実績は使わず、その場合は区間実績なし（null）として
+// 便自体は抽出対象に残す（並び替えでは末尾）。
+// 計算は蓄積側で行う。当日分はメタ＋実績ブロブから候補便だけ
+// 詳細を生成し、過去日は detailDay アーカイブを日付範囲で読む
+// （1日約4,100行。Pages側の共有キャッシュで同じ区間の再計算を
+// 抑えるため、rows_read はキャッシュミス時のみ発生する）。
+function sectionStopUsable(st) {
+  return !!st && st.actual !== null && st.actual !== undefined &&
+    !st.anomaly && !st.rollback && !(st.invalid && !st.pseudo);
+}
+function rankingSectionMetric(stops, fromName, toName) {
+  if (!Array.isArray(stops) || !fromName || !toName || fromName === toName) {
+    return null;
+  }
+  let best = null;
+  for (let i = 0; i < stops.length; i++) {
+    if (stops[i].name !== fromName) continue;
+    for (let j = i + 1; j < stops.length; j++) {
+      if (stops[j].name !== toName) continue;
+      const from = stops[i], to = stops[j];
+      const measured = sectionStopUsable(from) && sectionStopUsable(to) &&
+        to.actual >= from.actual;
+      const cand = { from, to, measured };
+      if (!best || (measured && !best.measured)) best = cand;
+      break; // この始点に対しては最初の終点だけを見る
+    }
+    if (best && best.measured) break;
+  }
+  if (!best) return null;
+  const { from, to, measured } = best;
+  const fromDelayMin = measured
+    ? delayMinutes(from.sched, from.actual - from.sched) : null;
+  const toDelayMin = measured
+    ? delayMinutes(to.sched, to.actual - to.sched) : null;
+  return {
+    fromSeq: from.seq, toSeq: to.seq,
+    fromKind: from.kind, toKind: to.kind,
+    fromSched: from.sched, toSched: to.sched,
+    fromActual: measured ? from.actual : null,
+    toActual: measured ? to.actual : null,
+    fromDelayMin, toDelayMin,
+    sectionDelayMin: measured ? toDelayMin - fromDelayMin : null,
+    travelSec: measured ? to.actual - from.actual : null,
+    schedTravelSec: to.sched >= from.sched ? to.sched - from.sched : null,
+    fromPseudo: !!from.pseudo, toPseudo: !!to.pseudo,
+    fromEarlyPseudo: !!from.earlyPseudo, toEarlyPseudo: !!to.earlyPseudo,
+  };
+}
+
 // 当日分の作業コピーと過去日付アーカイブから、現在の運行日に対する
 // today / prev を選ぶ。運行日切替直後（再開観測前）でも、前日分が
 // prev として返り、当日分は null になる。保持範囲外（2026-12-12 以前
@@ -4306,6 +4365,124 @@ export class ActualsStore {
     return { detail: null, error: "no stop-level actuals for this date",
       status: 404 };
   }
+  // 区間フィルター用の停留所名一覧。当日分は保持中メタの名前辞書、
+  // 過去日は detailDay の名前辞書を返す（各停実績が無い日は
+  // stops=null）。名前辞書は1行読みで済む。
+  rankingStops(dateStr, nowUnix) {
+    const sd = serviceDateOf(nowUnix);
+    if (!/^\d{4}-\d{2}-\d{2}$/.test(dateStr || "") ||
+        !rankingDateRetained(dateStr, sd)) {
+      return { stops: null, error: "date out of range", status: 400 };
+    }
+    if (dateStr === sd) {
+      const meta = this.loadStoredRankingMeta(sd);
+      if (meta && Array.isArray(meta.names)) {
+        const work = this.getJsonChunked("ranking", null);
+        return { date: dateStr, stops: meta.names,
+          finalized: !!(work && work.serviceDate === sd && work.finalized),
+          status: 200 };
+      }
+    }
+    const namesRow = this.getJson(this.detailNamesKey(dateStr), null);
+    if (namesRow && Array.isArray(namesRow.names)) {
+      return { date: dateStr, stops: namesRow.names,
+        finalized: dateStr !== sd, status: 200 };
+    }
+    return { stops: null,
+      error: "no stop-level actuals for this date", status: 404 };
+  }
+  // 区間フィルターの便別区間実績を返す。trips は便ID→区間実績で、
+  // 始点→終点の順に両方を通る便だけを含む（区間実績が取れない便は
+  // 指標が null のまま含まれる）。
+  rankingSection(dateStr, fromName, toName, nowUnix) {
+    const sd = serviceDateOf(nowUnix);
+    if (!/^\d{4}-\d{2}-\d{2}$/.test(dateStr || "") ||
+        !rankingDateRetained(dateStr, sd) ||
+        !fromName || !toName || fromName === toName ||
+        fromName.length > 100 || toName.length > 100) {
+      return { section: null, error: "invalid date or stops", status: 400 };
+    }
+    const trips = {};
+    let finalized = dateStr !== sd;
+    let generatedAt = nowUnix;
+    if (dateStr === sd) {
+      const meta = this.loadStoredRankingMeta(sd);
+      const blob = this.getJson("blob", null);
+      const work = this.getJsonChunked("ranking", null);
+      if (meta && blob && blob.serviceDate === sd) {
+        finalized = !!(work && work.serviceDate === sd && work.finalized);
+        generatedAt = work && work.serviceDate === sd
+          ? (work.updatedAt || nowUnix) : nowUnix;
+        const fromIdx = meta.names.indexOf(fromName);
+        const toIdx = meta.names.indexOf(toName);
+        if (fromIdx >= 0 && toIdx >= 0) {
+          const dayStart = dayStartUnix(sd);
+          for (const [id, mt] of Object.entries(meta.trips)) {
+            // 候補便だけ詳細を生成する（全便の詳細生成を避ける）
+            let seenFrom = false, candidate = false;
+            for (const st of mt.s || []) {
+              if (st[1] === fromIdx) seenFrom = true;
+              else if (seenFrom && st[1] === toIdx) { candidate = true; break; }
+            }
+            if (!candidate) continue;
+            const entry = work && work.serviceDate === sd
+              ? work.entries[id] : null;
+            if (entry) {
+              repairRankingEarlyPseudo(
+                { serviceDate: sd, entries: { [id]: entry } },
+                meta, blob, nowUnix);
+            }
+            const core = rankingDetailCore(meta, mt,
+              blob.trips ? blob.trips[id] || null : null,
+              entry, finalized, dayStart);
+            if (!core) continue;
+            const metric = rankingSectionMetric(core.stops, fromName, toName);
+            if (metric) trips[id] = metric;
+          }
+        }
+        return { section: { date: dateStr, from: fromName, to: toName,
+          finalized, generatedAt, trips }, status: 200 };
+      }
+      // メタ・ブロブが無い当日分（デプロイ直後等）はアーカイブへ
+      // フォールバックする
+    }
+    const namesRow = this.getJson(this.detailNamesKey(dateStr), null);
+    if (!namesRow || !Array.isArray(namesRow.names)) {
+      return { section: null,
+        error: "no stop-level actuals for this date", status: 404 };
+    }
+    const names = namesRow.names;
+    const fromIdx = names.indexOf(fromName);
+    const toIdx = names.indexOf(toName);
+    if (fromIdx >= 0 && toIdx >= 0) {
+      // detailDay を日付範囲で読む（索引範囲検索。全表走査ではない。
+      // 同じ区間の再計算は Pages 側共有キャッシュで抑える）
+      const prefix = `detailDay:${dateStr}:`;
+      const rows = this.sql.exec(
+        "SELECT k, v FROM kv WHERE k >= ? AND k < ?",
+        prefix, prefixUpperBound(prefix)).toArray();
+      for (const row of rows) {
+        const id = row.k.slice(prefix.length);
+        if (id === "__names") continue;
+        let record = null;
+        try { record = JSON.parse(row.v); } catch { continue; }
+        if (!record || !Array.isArray(record.n)) continue;
+        let seenFrom = false, candidate = false;
+        for (const nIdx of record.n) {
+          if (nIdx === fromIdx) seenFrom = true;
+          else if (seenFrom && nIdx === toIdx) { candidate = true; break; }
+        }
+        if (!candidate) continue;
+        const detail = rankingDetailRecordToApi(dateStr, id, record, names);
+        if (!detail) continue;
+        const metric = rankingSectionMetric(detail.stops, fromName, toName);
+        if (metric) trips[id] = metric;
+      }
+    }
+    return { section: { date: dateStr, from: fromName, to: toName,
+      finalized: true, generatedAt: namesRow.archivedAt || nowUnix,
+      trips }, status: 200 };
+  }
   // 保持範囲外のアーカイブ削除と、旧スロット（rankingPrev/rankingFinal）
   // の移行。旧スロットは保持範囲内ならアーカイブへ移し、2026-12-12 等
   // 範囲外は削除する。1運行日に1回で十分（state.lastPurgeDate）。
@@ -4674,6 +4851,22 @@ export class ActualsStore {
         headers: { "Content-Type": "application/json" },
       });
     }
+    if (url.pathname === "/ranking/section" ||
+        url.pathname === "/ranking/stops") {
+      const nowUnix = Math.floor(Date.now() / 1000);
+      const sd = serviceDateOf(nowUnix);
+      this.purgeAndMigrateRanking(nowUnix, sd);
+      const result = url.pathname === "/ranking/section"
+        ? this.rankingSection(url.searchParams.get("date"),
+            url.searchParams.get("from"), url.searchParams.get("to"), nowUnix)
+        : this.rankingStops(url.searchParams.get("date"), nowUnix);
+      await this.ensureAlarm(nowUnix);
+      const { status, ...body } = result;
+      return new Response(JSON.stringify(body), {
+        status: status || 200,
+        headers: { "Content-Type": "application/json" },
+      });
+    }
     if (url.pathname === "/ranking") {
       const nowUnix = Math.floor(Date.now() / 1000);
       const sd = serviceDateOf(nowUnix);
@@ -4934,7 +5127,9 @@ export default {
   async fetch(request, env) {
     const url = new URL(request.url);
     if (url.pathname === "/actuals" || url.pathname === "/ranking" ||
-        url.pathname === "/ranking/detail" || url.pathname === "/ping" ||
+        url.pathname === "/ranking/detail" ||
+        url.pathname === "/ranking/section" ||
+        url.pathname === "/ranking/stops" || url.pathname === "/ping" ||
         url.pathname === "/debug/snapshot" ||
         url.pathname === "/debug/data") {
       return stub(env).fetch(request);
@@ -4973,7 +5168,7 @@ export const __test = {
   repairRankingEarlyPseudo,
   decodePosTrack, haversineM, mergeIncCandidates, normalizeIncSegs,
   anomalyExclusionEnd, inAnomalyExclusion, anomalyLastCounted,
-  rankingDetailRecordToApi, detailIncFromStops,
+  rankingDetailRecordToApi, detailIncFromStops, rankingSectionMetric,
   buildDebugDataIndex, updateDebugPredDeps, updateDebugVehHistory,
   encodeDebugSnapshotPayload, debugSnapKey, debugDataVersionId,
   gzipToBase64, gunzipBase64ToBytes,
