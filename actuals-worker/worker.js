@@ -2602,9 +2602,14 @@ function rankingDetailCore(meta, mt, blobTrip, entry, finalized, dayStart) {
       seq, nameIdx: st[1], name: meta.names[st[1]] ?? "",
       sched, kind, actual,
       anomaly: inAnomaly(seq),
+      // 異常区間の最後の停留所（正常に戻った実績として集計対象。
+      // 終点周りまで及ぶ区間では付けない）
+      anomalyEnd: ansRanges.some((r) =>
+        r.ts === seq && anomalyLastCounted(r, terminusSeq)),
       invalid: !!(e && e.tb && seq === terminusSeq),
       pseudo: false,
       rollback: false,
+      excludedActual: null,
       inc: false, incStart: false, incEnd: false, incOrigin: false,
     };
   });
@@ -2634,6 +2639,9 @@ function rankingDetailCore(meta, mt, blobTrip, entry, finalized, dayStart) {
       !ansRanges.some((r) => r.ts >= terminusSeq - 1) &&
       (terminusStop.actual === null || terminusStop.rollback)) {
     pseudoSec = e.lo - dayStart;
+    if (terminusStop.rollback && terminusStop.actual !== null) {
+      terminusStop.excludedActual = terminusStop.actual;
+    }
     terminusStop.actual = pseudoSec;
     terminusStop.pseudo = true;
     terminusStop.invalid = false;
@@ -2705,6 +2713,13 @@ function rankingDetailCore(meta, mt, blobTrip, entry, finalized, dayStart) {
   return {
     stops, maxSeq, maxDelayMin,
     incMin, incCount, incSegments,
+    anomalies: ansRanges.map((r) => ({
+      fs: r.fs, ts: r.ts, from: r.f, to: r.t, count: r.n,
+      time: Number.isFinite(r.tm) ? r.tm - dayStart : null,
+      endTime: Number.isFinite(r.te ?? r.tm) ? (r.te ?? r.tm) - dayStart : null,
+      source: r.src ?? null,
+      lastCounted: anomalyLastCounted(r, terminusSeq),
+    })),
     terminusPseudo: pseudoSec !== null,
     vehicleLabel: (e && e.veh) ||
       (blobTrip && blobTrip.vehLabel) || null,
@@ -2723,6 +2738,8 @@ function rankingDetailToApi(serviceDate, id, header, core, finalized) {
     origin: header.o ?? null, originTime: header.ot ?? null,
     dest: header.d ?? null, destTime: header.dt ?? null,
     vehicleLabel: core.vehicleLabel || null,
+    running: !!core.running,
+    anomalies: core.anomalies || [],
     finalized: !!finalized,
     terminusPseudo: !!core.terminusPseudo,
     maxSeq: core.maxSeq ?? null,
@@ -2742,8 +2759,10 @@ function rankingDetailToApi(serviceDate, id, header, core, finalized) {
       actual: st.actual,
       delayMin: st.actual === null ? null
         : delayMinutes(st.sched, st.actual - st.sched),
-      anomaly: !!st.anomaly, invalid: !!st.invalid, pseudo: !!st.pseudo,
+      anomaly: !!st.anomaly, anomalyEnd: !!st.anomalyEnd,
+      invalid: !!st.invalid, pseudo: !!st.pseudo,
       rollback: !!st.rollback,
+      excludedActual: st.excludedActual ?? null,
       max: core.maxSeq !== null && st.seq === core.maxSeq,
       inc: !!st.inc, incStart: !!st.incStart, incEnd: !!st.incEnd,
       incOrigin: !!st.incOrigin,
@@ -2773,6 +2792,12 @@ function rankingDetailArchiveRecord(header, core) {
       .map((seg) => [seg.fromSeq, seg.toSeq,
         seg.origin ? 1 : 0, seg.pseudo ? 1 : 0]),
     terminusPseudo: !!core.terminusPseudo,
+    ans: (core.anomalies || []).map((a) => [a.fs, a.ts, a.from, a.to,
+      a.count, a.time, a.endTime, a.source, a.lastCounted ? 1 : 0]),
+    xa: Object.fromEntries(core.stops
+      .filter((st) => st.excludedActual !== null &&
+        st.excludedActual !== undefined)
+      .map((st) => [st.seq, st.excludedActual])),
     q: core.stops.map((st) => st.seq),
     n: core.stops.map((st) => st.nameIdx),
     s: core.stops.map((st) => st.sched),
@@ -2780,9 +2805,10 @@ function rankingDetailArchiveRecord(header, core) {
     // 通過時刻は定刻との差（遅れ秒）で持つ（容量節約。未観測は null）
     y: core.stops.map((st) =>
       st.actual === null ? null : st.actual - st.sched),
+    // flags ビット16: 異常区間末（回復停留所・集計対象）
     f: core.stops.map((st) =>
       (st.anomaly ? 1 : 0) | (st.invalid ? 2 : 0) | (st.pseudo ? 4 : 0) |
-      (st.rollback ? 8 : 0)),
+      (st.rollback ? 8 : 0) | (st.anomalyEnd ? 16 : 0)),
   };
 }
 function rankingDetailRecordToApi(serviceDate, id, record, names) {
@@ -2799,33 +2825,85 @@ function rankingDetailRecordToApi(serviceDate, id, record, names) {
       actual: record.y[i] === null || record.y[i] === undefined
         ? null : record.s[i] + record.y[i],
       anomaly: !!((record.f[i] || 0) & 1),
+      anomalyEnd: !!((record.f[i] || 0) & 16),
       invalid: !!((record.f[i] || 0) & 2),
       pseudo: !!((record.f[i] || 0) & 4),
       rollback: !!((record.f[i] || 0) & 8),
+      excludedActual: record.xa && Number.isFinite(record.xa[seq])
+        ? record.xa[seq] : null,
       inc: false, incStart: false, incEnd: false, incOrigin: false,
     })),
   };
-  // 異常区間の最後の停留所を数える新ルール前に保存された詳細では、
-  // 区間の最後の停留所（終点周りを除く）の異常注記を外し、その
-  // 遅れが保存済み最大値を上回る場合は最大遅れ強調も移す
-  {
+  // 異常区間そのものを保存していない旧レコードは、保存済み各停
+  // 実績（秒）から同一秒刻印で再判定して区間・除外範囲・回復停を
+  // 復元する。再判定で拾えない区間（位置記録判定・旧仕様等）は
+  // 注記フラグの連続を除外部分とし、その次停留所を回復停とする
+  // （回復停を数えるルール後の保存ではフラグは除外部分のみ）。
+  // 区間を保存済みの新レコードはフラグをそのまま使う。
+  core.anomalies = Array.isArray(record.ans)
+    ? record.ans.map((a) => ({ fs: a[0], ts: a[1], from: a[2], to: a[3],
+        count: a[4], time: a[5], endTime: a[6], source: a[7] ?? null,
+        lastCounted: !!a[8] }))
+    : [];
+  if (!Array.isArray(record.ans)) {
     const terminusSeq = core.stops.length
       ? core.stops[core.stops.length - 1].seq : null;
-    for (let i = 0; i < core.stops.length; i++) {
-      const st = core.stops[i];
-      const next = core.stops[i + 1];
-      if (!st.anomaly) continue;
-      if (next && next.anomaly) continue; // 区間の最後ではない
-      if (!Number.isFinite(terminusSeq) || st.seq >= terminusSeq - 1) {
-        continue; // 終点周りは従来どおり除外・注記
+    const reps = core.stops
+      .filter((st) => st.actual !== null && !st.pseudo)
+      .map((st) => ({ seq: st.seq, name: st.name, sched: st.sched,
+        time: st.actual, pt: null }));
+    const hits = detectRankingAnomalies(reps);
+    if (hits.length) {
+      for (const st of core.stops) {
+        st.anomaly = inAnomalyExclusion(st.seq, hits, terminusSeq);
+        st.anomalyEnd = hits.some((r) =>
+          r.ts === st.seq && anomalyLastCounted(r, terminusSeq));
       }
-      st.anomaly = false;
-      if (st.actual !== null && !st.rollback && !(st.invalid && !st.pseudo)) {
+      core.anomalies = hits.map((r) => ({
+        fs: r.fs, ts: r.ts, from: r.f, to: r.t, count: r.n,
+        time: r.tm, endTime: r.te, source: "restamp",
+        lastCounted: anomalyLastCounted(r, terminusSeq),
+      }));
+      // 最大遅れ強調が除外停留所に付いていたら作り直し、回復停の
+      // 遅れが保存済み最大値を上回る場合は強調を移す
+      const maxStop = core.stops.find((st) => st.seq === core.maxSeq);
+      if (maxStop && maxStop.anomaly) {
+        core.maxSeq = null;
+        core.maxDelayMin = null;
+      }
+      for (const st of core.stops) {
+        if (st.actual === null || st.anomaly ||
+            (st.invalid && !st.pseudo)) continue;
         const min = delayMinutes(st.sched, st.actual - st.sched);
         if (core.maxDelayMin === null || min > core.maxDelayMin) {
           core.maxDelayMin = min;
           core.maxSeq = st.seq;
         }
+      }
+    } else {
+      for (let i = 0; i < core.stops.length; i++) {
+        if (!core.stops[i].anomaly) continue;
+        let j = i;
+        while (j + 1 < core.stops.length && core.stops[j + 1].anomaly) j++;
+        const grp = core.stops.slice(i, j + 1);
+        const rec = core.stops[j + 1] || null;
+        const lastCounted = !!(rec &&
+          anomalyLastCounted({ ts: rec.seq }, terminusSeq));
+        if (lastCounted) rec.anomalyEnd = true;
+        const times = grp.filter((st) => st.actual !== null)
+          .map((st) => st.actual);
+        core.anomalies.push({
+          fs: grp[0].seq,
+          ts: lastCounted ? rec.seq : grp[grp.length - 1].seq,
+          from: grp[0].name,
+          to: lastCounted ? rec.name : grp[grp.length - 1].name,
+          count: grp.length + (lastCounted ? 1 : 0),
+          time: times.length ? Math.min(...times) : null,
+          endTime: times.length ? Math.max(...times) : null,
+          source: "old",
+          lastCounted,
+        });
+        i = j;
       }
     }
   }
@@ -3538,6 +3616,10 @@ export class ActualsStore {
         const core = rankingDetailCore(meta, mt,
           blob.trips ? blob.trips[id] || null : null,
           entry, !!(work && work.finalized), dayStartUnix(sd));
+        if (core) {
+          core.running = !!(entry && !entry.fin && !entry.canc &&
+            !(work && work.finalized));
+        }
         const detail = rankingDetailToApi(sd, id, header, core,
           !!(work && work.finalized));
         if (detail) return { detail, status: 200 };
