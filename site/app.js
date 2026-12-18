@@ -2211,7 +2211,7 @@ if (typeof document !== "undefined") {
     const cur = rankingDetailCache.get(key);
     if (cur && cur.status === "loading") return;
     if (!force && cur && (cur.status === "ok" ||
-        cur.status === "unavailable")) return;
+        cur.status === "unavailable" || cur.status === "notfound")) return;
     if (!cur || cur.status !== "ok") {
       rankingDetailCache.set(key, { status: "loading", detail: null });
     }
@@ -2222,6 +2222,9 @@ if (typeof document !== "undefined") {
       const json = await res.json().catch(() => null);
       if (json && json.detail) {
         rankingDetailCache.set(key, { status: "ok", detail: json.detail });
+      } else if (res.status === 404 && json &&
+          json.error === "trip not found") {
+        rankingDetailCache.set(key, { status: "notfound", detail: null });
       } else if (res.status === 404) {
         rankingDetailCache.set(key, { status: "unavailable", detail: null });
       } else if (!cur || cur.status !== "ok") {
@@ -2892,6 +2895,10 @@ if (typeof document !== "undefined") {
     if (cached.status === "loading") {
       return wrap(
         `<div class="rank-detail-note">各停留所の実績を読み込み中…</div>`);
+    }
+    if (cached.status === "notfound") {
+      return wrap(
+        `<div class="rank-detail-note">この便の各停留所情報は取得できませんでした。</div>`);
     }
     if (cached.status === "unavailable") {
       // 各停実績なし（記録開始前等）は説明文のみで表・ボタンなし

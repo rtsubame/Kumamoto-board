@@ -3624,6 +3624,9 @@ export class ActualsStore {
           !!(work && work.finalized));
         if (detail) return { detail, status: 200 };
       }
+      if (meta && !mt) {
+        return { detail: null, error: "trip not found", status: 404 };
+      }
       return { detail: null, error: "detail not available yet", status: 404 };
     }
     return { detail: null, error: "no stop-level actuals for this date",
