@@ -3384,6 +3384,20 @@ function repairImportTrips(state, blob, meta, payload, nowUnix) {
     e.ans = snap.ans;
     e.tb = snap.tb;
     e.rb = [...new Set([...snap.rb, ...(e.rb || [])])].sort((a, b) => a - b);
+    // スペース版の蓄積立ち値（実績が後から早い時刻へ訂正された便では
+    // 各停再計算を1〜2分上回る）も単調マージで大きい方を残す
+    if (Number.isFinite(t.smd) &&
+        (e.md === null || e.md === undefined || t.smd > e.md)) {
+      e.md = t.smd; e.ms = t.sms ?? null; e.mn = t.smn ?? null;
+      e.msc = t.smsc ?? null; e.mk = t.smk ?? null;
+      if (snap.md !== null && snap.md !== undefined) stats.maxRaised++;
+    }
+    if (Number.isFinite(t.sim) && Array.isArray(t.sisegs) &&
+        (e.iM === null || e.iM === undefined || t.sim > e.iM)) {
+      e.iM = t.sim;
+      e.iSegs = t.sisegs;
+      syncIncPrimary(e);
+    }
     if (t.fin) {
       e.fin = true;
       clearRankingPosition(e);
