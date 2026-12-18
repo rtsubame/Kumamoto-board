@@ -123,6 +123,11 @@ const EMPTY_CONFIRM_COUNT = 5; // 運行中0便を何回連続で確認したら
 const AFTER_LAST_ETA_SEC = 15 * 60; // 最後の終点到着予測から何秒後に止めてよいか
 const JST_OFFSET_SEC = 9 * 3600;
 const RANKING_META_URL = "https://kumamoto-board.pages.dev/ranking.json";
+// 一時修復取り込み（2026-12-18 rows_read 超過の欠落をスペース版から
+// 移植する一回限り。当日分のみ・単調マージ・トークン必須。
+// 取り込み完了後にこの定数とハンドラを削除して再デプロイする）
+const REPAIR_IMPORT_DATE = "2026-12-18";
+const REPAIR_IMPORT_TOKEN = "5035a5dbe3c78972323dc66a71194ae29b19c545f80a2996";
 // ranking.json 保持分の再取得間隔。同日中のデプロイ（愛称変換の
 // 追加等）を最大この間隔で取り込む。取得時刻が記録されていない
 // 旧保持分は即座に再取得する。
@@ -1483,9 +1488,10 @@ function processRankingEvents(e, meta, mt, events, vehSeq, nowUnix,
       const st = metaStopOf(mt, seq);
       return st ? (meta.names[st[1]] ?? "") : "";
     };
-    const windowHits = detectRankingAnomalies(reps);
+    const windowHits = (opts && opts.skipAnomalyDetection)
+      ? [] : detectRankingAnomalies(reps);
     let coordHits = [];
-    if (opts && opts.posCtx &&
+    if (!(opts && opts.skipAnomalyDetection) && opts && opts.posCtx &&
         coordinateCandidates(reps, terminusSeq).length) {
       const track = opts.posCtx.getTrack(opts.id || null, e.op,
         opts.label || e.veh || null);
@@ -3277,6 +3283,121 @@ function nextDebugTickMs() {
 }
 
 // ---------- Durable Object 本体 ----------
+
+// 一時修復取り込み（2026-12-18 一回限り）: スペース版の各停実績
+// （分精度）を当日分へ単調マージし、ランキング entry を再計算する。
+// - 実績ブロブ: 既存が無い停留所を追加し、既存より後の時刻だけ上書き
+//   する（ブロック中に予測が固定された早い時刻を実績へ直すため。
+//   既存の正しい秒精度実績は分精度の取り込みで巻き戻さない）
+// - ランキング: 異常区間検知は分精度では同一秒の刻印と誤認するため
+//   行わず、スペース版で異常・巻き戻り・みなし・無効化と判定された
+//   停留所は計算イベントから外す。最大遅れ・最大増加・異常区間・
+//   終点無効化は既存値を下げない（単調マージ）
+// payload: { serviceDate, trips: [{ id, veh, fin, canc, termObs, lo,
+//   stops: [[seq, kind, unix秒, flags], ...] }] }
+// flags: 1=異常区間, 2=巻き戻り, 4=みなし終点, 8=終点無効化,
+//        16=異常区間の最後（正常に戻った実績として数える）
+function repairImportTrips(state, blob, meta, payload, nowUnix) {
+  const stats = { imported: 0, skipped: 0, addedStops: 0, updatedStops: 0,
+    createdEntries: 0, maxRaised: 0 };
+  if (!state || !blob || !meta || !payload ||
+      payload.serviceDate !== REPAIR_IMPORT_DATE ||
+      state.serviceDate !== REPAIR_IMPORT_DATE ||
+      blob.serviceDate !== REPAIR_IMPORT_DATE ||
+      meta.serviceDate !== REPAIR_IMPORT_DATE ||
+      !Array.isArray(payload.trips)) {
+    return { ...stats, error: "serviceDate mismatch" };
+  }
+  const dayStart = dayStartUnix(REPAIR_IMPORT_DATE);
+  const windowLo = dayStart - 3600;
+  const windowHi = dayStart + 28 * 3600;
+  for (const t of payload.trips) {
+    const mt = t && meta.trips[t.id];
+    if (!mt || !Array.isArray(mt.s) || !mt.s.length ||
+        !Array.isArray(t.stops)) { stats.skipped++; continue; }
+    const op = t.id.split(":")[0];
+    if (!OPERATORS.includes(op)) { stats.skipped++; continue; }
+    const seqSet = new Set(mt.s.map((st) => st[0]));
+    const bt = ensureTrip(blob, t.id);
+    if (t.veh && !bt.vehLabel) bt.vehLabel = String(t.veh);
+    const events = [];
+    for (const stop of t.stops) {
+      if (!Array.isArray(stop)) continue;
+      const [seq, kind, time, flagsRaw] = stop;
+      const flags = Number(flagsRaw) || 0;
+      if (!seqSet.has(seq) || (kind !== "arr" && kind !== "dep") ||
+          !Number.isFinite(time) || time < windowLo || time > windowHi ||
+          time > nowUnix + 120) continue;
+      for (const target of [bt.actuals, bt.arrivals]) {
+        const cur = target[String(seq)];
+        if (cur === undefined) { target[String(seq)] = time; stats.addedStops++; }
+        else if (time > cur) { target[String(seq)] = time; stats.updatedStops++; }
+      }
+      const excluded = (flags & 4) || (flags & 2) || (flags & 8) ||
+        ((flags & 1) && !(flags & 16));
+      if (excluded) continue;
+      const st = metaStopOf(mt, seq);
+      if (!st) continue;
+      const schedSec = kind === "arr" ? st[2] : st[3];
+      events.push({ seq, kind, delaySec: time - (dayStart + schedSec), time });
+    }
+    let e = state.entries[t.id];
+    if (!e) {
+      e = emptyRankingEntry(op);
+      state.entries[t.id] = e;
+      stats.createdEntries++;
+    }
+    normalizeRankingEntry(e);
+    const snap = {
+      md: e.md, ms: e.ms, mn: e.mn, msc: e.msc, mk: e.mk,
+      iM: e.iM, iSegs: JSON.parse(JSON.stringify(e.iSegs || [])),
+      ans: JSON.parse(JSON.stringify(e.ans || [])), tb: e.tb,
+      rb: [...(e.rb || [])],
+    };
+    if (t.veh && !e.veh) e.veh = String(t.veh);
+    if (t.canc) e.canc = true;
+    if (t.termObs) e.termObs = true;
+    if (Number.isFinite(t.lo) && t.lo >= windowLo && t.lo <= windowHi &&
+        (e.lo === null || t.lo > e.lo)) {
+      e.lo = t.lo;
+      e.tsq = mt.s[mt.s.length - 1][0];
+    }
+    const terminusSeq = mt.s[mt.s.length - 1][0];
+    if (events.length) {
+      processRankingEvents(e, meta, mt, events, terminusSeq + 1, nowUnix,
+        null, { skipAnomalyDetection: true });
+    }
+    // 単調マージ: 既存の最大遅れ・最大増加・異常区間・終点無効化は
+    // 取り込みで下げない・消さない
+    if (snap.md !== null && snap.md !== undefined &&
+        (e.md === null || e.md === undefined || e.md < snap.md)) {
+      e.md = snap.md; e.ms = snap.ms; e.mn = snap.mn;
+      e.msc = snap.msc; e.mk = snap.mk;
+    } else if (snap.md !== null && snap.md !== undefined &&
+        e.md !== null && e.md > snap.md) {
+      stats.maxRaised++;
+    }
+    if (snap.iM !== null && snap.iM !== undefined &&
+        (e.iM === null || e.iM === undefined || e.iM < snap.iM)) {
+      e.iM = snap.iM; e.iSegs = snap.iSegs; syncIncPrimary(e);
+    }
+    e.ans = snap.ans;
+    e.tb = snap.tb;
+    e.rb = [...new Set([...snap.rb, ...(e.rb || [])])].sort((a, b) => a - b);
+    if (t.fin) {
+      e.fin = true;
+      clearRankingPosition(e);
+      bt.terminus = true;
+      bt.terminusInferred = !t.termObs;
+    }
+    e.run = !e.fin && !e.canc;
+    stats.imported++;
+  }
+  blob.generatedAt = nowUnix;
+  state.updatedAt = nowUnix;
+  return stats;
+}
+
 export class ActualsStore {
   constructor(ctx, env) {
     this.ctx = ctx;
@@ -3985,6 +4106,52 @@ export class ActualsStore {
         headers: { "Content-Type": "application/json" },
       });
     }
+    if (url.pathname === "/repair-import-20251218") {
+      if (request.method !== "POST" ||
+          request.headers.get("x-repair-token") !== REPAIR_IMPORT_TOKEN) {
+        return new Response(JSON.stringify({ error: "forbidden" }), {
+          status: 403, headers: { "Content-Type": "application/json" },
+        });
+      }
+      const nowUnix = Math.floor(Date.now() / 1000);
+      const sd = serviceDateOf(nowUnix);
+      if (sd !== REPAIR_IMPORT_DATE) {
+        return new Response(JSON.stringify({ error: "not repair date" }), {
+          status: 400, headers: { "Content-Type": "application/json" },
+        });
+      }
+      let payload = null;
+      try { payload = await request.json(); } catch (_e) { /* 下で400 */ }
+      if (!payload || !Array.isArray(payload.trips) ||
+          payload.trips.length > 1000) {
+        return new Response(JSON.stringify({ error: "invalid payload" }), {
+          status: 400, headers: { "Content-Type": "application/json" },
+        });
+      }
+      const meta = await this.ensureRankingMeta(sd);
+      if (!meta) {
+        return new Response(JSON.stringify({ error: "meta unavailable" }), {
+          status: 503, headers: { "Content-Type": "application/json" },
+        });
+      }
+      let blob = this.getJson("blob", null);
+      if (!blob || blob.serviceDate !== sd) blob = emptyBlob(sd);
+      let ranking = this.getJsonChunked("ranking", null);
+      if (!ranking || ranking.serviceDate !== sd) ranking = emptyRanking(sd);
+      const stats = repairImportTrips(ranking, blob, meta, payload, nowUnix);
+      if (stats.error) {
+        return new Response(JSON.stringify(stats), {
+          status: 400, headers: { "Content-Type": "application/json" },
+        });
+      }
+      this.putJson("blob", blob);
+      this.blobCache = blob;
+      this.putJsonChunked("ranking", ranking, { serviceDate: sd });
+      await this.ensureAlarm(nowUnix);
+      return new Response(JSON.stringify(stats), {
+        headers: { "Content-Type": "application/json" },
+      });
+    }
     if (url.pathname === "/watchdog" || url.pathname === "/ping") {
       const nowUnix = Math.floor(Date.now() / 1000);
       const state = await this.ensureAlarm(nowUnix);
@@ -4173,7 +4340,8 @@ export default {
     if (url.pathname === "/actuals" || url.pathname === "/ranking" ||
         url.pathname === "/ranking/detail" || url.pathname === "/ping" ||
         url.pathname === "/debug/snapshot" ||
-        url.pathname === "/debug/data") {
+        url.pathname === "/debug/data" ||
+        url.pathname === "/repair-import-20251218") {
       return stub(env).fetch(request);
     }
     return new Response("kumamoto-board-actuals", {
@@ -4201,7 +4369,7 @@ export const __test = {
   rankingDetailCore, rankingDetailToApi, rankingDetailArchiveRecord,
   detectRollbackSeqs, repairRankingRollbacks, repairRankingAnomalyLast,
   repairRankingIncTies, repairRankingAnomalyWindow,
-  detectCoordinateAnomalies, coordinateCandidates,
+  detectCoordinateAnomalies, coordinateCandidates, repairImportTrips,
   coordContradiction, makePosContext,
   decodePosTrack, haversineM, mergeIncCandidates, normalizeIncSegs,
   anomalyExclusionEnd, inAnomalyExclusion, anomalyLastCounted,
