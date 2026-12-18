@@ -4215,25 +4215,14 @@ if (typeof document !== "undefined") {
         ).join("");
         rawHtml = line + dots;
       }
-      // 傾向線（前後±2便の計5便の移動平均。便の間隔が45分を
-      // 超える所では線を切る。点は打たない）
+      // 傾向線（前後±2便の計5便の移動平均。便の間隔が空いても
+      // 線は切らずにつなぐ。点は打たない）
       let trendHtml = "";
       if (mode !== "raw") {
         const trend = rankingSectionChartTrend(points, cfg.key);
-        const segments = [];
-        let seg = [];
-        for (const tp of trend) {
-          if (seg.length && tp.t - seg[seg.length - 1].t > 2700) {
-            segments.push(seg);
-            seg = [];
-          }
-          seg.push(tp);
-        }
-        if (seg.length) segments.push(seg);
-        trendHtml = segments.map((sg) => sg.length < 2 ? "" :
-          `<polyline class="${cfg.trendCls}" points="${sg.map((tp) =>
-            `${x(tp.t).toFixed(1)},${y(tp.value).toFixed(1)}`).join(" ")}" fill="none"/>`
-        ).join("");
+        trendHtml = trend.length < 2 ? "" :
+          `<polyline class="${cfg.trendCls}" points="${trend.map((tp) =>
+            `${x(tp.t).toFixed(1)},${y(tp.value).toFixed(1)}`).join(" ")}" fill="none"/>`;
       }
       // 凡例（表示中の線だけ出す）
       const legendItems = [];
