@@ -3567,6 +3567,14 @@ function rankingDetailRecordToApi(serviceDate, id, record, names) {
 // 詳細を生成し、過去日は detailDay アーカイブを日付範囲で読む
 // （1日約4,100行。Pages側の共有キャッシュで同じ区間の再計算を
 // 抑えるため、rows_read はキャッシュミス時のみ発生する）。
+// 経路違いの選択（2026-12-19 ユーザー要望）: 「経路」は始点→終点間
+// の経由停留所名の並びで区別する（事業者・系統を混ぜると桜町BT→
+// 熊本駅前で54グループに膨らむが、経由だけなら5グループに収まる。
+// 2026-12-14確定分で確認）。区間実績が無い便も経路は停留所並びから
+// 決まるため、同じ経路選択の対象になる。応答には経路一覧
+// （routes: 経由・便数・区間実績あり便数・定刻所要の範囲・事業者・
+// 系統表示の代表）と便ごとの routeId を含める。経路IDは経由並びの
+// ハッシュで、日付が変わっても同じ経路は同じIDになる。
 function sectionStopUsable(st) {
   return !!st && st.actual !== null && st.actual !== undefined &&
     !st.anomaly && !st.rollback && !(st.invalid && !st.pseudo);
@@ -3583,14 +3591,15 @@ function rankingSectionMetric(stops, fromName, toName) {
       const from = stops[i], to = stops[j];
       const measured = sectionStopUsable(from) && sectionStopUsable(to) &&
         to.actual >= from.actual;
-      const cand = { from, to, measured };
+      const cand = { from, to, measured,
+        viaNames: stops.slice(i + 1, j).map((st) => st.name) };
       if (!best || (measured && !best.measured)) best = cand;
       break; // この始点に対しては最初の終点だけを見る
     }
     if (best && best.measured) break;
   }
   if (!best) return null;
-  const { from, to, measured } = best;
+  const { from, to, measured, viaNames } = best;
   const fromDelayMin = measured
     ? delayMinutes(from.sched, from.actual - from.sched) : null;
   const toDelayMin = measured
@@ -3607,7 +3616,104 @@ function rankingSectionMetric(stops, fromName, toName) {
     schedTravelSec: to.sched >= from.sched ? to.sched - from.sched : null,
     fromPseudo: !!from.pseudo, toPseudo: !!to.pseudo,
     fromEarlyPseudo: !!from.earlyPseudo, toEarlyPseudo: !!to.earlyPseudo,
+    // 経路判定用の経由停留所名列。rankingSectionRoutes で routeId に
+    // 変換して応答からは落とす（便ごとに送ると容量が膨らむため）
+    viaNames,
   };
+}
+// 経路ID: 経由停留所名の並びの FNV-1a ハッシュ。日付が変わっても
+// 同じ経路は同じIDになる（選択状態を日付切替でも引き継げる）。
+function rankingSectionRouteId(viaNames) {
+  const s = (viaNames || []).join("\u0001");
+  let h = 0x811c9dc5;
+  for (let i = 0; i < s.length; i++) {
+    h ^= s.charCodeAt(i);
+    h = Math.imul(h, 0x01000193) >>> 0;
+  }
+  return `r${h.toString(16).padStart(8, "0")}-${(viaNames || []).length}`;
+}
+function rankingSectionRouteLabel(viaNames) {
+  const via = viaNames || [];
+  if (!via.length) return "途中停車なし";
+  if (via.length <= 4) return `${via.join("・")}経由`;
+  return `${via[0]}・${via[1]}・…・${via[via.length - 2]}・` +
+    `${via[via.length - 1]}経由（途中${via.length}停）`;
+}
+// 便ごとの区間実績（metric.viaNames 付き）に経路IDを付け、経路一覧を
+// 集計する。items は [{id, metric, op, routeLabel}]。trips は
+// 便ID→指標（viaNames を落とし routeId を付けたもの）、routes は
+// 便数降順の経路一覧。区間実績が無い便も経路には数える。
+function rankingSectionRoutes(items) {
+  const trips = {};
+  const byKey = new Map(); // 経由並びJSON -> 集計
+  const usedIds = new Map(); // routeId -> 経由並びJSON（衝突回避）
+  for (const item of items || []) {
+    const metric = item && item.metric;
+    if (!item || !metric) continue;
+    const via = Array.isArray(metric.viaNames) ? metric.viaNames : [];
+    const key = JSON.stringify(via);
+    let agg = byKey.get(key);
+    if (!agg) {
+      let routeId = rankingSectionRouteId(via);
+      if (usedIds.has(routeId) && usedIds.get(routeId) !== key) {
+        let n = 2;
+        while (usedIds.has(`${routeId}-${n}`)) n += 1;
+        routeId = `${routeId}-${n}`;
+      }
+      usedIds.set(routeId, key);
+      agg = {
+        id: routeId,
+        label: rankingSectionRouteLabel(via),
+        via: [...via],
+        viaCount: via.length,
+        count: 0,
+        measuredCount: 0,
+        schedTravelMinMin: null,
+        schedTravelMinMax: null,
+        operators: new Set(),
+        routeLabelCounts: new Map(),
+      };
+      byKey.set(key, agg);
+    }
+    agg.count += 1;
+    if (Number.isFinite(metric.sectionDelayMin)) agg.measuredCount += 1;
+    if (Number.isFinite(metric.schedTravelSec)) {
+      const min = Math.round(metric.schedTravelSec / 60);
+      agg.schedTravelMinMin = agg.schedTravelMinMin === null
+        ? min : Math.min(agg.schedTravelMinMin, min);
+      agg.schedTravelMinMax = agg.schedTravelMinMax === null
+        ? min : Math.max(agg.schedTravelMinMax, min);
+    }
+    if (item.op) agg.operators.add(item.op);
+    if (item.routeLabel) {
+      agg.routeLabelCounts.set(item.routeLabel,
+        (agg.routeLabelCounts.get(item.routeLabel) || 0) + 1);
+    }
+    const { viaNames, ...rest } = metric;
+    trips[item.id] = { ...rest, routeId: agg.id };
+  }
+  const routes = [...byKey.values()]
+    .sort((a, b) => b.count - a.count || a.viaCount - b.viaCount ||
+      a.label.localeCompare(b.label, "ja"))
+    .map((agg) => ({
+      id: agg.id,
+      label: agg.label,
+      via: agg.via,
+      viaCount: agg.viaCount,
+      count: agg.count,
+      measuredCount: agg.measuredCount,
+      schedTravelMinMin: agg.schedTravelMinMin,
+      schedTravelMinMax: agg.schedTravelMinMax,
+      operators: [...agg.operators].sort(),
+      // 系統表示の代表（便数降順で最大5件）と系統表示の総数
+      routeLabels: [...agg.routeLabelCounts.entries()]
+        .sort((a, b) => b[1] - a[1] ||
+          String(a[0]).localeCompare(String(b[0]), "ja"))
+        .slice(0, 5)
+        .map(([label, count]) => ({ label, count })),
+      routeLabelCount: agg.routeLabelCounts.size,
+    }));
+  return { trips, routes };
 }
 
 // 区間フィルター候補の絞り込み（2026-12-19 ユーザー要望）:
@@ -4471,7 +4577,8 @@ export class ActualsStore {
   }
   // 区間フィルターの便別区間実績を返す。trips は便ID→区間実績で、
   // 始点→終点の順に両方を通る便だけを含む（区間実績が取れない便は
-  // 指標が null のまま含まれる）。
+  // 指標が null のまま含まれる）。routes は経路違いの選択肢
+  // （経由停留所の並びで区別）で、各便の指標には routeId が付く。
   rankingSection(dateStr, fromName, toName, nowUnix) {
     const sd = serviceDateOf(nowUnix);
     if (!/^\d{4}-\d{2}-\d{2}$/.test(dateStr || "") ||
@@ -4480,7 +4587,7 @@ export class ActualsStore {
         fromName.length > 100 || toName.length > 100) {
       return { section: null, error: "invalid date or stops", status: 400 };
     }
-    const trips = {};
+    const items = [];
     let finalized = dateStr !== sd;
     let generatedAt = nowUnix;
     if (dateStr === sd) {
@@ -4515,11 +4622,16 @@ export class ActualsStore {
               entry, finalized, dayStart);
             if (!core) continue;
             const metric = rankingSectionMetric(core.stops, fromName, toName);
-            if (metric) trips[id] = metric;
+            if (metric) {
+              items.push({ id, metric,
+                op: id.includes(":") ? id.split(":")[0] : "",
+                routeLabel: rankingDisplayRoute(mt.r, mt.rr, mt.o, mt.d) });
+            }
           }
         }
+        const { trips, routes } = rankingSectionRoutes(items);
         return { section: { date: dateStr, from: fromName, to: toName,
-          finalized, generatedAt, trips }, status: 200 };
+          finalized, generatedAt, trips, routes }, status: 200 };
       }
       // メタ・ブロブが無い当日分（デプロイ直後等）はアーカイブへ
       // フォールバックする
@@ -4554,12 +4666,16 @@ export class ActualsStore {
         const detail = rankingDetailRecordToApi(dateStr, id, record, names);
         if (!detail) continue;
         const metric = rankingSectionMetric(detail.stops, fromName, toName);
-        if (metric) trips[id] = metric;
+        if (metric) {
+          items.push({ id, metric, op: detail.op || "",
+            routeLabel: detail.route || null });
+        }
       }
     }
+    const { trips, routes } = rankingSectionRoutes(items);
     return { section: { date: dateStr, from: fromName, to: toName,
       finalized: true, generatedAt: namesRow.archivedAt || nowUnix,
-      trips }, status: 200 };
+      trips, routes }, status: 200 };
   }
   // 保持範囲外のアーカイブ削除と、旧スロット（rankingPrev/rankingFinal）
   // の移行。旧スロットは保持範囲内ならアーカイブへ移し、2026-12-12 等
@@ -5252,7 +5368,8 @@ export const __test = {
   decodePosTrack, haversineM, mergeIncCandidates, normalizeIncSegs,
   anomalyExclusionEnd, inAnomalyExclusion, anomalyLastCounted,
   rankingDetailRecordToApi, detailIncFromStops, rankingSectionMetric,
-  rankingSectionReachable,
+  rankingSectionReachable, rankingSectionRoutes, rankingSectionRouteId,
+  rankingSectionRouteLabel,
   buildDebugDataIndex, updateDebugPredDeps, updateDebugVehHistory,
   encodeDebugSnapshotPayload, debugSnapKey, debugDataVersionId,
   gzipToBase64, gunzipBase64ToBytes,

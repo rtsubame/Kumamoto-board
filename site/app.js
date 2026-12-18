@@ -1805,6 +1805,20 @@ function filterRankingSection(entries, metrics) {
   if (!metrics) return entries;
   return entries.filter((e) => rankingSectionMetricOf(metrics, e));
 }
+// 経路違いの選択（2026-12-19 ユーザー要望）: 経路は始点→終点間の
+// 経由停留所の並びで区別し、蓄積側が経路一覧と便ごとの routeId を
+// 返す。デフォルトは全経路選択で、選択を外した経路IDの集合
+// （excludedRouteIds）だけを保持する。区間実績が無い便も経路は
+// 停留所並びから決まるため、同じ選択の対象になる。
+function filterRankingSectionRoutes(entries, metrics, excludedRouteIds) {
+  if (!metrics || !excludedRouteIds || !excludedRouteIds.size) {
+    return entries;
+  }
+  return entries.filter((e) => {
+    const m = rankingSectionMetricOf(metrics, e);
+    return !m || !excludedRouteIds.has(m.routeId);
+  });
+}
 function sortRankingSectionEntries(entries, metrics, mode) {
   const valueOf = (e) => {
     const m = rankingSectionMetricOf(metrics, e);
@@ -2143,6 +2157,7 @@ if (typeof module !== "undefined" && module.exports) {
     rankingCategoryOptions, RANKING_SECTION_SORTS, filterRankingSection,
     sortRankingSectionEntries, rankingSectionMetricOf,
     rankingSectionChartPoints, rankingChartAxis,
+    filterRankingSectionRoutes,
     dayStartUnix, operatingDayStartUnix, isBeforeOperatingDay,
     fmtTime, fmtDayTime, FEATURED_DESTINATIONS,
   };
@@ -2359,7 +2374,11 @@ if (typeof document !== "undefined") {
   let rankingSectionTo = ""; // 入力中の終点名
   let rankingSectionApplied = null; // {from, to}（適用中）
   let rankingSectionSort = "delay"; // delay | travel | fromTime
-  let rankingSectionCache = new Map(); // "日付|始点|終点" -> {status, trips}
+  // 経路違いの選択: 選択を外した経路IDの集合（デフォルト全選択）。
+  // 始点・終点が変わったらリセットし、日付切替では同じ経路IDで
+  // 引き継ぐ（経路IDは経由並びのハッシュで日付によらない）
+  let rankingSectionRouteExcluded = new Set();
+  let rankingSectionCache = new Map(); // "日付|始点|終点" -> {status, trips, routes}
   let rankingStopsCache = new Map(); // 日付 -> {status, stops}
   // 直通候補キャッシュ: "日付|from|停留所名"（始点確定→終点候補）／
   // "日付|to|停留所名"（終点確定→始点候補） -> {status, stops, counts}
@@ -2385,7 +2404,9 @@ if (typeof document !== "undefined") {
       const json = await res.json().catch(() => null);
       if (json && json.section && json.section.trips) {
         rankingSectionCache.set(key,
-          { status: "ok", trips: json.section.trips });
+          { status: "ok", trips: json.section.trips,
+            routes: Array.isArray(json.section.routes)
+              ? json.section.routes : [] });
       } else if (res.status === 404) {
         rankingSectionCache.set(key, { status: "unavailable", trips: null });
       } else {
@@ -3616,7 +3637,7 @@ if (typeof document !== "undefined") {
     notes.push("実績異常区間は欠測で実際と異なる時刻に刻印された場合の対策で、実際の通過時刻は異常扱いしません。一括刻印の証拠（秒まで同一時刻、間隔に対してあり得ない速さなど）があり定刻合計3分以上の区間だけを除外し、前後の実績は数えます。区間の最後の停留所は正常として数えますが、終点直前・終点まで及ぶ場合は最後まで除外します。最大増加は異常区間をまたいで判定しません。証拠に届かない形でも位置記録がその時刻に停留所近くでなかったことを示せば除外。終点到着が異常実績から約3分以内なら終点実績も除外。残る実績がある便は通常どおり含め（バッジ詳細はタップ時）、無い便は対象外で件数のみ注記。当日蓄積分は再判定・回復し、過去確定分は変更前計算のままです。");
     notes.push("当日・前日のほか2026年12月13日以降は日付指定可（90日保持、古い分は削除）。確定済みは「確定」表示。フィルター並びは運行中・時間帯・運行会社・区間・系統で、異種同士はAND。系統・運行会社は複数選択（いずれかに合う便が対象）、産交・都市バスは営業所でも可。会社全体＋その営業所は会社全体が対象。営業所情報なしは営業所選択時に対象外、会社全体選択時に対象。集計はフィルターにかかわらず全便が母数です。");
     notes.push("系統フィルターのパネル内の区分ボタンで、都市間バス（ひのくに号・やまびこ号・九州横断バス・あまくさ号・たかもり号・たかちほ号・あまぽ・阿蘇山上特急・高千穂〜阿蘇線等）／空港リムジンバス（AP系統と空港直行便）／熊本市内を通る一般路線バス／熊本市を通らない一般路線バスをワンタッチで選択できます（複数選択可）。一般路線の市内・市外は停留所座標が熊本市域内にあるかで判定します。区分が記録されていない過去日の便も、事業者・系統・始発終着・時刻の照合で区分付けして対象にします（照合できない便だけ対象外）。");
-    notes.push("区間フィルターは始点と終点の停留所名を指定し、その順に両方を通る便だけを抽出します（逆方向は対象外。同名の停留所は名前単位で扱い、同じ便で複数回現れる場合は両端とも実績が使える最も早い組み合わせを使います）。着目点は区間内で遅れがどのくらい増えたかと区間内の所要時間で、並び替えは区間遅れ増加順（標準。終点の遅れ分−始点の遅れ分の降順）、区間所要時間順（終点通過実績−始点通過実績の降順）、始点通過時刻順（昇順）から選べます。便全体の最大遅れ・最大増加は補助情報として小さく表示します。代表実績は最大遅れと同基準（原則発車、降車専用・終点は到着。みなし終点・みなし早着含む）で、未観測・異常区間・巻き戻りの実績は使わず、その便は区間実績なしとして抽出対象に残り並び替えでは末尾になります。始点・終点のどちらかを確定すると、もう片方は直通バスがある停留所だけが候補に出ます。区間フィルター適用中は円グラフの代わりに、横軸が始点の通過実績時間、左軸が区間所要時間、右軸が区間遅れ時間（区間内の遅れ増加）の縦2軸折れ線グラフを表示します（区間実績が無い便はグラフに入れず件数だけ注記）。各停実績の記録が無い日（2026年12月13日等）は使えません。");
+    notes.push("区間フィルターは始点と終点の停留所名を指定し、その順に両方を通る便だけを抽出します（逆方向は対象外。同名の停留所は名前単位で扱い、同じ便で複数回現れる場合は両端とも実績が使える最も早い組み合わせを使います）。着目点は区間内で遅れがどのくらい増えたかと区間内の所要時間で、並び替えは区間遅れ増加順（標準。終点の遅れ分−始点の遅れ分の降順）、区間所要時間順（終点通過実績−始点通過実績の降順）、始点通過時刻順（昇順）から選べます。便全体の最大遅れ・最大増加は補助情報として小さく表示します。代表実績は最大遅れと同基準（原則発車、降車専用・終点は到着。みなし終点・みなし早着含む）で、未観測・異常区間・巻き戻りの実績は使わず、その便は区間実績なしとして抽出対象に残り並び替えでは末尾になります。始点・終点のどちらかを確定すると、もう片方は直通バスがある停留所だけが候補に出ます。経路違い（始点→終点間の経由停留所の並びが違う便）がある場合は、表示する経路を複数選択できます（デフォルト全選択。区間実績が無い便も経路選択の対象です）。区間フィルター適用中は円グラフの代わりに、横軸が始点の通過実績時間、左軸が区間所要時間、右軸が区間遅れ時間（区間内の遅れ増加）の縦2軸折れ線グラフを表示します（区間実績が無い便はグラフに入れず件数だけ注記）。各停実績の記録が無い日（2026年12月13日等）は使えません。");
     notes.push("時間帯フィルターは最大増加区間の終点時刻（始発最大は始発時刻、同点はいずれかの終点）が選択時間帯（1時間刻み・複数可）に入る便のみ。定刻／実績基準を選択可。最大増加なし・基準時刻なし（追加前の実績時刻など）は対象外です。");
     notes.push("運行中フィルターは現在運行中の便のみ。系統・時間帯・運行会社と併用可。過去日・確定日は使えず、前日・過去日へ切替で自動解除されます。");
     notes.push("便タップで全停の定刻・通過時刻・遅れ・営業所・車両番号を全画面パネルで表示。通過は発車実績、降車専用・終点は到着実績（発／着併記）。最大遅れ地点は背景で強調し「最大遅れ地点へ」で移動でき、最大増加区間は赤帯と始点「→」・終点「最大増加+○分」で同点全区間を強調（始発時点は始発に表示）。異常区間・終点実績無効化・みなし終点到着・みなし早着は注記。巻き戻り実績は予測固定とみなして除外・注記（終点巻き戻りはみなし対象に戻すが、最後の観測が手前実績より早ければみなしません）。未観測は通過・遅れとも「—」（推定しません）。運行中は観測済み実績・未通過は定刻のみ（予測なし）。車両番号は観測できなければ「不明」。各停記録は2026年12月14日途中から、完全な記録は12月15日からで、それ以前は表示できません。");
@@ -3766,6 +3787,58 @@ if (typeof document !== "undefined") {
     const active = !!rankingSectionApplied;
     return `<button class="chip rank-filter-toggle${active ? " active" : ""}" data-rank-section-toggle="1" type="button">区間フィルター${active ? "：適用中" : ""} ${rankingSectionOpen ? "△" : "▽"}</button>`;
   }
+
+  // 経路違いの選択肢。区間フィルター適用中で経路が複数ある場合のみ
+  // 表示する。複数選択可・デフォルト全選択で、選択を外した経路の便は
+  // 便一覧・グラフ・件数から外れる。便数は表示中ランキングの観測便
+  // ベースで数え直す（他フィルターは含めない）。
+  function rankingSectionRoutesHtml(view) {
+    if (!rankingSectionApplied || !view || !view.serviceDate) return "";
+    const sec = rankingSectionCache.get(rankingSectionKey(
+      view.serviceDate, rankingSectionApplied.from,
+      rankingSectionApplied.to));
+    if (!sec || sec.status !== "ok" || !Array.isArray(sec.routes) ||
+        sec.routes.length < 2) return "";
+    const counts = new Map(); // routeId -> {count, measured}
+    for (const e of view.entries || []) {
+      const m = rankingSectionMetricOf(sec.trips, e);
+      if (!m || !m.routeId) continue;
+      const c = counts.get(m.routeId) || { count: 0, measured: 0 };
+      c.count += 1;
+      if (Number.isFinite(m.sectionDelayMin)) c.measured += 1;
+      counts.set(m.routeId, c);
+    }
+    const rows = sec.routes.map((r) => {
+      const selected = !rankingSectionRouteExcluded.has(r.id);
+      const c = counts.get(r.id) || { count: r.count || 0,
+        measured: r.measuredCount || 0 };
+      const sched = Number.isFinite(r.schedTravelMinMin)
+        ? (r.schedTravelMinMin === r.schedTravelMinMax
+          ? `定刻${r.schedTravelMinMin}分`
+          : `定刻${r.schedTravelMinMin}〜${r.schedTravelMinMax}分`)
+        : "";
+      const ops = (r.operators || []).map((op) => opName(op)).join("・");
+      const labels = (r.routeLabels || []).slice(0, 3)
+        .map((x) => x.label).join("・") +
+        (r.routeLabelCount > 3 ? ` 他${r.routeLabelCount - 3}系統` : "");
+      const sub = [sched, ops, labels].filter(Boolean).join("／");
+      const viaTitle = r.via && r.via.length
+        ? `${rankingSectionApplied.from}→${r.via.join("→")}→${rankingSectionApplied.to}`
+        : `${rankingSectionApplied.from}→${rankingSectionApplied.to}（途中停車なし）`;
+      return `<button class="rank-filter-option${selected ? " active" : ""}" data-rank-section-route="${escapeHtml(r.id)}" type="button" aria-pressed="${selected}" title="${escapeHtml(viaTitle)}">` +
+        `<span>${selected ? "☑" : "☐"} ${escapeHtml(r.label)}</span>` +
+        `<span class="tnum">${c.count.toLocaleString("ja-JP")}便（区間実績あり${c.measured.toLocaleString("ja-JP")}便）</span>` +
+        (sub ? `<span class="rank-section-route-sub">${escapeHtml(sub)}</span>` : "") +
+        `</button>`;
+    }).join("");
+    const selectedCount = sec.routes.filter(
+      (r) => !rankingSectionRouteExcluded.has(r.id)).length;
+    return `<div class="rank-count">経路違いが${sec.routes.length}経路あります。表示する経路を選べます（複数選択可・デフォルト全選択。現在${selectedCount}/${sec.routes.length}経路を選択中）。経路は始点→終点間の経由停留所の並びで区別します。</div>` +
+      (rankingSectionRouteExcluded.size
+        ? `<div class="rank-hour-chips"><button class="chip" data-rank-section-routes-all="1" type="button">全経路を選択</button></div>`
+        : "") +
+      `<div class="rank-filter-list rank-section-routes">${rows}</div>`;
+  }
   function rankingSectionPanelHtml(view) {
     if (!rankingSectionOpen) return "";
     if (view && view.serviceDate) loadRankingStops(view.serviceDate);
@@ -3801,6 +3874,7 @@ if (typeof document !== "undefined") {
         ? `<button class="chip" data-rank-section-clear="1" type="button">解除（現在 ${escapeHtml(rankingSectionApplied.from)}→${escapeHtml(rankingSectionApplied.to)}）</button>`
         : "") +
       `</div>` +
+      rankingSectionRoutesHtml(view) +
       `<div class="rank-count">着目点は区間内の遅れ増加（終点の遅れ分−始点の遅れ分）と区間内の所要時間（終点通過実績−始点通過実績）です。便全体の最大遅れは補助情報として小さく表示します。実績が取れない便は抽出対象に残り、並び替えでは末尾になります。</div>` +
       `</div>`;
   }
@@ -3924,7 +3998,9 @@ if (typeof document !== "undefined") {
         view.serviceDate, rankingSectionApplied.from,
         rankingSectionApplied.to));
       if (sec && sec.status === "ok") {
-        population = filterRankingSection(population, sec.trips);
+        population = filterRankingSectionRoutes(
+          filterRankingSection(population, sec.trips), sec.trips,
+          rankingSectionRouteExcluded);
         // 区間フィルター適用時は円グラフではなく、区間所要時間と
         // 区間遅れ時間の縦2軸折れ線グラフを出す
         return rankingSectionChartHtml(view, population, sec.trips);
@@ -4057,6 +4133,7 @@ if (typeof document !== "undefined") {
       // 区間フィルター: 区間実績は蓄積側で計算して受け取る。
       // 読み込み中・取得不可の間は誤解を避けるため一覧を出さない
       let sectionMetrics = null;
+      let sectionRoutes = [];
       let sectionState = null; // loading | unavailable | error | ok
       if (rankingSectionApplied && view.serviceDate) {
         loadRankingSection(view.serviceDate);
@@ -4066,8 +4143,11 @@ if (typeof document !== "undefined") {
         sectionState = sec ? sec.status : "loading";
         if (sec && sec.status === "ok") {
           sectionMetrics = sec.trips;
+          sectionRoutes = Array.isArray(sec.routes) ? sec.routes : [];
           filtered = sortRankingSectionEntries(
-            filterRankingSection(filtered, sectionMetrics),
+            filterRankingSectionRoutes(
+              filterRankingSection(filtered, sectionMetrics),
+              sectionMetrics, rankingSectionRouteExcluded),
             sectionMetrics, rankingSectionSort);
         } else {
           filtered = [];
@@ -4097,8 +4177,13 @@ if (typeof document !== "undefined") {
       const filterLine = rankingRouteFilters.size
         ? `<div class="rank-count">系統フィルター適用中：${[...rankingRouteFilters.values()].map((f) => `${escapeHtml(f.label)}（${escapeHtml(opShort(f.op))}）`).join("、")} ${filtered.length.toLocaleString("ja-JP")}件／全${view.observedCount.toLocaleString("ja-JP")}件 <button class="chip" data-rank-route-clear="1" type="button">解除</button></div>`
         : "";
+      const sectionRouteNote = sectionRoutes.length > 1 &&
+          rankingSectionRouteExcluded.size
+        ? `・経路${sectionRoutes.filter((r) =>
+            !rankingSectionRouteExcluded.has(r.id)).length}/${sectionRoutes.length}選択中`
+        : "";
       const sectionLine = rankingSectionApplied
-        ? `<div class="rank-count">区間フィルター適用中：${escapeHtml(rankingSectionApplied.from)}→${escapeHtml(rankingSectionApplied.to)}（${escapeHtml((RANKING_SECTION_SORTS.find((s) => s.key === rankingSectionSort) || {}).label || "")}） ${sectionState === "ok" ? `${filtered.length.toLocaleString("ja-JP")}件／全${view.observedCount.toLocaleString("ja-JP")}件` : sectionState === "unavailable" ? "この日は各停実績が無いため使えません" : sectionState === "error" ? "区間データを読み込めませんでした" : "区間データを読み込み中…"} <button class="chip" data-rank-section-clear="1" type="button">解除</button></div>`
+        ? `<div class="rank-count">区間フィルター適用中：${escapeHtml(rankingSectionApplied.from)}→${escapeHtml(rankingSectionApplied.to)}（${escapeHtml((RANKING_SECTION_SORTS.find((s) => s.key === rankingSectionSort) || {}).label || "")}${sectionRouteNote}） ${sectionState === "ok" ? `${filtered.length.toLocaleString("ja-JP")}件／全${view.observedCount.toLocaleString("ja-JP")}件` : sectionState === "unavailable" ? "この日は各停実績が無いため使えません" : sectionState === "error" ? "区間データを読み込めませんでした" : "区間データを読み込み中…"} <button class="chip" data-rank-section-clear="1" type="button">解除</button></div>`
         : "";
       body =
         runningLine + hourLine + operatorLine + sectionLine + categoryLine + filterLine +
@@ -4748,6 +4833,7 @@ if (typeof document !== "undefined") {
       if (ev.target.closest("[data-rank-section-clear]")) {
         rankingSectionApplied = null;
         rankingSectionSort = "delay";
+        rankingSectionRouteExcluded = new Set();
         rankingShowCount = {};
         render();
         return;
@@ -4760,6 +4846,7 @@ if (typeof document !== "undefined") {
         if (rankingSectionApplied) {
           rankingSectionApplied = {
             from: rankingSectionApplied.to, to: rankingSectionApplied.from };
+          rankingSectionRouteExcluded = new Set();
           rankingShowCount = {};
         }
         render();
@@ -4773,9 +4860,33 @@ if (typeof document !== "undefined") {
         rankingSectionFrom = from;
         rankingSectionTo = to;
         if (from && to && from !== to) {
+          if (!rankingSectionApplied ||
+              rankingSectionApplied.from !== from ||
+              rankingSectionApplied.to !== to) {
+            rankingSectionRouteExcluded = new Set();
+          }
           rankingSectionApplied = { from, to };
           rankingShowCount = {};
         }
+        render();
+        return;
+      }
+      if (ev.target.closest("[data-rank-section-routes-all]")) {
+        rankingSectionRouteExcluded = new Set();
+        rankingShowCount = {};
+        render();
+        return;
+      }
+      const sectionRouteBtn = ev.target.closest("[data-rank-section-route]");
+      if (sectionRouteBtn) {
+        const routeId = sectionRouteBtn.getAttribute(
+          "data-rank-section-route") || "";
+        if (rankingSectionRouteExcluded.has(routeId)) {
+          rankingSectionRouteExcluded.delete(routeId);
+        } else if (routeId) {
+          rankingSectionRouteExcluded.add(routeId);
+        }
+        rankingShowCount = {};
         render();
         return;
       }
