@@ -362,26 +362,6 @@ export default {
       return handleRtRelay(request, ctx);
     }
 
-    // 一時修復取り込み（2026-12-18 一回限り。完了後に削除する）
-    if (url.pathname === "/api/repair-import-20251218") {
-      if (request.method !== "POST" || !env.ACTUALS) {
-        return new Response("Not Found", {
-          status: 404,
-          headers: { "Content-Type": "text/plain; charset=utf-8" },
-        });
-      }
-      const stub = env.ACTUALS.get(
-        env.ACTUALS.idFromName("kumamoto-board-actuals"));
-      return stub.fetch("https://actuals.local/repair-import-20251218", {
-        method: "POST",
-        headers: {
-          "Content-Type": "application/json",
-          "x-repair-token": request.headers.get("x-repair-token") || "",
-        },
-        body: await request.text(),
-      });
-    }
-
     // それ以外はすべて静的アセット配信に委譲する（Pages advanced mode）。
     return env.ASSETS.fetch(request);
   },
