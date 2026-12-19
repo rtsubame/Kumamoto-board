@@ -1151,7 +1151,12 @@ function applyRankingEvent(e, seq, kind, delaySec, schedSec, stopName) {
 // 停留所まで区間を広げる（刻印ラン全体と、正常に戻った直後の
 // 停留所を区間の最後として含めるため。広げた先でさらに連鎖は
 // させない）。区間が3停以上で定刻表示分スパン3分以上の場合だけ
-// 異常区間とする。
+// 異常区間とする。例外として始発＋次停留所の2停だけの刻印も
+// 異常区間とする（2026-12-19 追加。始発発車が検知できず、次停留所
+// の通過時刻が始発にも刻印される便が多く、例: ひのくに号 熊本駅前
+// 07:19発で熊本駅前・桜町バスターミナルとも07:30:55。証拠の組
+// 自体が物理的にあり得ない形に限るため、定刻スパン条件は付けない。
+// 除外は始発だけで、次停留所は区間の最後として通常どおり数える）。
 // 除外するのは異常区間そのものだけとし、区間より前の実績は実際の
 // 遅延として最大遅れ・最大増加の計算対象に戻す。区間より後の実績も
 // 従来どおり対象。さらに区間の最後の停留所は、刻印が終わって正常に
@@ -1201,7 +1206,7 @@ function stampEvidencePair(a, b) {
   }
   return false;
 }
-function detectRankingAnomalies(reps) {
+function detectRankingAnomalies(reps, originSeq = null) {
   const dispMin = (sec) => Math.floor(sec / 60);
   const intervals = []; // reps の index 区間 [i, j]
   let segStart = 0;
@@ -1219,8 +1224,12 @@ function detectRankingAnomalies(reps) {
           reps[hi + 1].time >= mn - 60 && reps[hi + 1].time <= mx + 60) {
         hi++;
       }
-      if (hi - lo + 1 < 3) continue;
-      if (dispMin(reps[hi].sched) - dispMin(reps[lo].sched) < 3) continue;
+      const originPair = hi - lo + 1 === 2 &&
+        originSeq !== null && originSeq !== undefined &&
+        reps[lo].seq === originSeq && reps[hi].seq === originSeq + 1;
+      if (hi - lo + 1 < 3 && !originPair) continue;
+      if (!originPair &&
+          dispMin(reps[hi].sched) - dispMin(reps[lo].sched) < 3) continue;
       intervals.push([lo, hi]);
     }
   };
@@ -1798,7 +1807,7 @@ function processRankingEvents(e, meta, mt, events, vehSeq, nowUnix,
       return st ? (meta.names[st[1]] ?? "") : "";
     };
     const windowHits = (opts && opts.skipAnomalyDetection)
-      ? [] : detectRankingAnomalies(reps);
+      ? [] : detectRankingAnomalies(reps, originSeq);
     let coordHits = [];
     if (!(opts && opts.skipAnomalyDetection) && opts && opts.posCtx &&
         coordinateCandidates(reps, terminusSeq).length) {
@@ -2558,7 +2567,7 @@ function repairRankingAnomalyWindow(state, meta, blob, nowUnix) {
           st[4] >= 0) ? meta.pts[st[4]] : null });
     }
     if (reps.length < 2) { e.av = 5; continue; }
-    const hits = detectRankingAnomalies(reps);
+    const hits = detectRankingAnomalies(reps, mt.s[0][0]);
     const track = coordinateCandidates(reps, terminusSeq).length
       ? posCtx.getTrack(id, e.op, e.veh || bt.vehLabel || null) : [];
     for (const hit of detectCoordinateAnomalies(reps, meta, mt, track,
@@ -3429,7 +3438,8 @@ function rankingDetailRecordToApi(serviceDate, id, record, names) {
         !st.earlyPseudo)
       .map((st) => ({ seq: st.seq, name: st.name, sched: st.sched,
         time: st.actual, pt: null }));
-    const hits = detectRankingAnomalies(reps);
+    const hits = detectRankingAnomalies(reps,
+      core.stops.length ? core.stops[0].seq : null);
     if (hits.length) {
       for (const st of core.stops) {
         st.anomaly = inAnomalyExclusion(st.seq, hits, terminusSeq);
