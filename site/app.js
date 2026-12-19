@@ -1865,7 +1865,12 @@ function rankingSectionEffectiveRouteExcluded(routes, counts,
 // 駅・バスターミナル・空港・大学・病院・県庁・市役所・ICは目印
 // として少し重みを付ける）で選ぶ（2026-12-20 ユーザー要望。
 // viaPoints・stopImportance が無い旧応答では従来どおり手前の
-// 停留所）。単独区間が無ければ
+// 停留所）。経由地表示に載っていて他経路の過半数と区別できる
+// 停留所がある場合は、それを軸に選ぶ（単独で一意に定まる小さな
+// 停留所や「○○を通らない」より優先する。例: 桜町→武蔵ヶ丘北口
+// のC5系は堀川が軸になり、堀川も通る1便の経路とは新地団地を
+// 足して区別する）。軸だけで一意に定まらなければ停留所を足す。
+// 単独区間が無ければ
 // その経路だけが通らない停留所（他経路すべてが通る停留所）を
 // 「○○を通らない」と書く。途中停車なしの経路はその旨を書く
 // （経由並びが空の経路は1つしか無いため一意に定まる）。
@@ -2024,6 +2029,7 @@ function rankingSectionRouteStopLabels(routes, stopImportance) {
         nodes += 1;
         const target = uncovered[0];
         for (const c of candidates) {
+          if (picked.includes(c)) continue;
           if (!c.distinguishes.has(target)) continue;
           const rest = uncovered.filter(
             (oi) => !c.distinguishes.has(oi));
@@ -2033,6 +2039,30 @@ function rankingSectionRouteStopLabels(routes, stopImportance) {
         }
         return null;
       };
+      // 軸になる停留所: 路線名の経由地表示に載っている割合が
+      // 半数以上で、他経路の過半数と区別できる通る停留所。
+      // 経由地表示の割合→主要度→区別できる他経路数→手前の順で
+      // 選ぶ。これがある場合は、単独で一意に定まる小さな停留所や
+      // 「○○を通らない」より軸を優先し、軸だけでは区別できない
+      // 他経路が残る場合だけ停留所を足して一意にする
+      // （2026-12-20 ユーザー指摘: C5系は「武蔵ヶ丘中央を通ら
+      // ない」ではなく「堀川経由」になるはず）。
+      const anchor = candidates
+        .filter((c) => c.kind === "via" && c.viaPoint >= 0.5 &&
+          c.distinguishes.size * 2 > others.length)
+        .sort((a, b) => b.viaPoint - a.viaPoint ||
+          b.importance - a.importance ||
+          b.distinguishes.size - a.distinguishes.size ||
+          a.pos - b.pos)[0] || null;
+      if (anchor) {
+        const rest = others.filter(
+          (oi) => !anchor.distinguishes.has(oi));
+        for (let limit = 1; limit <= others.length + 1 && !chosen;
+            limit++) {
+          nodes = 0;
+          chosen = search(rest, [anchor], limit);
+        }
+      }
       for (let limit = 1; limit <= others.length && !chosen; limit++) {
         nodes = 0;
         chosen = search(others, [], limit);

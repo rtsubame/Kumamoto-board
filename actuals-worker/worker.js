@@ -4829,13 +4829,29 @@ export class ActualsStore {
   // 無く取得失敗・運行日不一致（デプロイ前で前日分が返る等）の
   // 場合は null を返し、次回観測で再試行する。その間は seq と
   // 遅れだけ記録される。
-  async ensureRankingMeta(serviceDate) {
+  async ensureRankingMeta(serviceDate, options = {}) {
     const stored = this.loadStoredRankingMeta(serviceDate);
     const nowSec = Math.floor(Date.now() / 1000);
+    // 経由地表示停留所 vp が無い保持分は、vp 入りメタのデプロイ後も
+    // 観測停止中（夜間）は再取得されず、区間フィルターの経路表記
+    // の重み付けが効かない（2026-12-20 ユーザー指摘）。区間API
+    // からの呼び出しでは、取得間隔内でも vp が無ければ再取得する
+    // （ranking.json がまだ旧版の場合に備え、試行は10分に1回まで）。
+    const storedHasVp = !!stored && Object.values(stored.trips || {})
+      .some((mt) => mt && Array.isArray(mt.vp) && mt.vp.length);
+    if (options.forceIfNoVp && stored && !storedHasVp &&
+        this.vpMetaRefreshAttemptAt &&
+        nowSec - this.vpMetaRefreshAttemptAt < 600) {
+      return stored;
+    }
     if (stored && Number.isFinite(stored.fetchedAt) &&
-        nowSec - stored.fetchedAt < RANKING_META_REFRESH_SEC) {
+        nowSec - stored.fetchedAt < RANKING_META_REFRESH_SEC &&
+        !(options.forceIfNoVp && !storedHasVp)) {
       this.mergeCatSigFromMeta(stored);
       return stored;
+    }
+    if (options.forceIfNoVp && stored && !storedHasVp) {
+      this.vpMetaRefreshAttemptAt = nowSec;
     }
     try {
       const res = await fetch(`${RANKING_META_URL}?t=${Math.floor(Date.now() / 1000)}`, {
@@ -5880,6 +5896,11 @@ export class ActualsStore {
       const nowUnix = Math.floor(Date.now() / 1000);
       const sd = serviceDateOf(nowUnix);
       this.purgeAndMigrateRanking(nowUnix, sd);
+      // 区間APIは経路表記の重み付けに vp 入りメタが要る。保持分に
+      // vp が無ければ（デプロイ直後・観測停止中）先に再取得する
+      if (url.pathname === "/ranking/section") {
+        await this.ensureRankingMeta(sd, { forceIfNoVp: true });
+      }
       const result = url.pathname === "/ranking/section"
         ? this.rankingSection(url.searchParams.get("date"),
             url.searchParams.get("from"), url.searchParams.get("to"), nowUnix,
