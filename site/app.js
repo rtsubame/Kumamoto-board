@@ -1813,9 +1813,11 @@ function filterRankingSection(entries, metrics) {
 }
 // 経路違いの選択（2026-12-19 ユーザー要望）: 経路は始点→終点間の
 // 経由停留所の並びで区別し、蓄積側が経路一覧と便ごとの routeId を
-// 返す。デフォルトは全経路選択で、選択を外した経路IDの集合
-// （excludedRouteIds）だけを保持する。区間実績が無い便も経路は
-// 停留所並びから決まるため、同じ選択の対象になる。
+// 返す。初期状態は便数が一番多い経路のみ選択で（2026-12-19
+// ユーザー要望。全選択だと経路違いが混ざって区間指標が読みにくい
+// ため）、手動で選択を変えたらその選択（外した経路IDの集合）を
+// 保持する。区間実績が無い便も経路は停留所並びから決まるため、
+// 同じ選択の対象になる。
 function filterRankingSectionRoutes(entries, metrics, excludedRouteIds) {
   if (!metrics || !excludedRouteIds || !excludedRouteIds.size) {
     return entries;
@@ -1825,12 +1827,42 @@ function filterRankingSectionRoutes(entries, metrics, excludedRouteIds) {
     return !m || !excludedRouteIds.has(m.routeId);
   });
 }
-// 経路違いの差分表示（2026-12-19 ユーザー要望）: 経路選択肢で
-// 共通部分が目立って何経由か分からないため、全経路に共通する
-// 経由停留所列（最長共通部分列）を求め、経路ごとに異なる部分
-// （他経路に無い停留所を通る／他経路が通る停留所を通らない）だけを
-// 主表示にする。戻り値は routes と同じ順の {id, parts, text} で、
-// parts は {kind: "common"|"diff"|"missing"|"sep", text} の列。
+// 便数が一番多い経路のID。counts は routeId -> {count} の Map
+// （表示中ランキングの観測便ベース）で、無ければ経路一覧の count を
+// 使う。同数は経路一覧の並び（蓄積側が便数降順）で先のものを採る。
+function rankingSectionMostFrequentRouteId(routes, counts) {
+  let bestId = null;
+  let bestCount = -1;
+  for (const r of routes || []) {
+    if (!r || !r.id) continue;
+    const c = counts && counts.get ? counts.get(r.id) : null;
+    const n = c && Number.isFinite(c.count) ? c.count
+      : (Number.isFinite(r.count) ? r.count : 0);
+    if (n > bestCount) { bestCount = n; bestId = r.id; }
+  }
+  return bestId;
+}
+// 実際に除外する経路IDの集合。manualExcluded が null の間は初期状態
+// （最多経路のみ選択）で、最多経路以外をすべて除外する。手動選択
+// 後はその集合をそのまま使う（全選択は空集合）。
+function rankingSectionEffectiveRouteExcluded(routes, counts,
+    manualExcluded) {
+  if (manualExcluded) return manualExcluded;
+  const list = Array.isArray(routes) ? routes : [];
+  if (list.length < 2) return new Set();
+  const mostId = rankingSectionMostFrequentRouteId(list, counts);
+  return new Set(list.filter((r) => r && r.id && r.id !== mostId)
+    .map((r) => r.id));
+}
+// 経路違いの差分表示（2026-12-19 ユーザー要望）: 全経路に共通する
+// 列との差分だと、経路が早い段階で分かれる区間では共通列がほぼ
+// 無くなり、差分が経由全体（27停等）になって経路間の違いが
+// 分かりにくい。そのため便数が一番多い経路を基準にし、各経路は
+// 基準経路との違い（基準に無い停留所を通る／基準が通る停留所を
+// 通らない区間）だけを太字で示す。基準経路自体は「最多経路」と
+// 明示し、経由の頭と末尾だけを示す。戻り値は routes と同じ順の
+// {id, parts, text} で、parts は
+// {kind: "common"|"diff"|"missing"|"sep", text} の列。
 function rankingSectionLcs(a, b) {
   const dp = Array.from({ length: a.length + 1 },
     () => new Array(b.length + 1).fill(0));
@@ -1849,24 +1881,31 @@ function rankingSectionLcs(a, b) {
   }
   return out;
 }
-function rankingSectionRouteDiffs(routes) {
+function rankingSectionRouteDiffs(routes, baselineId) {
   const list = Array.isArray(routes) ? routes : [];
   const vias = list.map((r) => (r && Array.isArray(r.via) ? r.via : []));
-  const truncStops = (stops) => stops.length <= 5 ? stops.join("・")
-    : `${stops[0]}・${stops[1]}・…・${stops[stops.length - 1]}` +
-      `（計${stops.length}停）`;
+  // 長い停留所列は頭2停と末尾1停だけ示す（全経由は title で確認可）
+  const truncStops = (stops, sep, withCount = true) => stops.length <= 4
+    ? stops.join(sep)
+    : `${stops[0]}${sep}${stops[1]}${sep}…${sep}` +
+      `${stops[stops.length - 1]}` +
+      (withCount ? `（計${stops.length}停）` : "");
   if (list.length < 2) {
     return list.map((r, i) => {
       const text = vias[i].length
-        ? `${truncStops(vias[i])}経由（途中${vias[i].length}停）`
+        ? `${truncStops(vias[i], "・")}経由（途中${vias[i].length}停）`
         : "途中停車なし";
       return { id: r && r.id, parts: [{ kind: "diff", text }], text };
     });
   }
-  const core = vias.reduce((acc, via) => rankingSectionLcs(acc, via),
-    [...vias[0]]);
-  // 各経路を共通列の前後・間の区間（gap）に割る
-  const gapsOf = (via) => {
+  let baseIdx = list.findIndex((r) => r && r.id === baselineId);
+  if (baseIdx < 0) {
+    const mostId = rankingSectionMostFrequentRouteId(list, null);
+    baseIdx = Math.max(0, list.findIndex((r) => r && r.id === mostId));
+  }
+  const baseVia = vias[baseIdx];
+  // via を共通列 core の前後・間の区間（gap）に割る
+  const gapsOf = (via, core) => {
     const gaps = [];
     let pos = 0;
     for (const stop of core) {
@@ -1878,43 +1917,54 @@ function rankingSectionRouteDiffs(routes) {
     gaps.push(via.slice(pos));
     return gaps;
   };
-  const allGaps = vias.map(gapsOf);
   return list.map((r, ri) => {
     const via = vias[ri];
     const parts = [];
-    if (!via.length) {
-      parts.push({ kind: "diff", text: "途中停車なし" });
-    } else {
-      for (let g = 0; g <= core.length; g++) {
-        const seg = allGaps[ri][g];
-        const others = [];
-        for (let oi = 0; oi < list.length; oi++) {
-          if (oi === ri) continue;
-          for (const stop of allGaps[oi][g]) {
-            if (!others.includes(stop)) others.push(stop);
-          }
-        }
-        const prev = g === 0 ? "始点" : core[g - 1];
-        const next = g === core.length ? "終点" : core[g];
-        if (seg.length) {
-          if (parts.length) parts.push({ kind: "sep", text: "／" });
-          parts.push({ kind: "common", text: `${prev}→` });
-          parts.push({ kind: "diff",
-            text: seg.length <= 3 ? seg.join("→") : truncStops(seg) });
-          parts.push({ kind: "common", text: `→${next}経由` });
-        } else if (others.length) {
-          if (parts.length) parts.push({ kind: "sep", text: "／" });
-          parts.push({ kind: "common", text: `${prev}→${next}（` });
-          parts.push({ kind: "missing",
-            text: `${truncStops(others)}を通らない` });
-          parts.push({ kind: "common", text: "）" });
-        }
-      }
-      if (!parts.length) {
-        parts.push({ kind: "common", text: "共通経路のみ" });
-      }
-      parts.push({ kind: "common", text: `（途中${via.length}停）` });
+    if (ri === baseIdx) {
+      parts.push({ kind: "diff", text: "最多経路" });
+      parts.push({ kind: "common", text: via.length
+        ? `：始点→${truncStops(via, "・", false)}→終点（途中${via.length}停）`
+        : "：途中停車なし" });
+      return { id: r && r.id, parts,
+        text: parts.map((x) => x.text).join("") };
     }
+    const core = rankingSectionLcs(baseVia, via);
+    const viaGaps = gapsOf(via, core);
+    const baseGaps = gapsOf(baseVia, core);
+    let lastCoreShown = -1; // 直前に文脈として示した共通停留所の位置
+    for (let g = 0; g <= core.length; g++) {
+      const seg = viaGaps[g];
+      const missing = baseGaps[g];
+      if (!seg.length && !missing.length) continue;
+      const prev = g === 0 ? "始点" : core[g - 1];
+      const next = g === core.length ? "終点" : core[g];
+      if (parts.length) {
+        parts.push({ kind: "sep", text: "／" });
+        // 前の差分区間との間に共通停留所が複数ある場合は、その旨を
+        // 薄く示して離れた区間の違いだと分かるようにする
+        const between = g - 1 - lastCoreShown - 1;
+        if (between > 0) {
+          parts.push({ kind: "common", text: `…共通${between}停…` });
+        }
+      }
+      parts.push({ kind: "common", text: `${prev}→` });
+      if (seg.length) {
+        parts.push({ kind: "diff", text: truncStops(seg, "→") });
+      }
+      if (missing.length) {
+        if (seg.length) parts.push({ kind: "common", text: "（" });
+        parts.push({ kind: "missing",
+          text: `最多経路の${truncStops(missing, "・")}を通らない` });
+        if (seg.length) parts.push({ kind: "common", text: "）" });
+      }
+      parts.push({ kind: "common", text: `→${next}` });
+      lastCoreShown = g === core.length ? core.length : g;
+    }
+    if (!parts.length) {
+      parts.push({ kind: "common", text: "最多経路と同じ経由" });
+    }
+    parts.push({ kind: "common",
+      text: via.length ? `（途中${via.length}停）` : "（途中停車なし）" });
     return { id: r && r.id, parts,
       text: parts.map((x) => x.text).join("") };
   });
@@ -2302,6 +2352,8 @@ if (typeof module !== "undefined" && module.exports) {
     rankingSectionChartPoints, rankingSectionChartTrend,
     rankingSectionChartTrendWindow, rankingChartAxis,
     filterRankingSectionRoutes, rankingSectionRouteDiffs,
+    rankingSectionMostFrequentRouteId,
+    rankingSectionEffectiveRouteExcluded,
     dayStartUnix, operatingDayStartUnix, isBeforeOperatingDay,
     fmtTime, fmtDayTime, FEATURED_DESTINATIONS,
   };
@@ -2518,10 +2570,13 @@ if (typeof document !== "undefined") {
   let rankingSectionTo = ""; // 入力中の終点名
   let rankingSectionApplied = null; // {from, to}（適用中）
   let rankingSectionSort = "delay"; // delay | travel | fromTime
-  // 経路違いの選択: 選択を外した経路IDの集合（デフォルト全選択）。
-  // 始点・終点が変わったらリセットし、日付切替では同じ経路IDで
-  // 引き継ぐ（経路IDは経由並びのハッシュで日付によらない）
-  let rankingSectionRouteExcluded = new Set();
+  // 経路違いの選択: null は初期状態（便数が一番多い経路のみ選択）。
+  // 手動で選択を変えたら、選択を外した経路IDの集合を保持する
+  // （全選択は空集合）。始点・終点が変わったら初期状態に戻し、
+  // 日付切替では初期状態ならその日の最多経路を選び直し、手動選択
+  // なら同じ経路IDで引き継ぐ（経路IDは経由並びのハッシュで
+  // 日付によらない）
+  let rankingSectionRouteExcluded = null;
   // 区間折れ線グラフの表示: both（生データ＋移動平均）／raw／trend
   let rankingSectionChartMode = "both";
   let rankingSectionChartWidthBucket = null; // 横幅に応じた viewBox 幅の区分
@@ -2607,6 +2662,45 @@ if (typeof document !== "undefined") {
     }
     const view = rankingData ? rankingData[rankingDay] : null;
     return view ? view.serviceDate : null;
+  }
+  // 表示中ランキングの view（区間経路の手動選択の材料取得用）
+  function currentRankingView() {
+    if (rankingDay === "date") {
+      return rankingCustom && rankingCustom.date === rankingDateStr
+        ? rankingCustom.view : null;
+    }
+    return rankingData ? rankingData[rankingDay] : null;
+  }
+  // 経路ごとの便数（表示中ランキングの観測便ベース。他フィルターは
+  // 含めない）と、実際に除外する経路IDの集合・最多経路ID。
+  // 初期状態（手動選択前）は最多経路のみ選択になる。
+  function rankingSectionRouteState(view, sec) {
+    const routes = sec && Array.isArray(sec.routes) ? sec.routes : [];
+    const counts = new Map(); // routeId -> {count, measured}
+    for (const e of (view && view.entries) || []) {
+      const m = rankingSectionMetricOf(sec && sec.trips, e);
+      if (!m || !m.routeId) continue;
+      const c = counts.get(m.routeId) || { count: 0, measured: 0 };
+      c.count += 1;
+      if (Number.isFinite(m.sectionDelayMin)) c.measured += 1;
+      counts.set(m.routeId, c);
+    }
+    return {
+      routes, counts,
+      mostId: rankingSectionMostFrequentRouteId(routes, counts),
+      excluded: rankingSectionEffectiveRouteExcluded(routes, counts,
+        rankingSectionRouteExcluded),
+    };
+  }
+  // 現在表示中の区間経路状態（手動選択の開始点として使う）
+  function currentRankingSectionRouteState() {
+    const view = currentRankingView();
+    if (!view || !view.serviceDate || !rankingSectionApplied) return null;
+    const sec = rankingSectionCache.get(rankingSectionKey(
+      view.serviceDate, rankingSectionApplied.from,
+      rankingSectionApplied.to));
+    if (!sec || sec.status !== "ok") return null;
+    return rankingSectionRouteState(view, sec);
   }
   // 入力値が停留所名として確定しているか（候補一覧に完全一致）。
   // 候補一覧が未取得の間は確定扱いしない（絞り込みを誤らないため）。
@@ -2718,6 +2812,24 @@ if (typeof document !== "undefined") {
     const note = document.getElementById("rank-section-reach-note");
     if (note) note.textContent = rankingSectionReachNote(cand);
   }
+  // ランキング再描画で経路選択リストとページのスクロール位置を
+  // 保つ。content の innerHTML を丸ごと差し替えると、スクロール
+  // 可能な経路リスト（.rank-section-routes）の scrollTop が 0 に
+  // 戻り、選択操作や分境界の定期再描画のたびにリストが上へ
+  // 戻って見える（2026-12-19 実機指摘）。経路リストが表示されて
+  // いた場合だけ、リスト内位置とページ位置を復元する。
+  function replaceRankingContent(html) {
+    const content = $("content");
+    const prevList = content.querySelector(".rank-section-routes");
+    const prevListTop = prevList ? prevList.scrollTop : null;
+    const prevY = window.scrollY;
+    content.innerHTML = html;
+    if (prevList) {
+      const nextList = content.querySelector(".rank-section-routes");
+      if (nextList) nextList.scrollTop = prevListTop;
+      if (window.scrollY !== prevY) window.scrollTo(0, prevY);
+    }
+  }
   // render() は入力フォーカス中はランキングを再描画しない（入力を
   // 消さないため）ので、区間データ取得完了のような「表示を更新
   // しなければならない」場面では、一度フォーカスを外して描画し、
@@ -2764,7 +2876,7 @@ if (typeof document !== "undefined") {
     rankingSectionFrom = from;
     rankingSectionTo = to;
     rankingSectionApplied = { from, to };
-    rankingSectionRouteExcluded = new Set();
+    rankingSectionRouteExcluded = null;
     rankingShowCount = {};
     renderPreservingRankingInputFocus(focusId);
     return true;
@@ -3856,7 +3968,7 @@ if (typeof document !== "undefined") {
     notes.push("1便ずれ修正：同じ系統・始発地で連続する便の始発・次停留所の実績が次便の定刻に一致し、最後の付け替え先の便が未観測（吸収境界）で正常に戻る形は、元データで車両実績の便紐付けが1便ずれているとみなし、実績を1便あとの便へ付け替えて最大遅れ・最大増加・区間指標を計算します（2026年12月19日決定。過去日・当日分の双方に読み出し時に適用し、観測便数は変わりません）。運行間隔8〜60分、付け替え後の始発遅れ-1〜5分、次停留所実績も付け替え先定刻に近接すること等を条件とし、単発ずれは吸収境界が確定し近接が厳しい場合だけ修正します。当日運行中で吸収境界が未確定の場合は3便以上の連鎖だけ暫定修正として表示します。各停実績が無い日は最大遅れを定刻差分で直しますが、始発区間が単独最大だった最大増加は次点が不明なため表示しません。修正した便には便行と各停詳細に注記します。");
     notes.push("当日・前日のほか2026年12月13日以降は日付指定可（90日保持、古い分は削除）。確定済みは「確定」表示。フィルター並びは運行中・時間帯・運行会社・区間・系統で、異種同士はAND。系統・運行会社は複数選択（いずれかに合う便が対象）、産交・都市バスは営業所でも可。会社全体＋その営業所は会社全体が対象。営業所情報なしは営業所選択時に対象外、会社全体選択時に対象。集計はフィルターにかかわらず全便が母数です。");
     notes.push("系統フィルターのパネル内の区分ボタンで、都市間バス（ひのくに号・やまびこ号・九州横断バス・あまくさ号・たかもり号・たかちほ号・あまぽ・阿蘇山上特急・高千穂〜阿蘇線等）／空港リムジンバス（AP系統と空港直行便）／熊本市内を通る一般路線バス／熊本市を通らない一般路線バスをワンタッチで選択できます（複数選択可）。一般路線の市内・市外は停留所座標が熊本市域内にあるかで判定します。区分が記録されていない過去日の便も、事業者・系統・始発終着・時刻の照合で区分付けして対象にします（照合できない便だけ対象外）。");
-    notes.push("区間フィルターは始点と終点の停留所名を指定し、その順に両方を通る便だけを抽出します（逆方向は対象外。同名の停留所は名前単位で扱い、同じ便で複数回現れる場合は両端とも実績が使える最も早い組み合わせを使います）。着目点は区間内で遅れがどのくらい増えたかと区間内の所要時間で、並び替えは区間遅れ増加順（標準。終点の遅れ分−始点の遅れ分の降順）、区間所要時間順（終点通過実績−始点通過実績の降順）、始点通過時刻順（昇順）から選べます。便全体の最大遅れ・最大増加は補助情報として小さく表示します。代表実績は最大遅れと同基準（原則発車、降車専用・終点は到着。みなし終点・みなし早着含む）で、未観測・異常区間・巻き戻りの実績は使わず、その便は区間実績なしとして抽出対象に残り並び替えでは末尾になります。始点・終点のどちらかを確定すると、もう片方は直通バスがある停留所だけが候補に出て、両方を確定すると自動で適用されます。経路違い（始点→終点間の経由停留所の並びが違う便）がある場合は、表示する経路を複数選択できます（デフォルト全選択。経路の違い＝異なる停留所を太字で表示し、共通部分は薄く表示します。区間実績が無い便も経路選択の対象です）。区間フィルター適用中は円グラフの代わりに、横軸が始点の通過実績時間の折れ線グラフを2つ（区間所要時間と区間遅れ時間＝区間内の遅れ増加、画面の横幅いっぱいに表示）表示します。太線は当該便の前後同数を取る移動平均で、窓幅は奇数のみ（6便以下は移動平均なし、39便前後で5便、360便で15便、最大21便）、細線・点は各便の生データで、表示は「両方／生データのみ／移動平均のみ」を切り替えられます（区間実績が無い便はグラフに入れず件数だけ注記）。折れ線グラフと円グラフは「画像で共有／保存」で、対象日と適用中フィルターを埋め込んだPNG画像にできます。各停実績の記録が無い日（2026年12月13日等）は使えません。");
+    notes.push("区間フィルターは始点と終点の停留所名を指定し、その順に両方を通る便だけを抽出します（逆方向は対象外。同名の停留所は名前単位で扱い、同じ便で複数回現れる場合は両端とも実績が使える最も早い組み合わせを使います）。着目点は区間内で遅れがどのくらい増えたかと区間内の所要時間で、並び替えは区間遅れ増加順（標準。終点の遅れ分−始点の遅れ分の降順）、区間所要時間順（終点通過実績−始点通過実績の降順）、始点通過時刻順（昇順）から選べます。便全体の最大遅れ・最大増加は補助情報として小さく表示します。代表実績は最大遅れと同基準（原則発車、降車専用・終点は到着。みなし終点・みなし早着含む）で、未観測・異常区間・巻き戻りの実績は使わず、その便は区間実績なしとして抽出対象に残り並び替えでは末尾になります。始点・終点のどちらかを確定すると、もう片方は直通バスがある停留所だけが候補に出て、両方を確定すると自動で適用されます。経路違い（始点→終点間の経由停留所の並びが違う便）がある場合は、表示する経路を複数選択できます（初期状態は便数が一番多い経路のみ選択。最多経路との違い＝異なる停留所を太字で表示し、共通部分は薄く表示します。区間実績が無い便も経路選択の対象です）。区間フィルター適用中は円グラフの代わりに、横軸が始点の通過実績時間の折れ線グラフを2つ（区間所要時間と区間遅れ時間＝区間内の遅れ増加、画面の横幅いっぱいに表示）表示します。太線は当該便の前後同数を取る移動平均で、窓幅は奇数のみ（6便以下は移動平均なし、39便前後で5便、360便で15便、最大21便）、細線・点は各便の生データで、表示は「両方／生データのみ／移動平均のみ」を切り替えられます（区間実績が無い便はグラフに入れず件数だけ注記）。折れ線グラフと円グラフは「画像で共有／保存」で、対象日と適用中フィルターを埋め込んだPNG画像にできます。各停実績の記録が無い日（2026年12月13日等）は使えません。");
     notes.push("時間帯フィルターは最大増加区間の終点時刻（始発最大は始発時刻、同点はいずれかの終点）が選択時間帯（1時間刻み・複数可）に入る便のみ。定刻／実績基準を選択可。最大増加なし・基準時刻なし（追加前の実績時刻など）は対象外です。");
     notes.push("運行中フィルターは現在運行中の便のみ。系統・時間帯・運行会社と併用可。過去日・確定日は使えず、前日・過去日へ切替で自動解除されます。");
     notes.push("便タップで全停の定刻・通過時刻・遅れ・営業所・車両番号を全画面パネルで表示。通過は発車実績、降車専用・終点は到着実績（発／着併記）。最大遅れ地点は背景で強調し「最大遅れ地点へ」で移動でき、最大増加区間は赤帯と始点「→」・終点「最大増加+○分」で同点全区間を強調（始発時点は始発に表示）。異常区間・終点実績無効化・みなし終点到着・みなし早着は注記。巻き戻り実績は予測固定とみなして除外・注記（終点巻き戻りはみなし対象に戻すが、最後の観測が手前実績より早ければみなしません）。未観測は通過・遅れとも「—」（推定しません）。運行中は観測済み実績・未通過は定刻のみ（予測なし）。車両番号は観測できなければ「不明」。各停記録は2026年12月14日途中から、完全な記録は12月15日からで、それ以前は表示できません。");
@@ -4009,9 +4121,10 @@ if (typeof document !== "undefined") {
   }
 
   // 経路違いの選択肢。区間フィルター適用中で経路が複数ある場合のみ
-  // 表示する。複数選択可・デフォルト全選択で、選択を外した経路の便は
-  // 便一覧・グラフ・件数から外れる。便数は表示中ランキングの観測便
-  // ベースで数え直す（他フィルターは含めない）。
+  // 表示する。複数選択可で、初期状態は便数が一番多い経路のみ選択。
+  // 選択を外した経路の便は便一覧・グラフ・件数から外れる。便数は
+  // 表示中ランキングの観測便ベースで数え直す（他フィルターは
+  // 含めない）。選択肢は便数の多い順に並べ、最多経路を先頭に置く。
   function rankingSectionRoutesHtml(view) {
     if (!rankingSectionApplied || !view || !view.serviceDate) return "";
     const sec = rankingSectionCache.get(rankingSectionKey(
@@ -4019,18 +4132,16 @@ if (typeof document !== "undefined") {
       rankingSectionApplied.to));
     if (!sec || sec.status !== "ok" || !Array.isArray(sec.routes) ||
         sec.routes.length < 2) return "";
-    const counts = new Map(); // routeId -> {count, measured}
-    for (const e of view.entries || []) {
-      const m = rankingSectionMetricOf(sec.trips, e);
-      if (!m || !m.routeId) continue;
-      const c = counts.get(m.routeId) || { count: 0, measured: 0 };
-      c.count += 1;
-      if (Number.isFinite(m.sectionDelayMin)) c.measured += 1;
-      counts.set(m.routeId, c);
-    }
-    const diffs = rankingSectionRouteDiffs(sec.routes);
-    const rows = sec.routes.map((r, ri) => {
-      const selected = !rankingSectionRouteExcluded.has(r.id);
+    const state = rankingSectionRouteState(view, sec);
+    const counts = state.counts;
+    const diffs = rankingSectionRouteDiffs(sec.routes, state.mostId);
+    const diffById = new Map(diffs.map((d) => [d.id, d]));
+    const orderedRoutes = [...sec.routes].sort((a, b) => {
+      const ca = counts.get(a.id), cb = counts.get(b.id);
+      return ((cb && cb.count) || 0) - ((ca && ca.count) || 0);
+    });
+    const rows = orderedRoutes.map((r) => {
+      const selected = !state.excluded.has(r.id);
       const c = counts.get(r.id) || { count: r.count || 0,
         measured: r.measuredCount || 0 };
       const sched = Number.isFinite(r.schedTravelMinMin)
@@ -4046,7 +4157,8 @@ if (typeof document !== "undefined") {
       const viaTitle = r.via && r.via.length
         ? `${rankingSectionApplied.from}→${r.via.join("→")}→${rankingSectionApplied.to}`
         : `${rankingSectionApplied.from}→${rankingSectionApplied.to}（途中停車なし）`;
-      const diffHtml = (diffs[ri] ? diffs[ri].parts : [])
+      const diff = diffById.get(r.id);
+      const diffHtml = (diff ? diff.parts : [])
         .map((part) => `<span class="rank-section-route-${part.kind}">${escapeHtml(part.text)}</span>`)
         .join("");
       return `<button class="rank-filter-option rank-section-route-option${selected ? " active" : ""}" data-rank-section-route="${escapeHtml(r.id)}" type="button" aria-pressed="${selected}" title="${escapeHtml(viaTitle)}">` +
@@ -4056,11 +4168,16 @@ if (typeof document !== "undefined") {
         `</button>`;
     }).join("");
     const selectedCount = sec.routes.filter(
-      (r) => !rankingSectionRouteExcluded.has(r.id)).length;
-    return `<div class="rank-count">経路違いが${sec.routes.length}経路あります。表示する経路を選べます（複数選択可・デフォルト全選択。現在${selectedCount}/${sec.routes.length}経路を選択中）。経路は始点→終点間の経由停留所の並びで区別し、太字部分が経路の違い（異なる停留所）です。共通部分は薄く表示します。</div>` +
-      (rankingSectionRouteExcluded.size
-        ? `<div class="rank-hour-chips"><button class="chip" data-rank-section-routes-all="1" type="button">全経路を選択</button></div>`
+      (r) => !state.excluded.has(r.id)).length;
+    return `<div class="rank-count">経路違いが${sec.routes.length}経路あります。表示する経路を選べます（複数選択可・初期状態は便数が一番多い経路のみ選択。現在${selectedCount}/${sec.routes.length}経路を選択中）。経路は始点→終点間の経由停留所の並びで区別し、太字部分は最多経路との違い（異なる停留所）です。共通部分は薄く表示します。</div>` +
+      `<div class="rank-hour-chips">` +
+      (state.excluded.size
+        ? `<button class="chip" data-rank-section-routes-all="1" type="button">全経路を選択</button>`
         : "") +
+      (rankingSectionRouteExcluded !== null
+        ? `<button class="chip" data-rank-section-routes-most="1" type="button">最多経路のみ選択</button>`
+        : "") +
+      `</div>` +
       `<div class="rank-filter-list rank-section-routes">${rows}</div>`;
   }
   function rankingSectionPanelHtml(view) {
@@ -4344,7 +4461,7 @@ if (typeof document !== "undefined") {
       if (sec && sec.status === "ok") {
         population = filterRankingSectionRoutes(
           filterRankingSection(population, sec.trips), sec.trips,
-          rankingSectionRouteExcluded);
+          rankingSectionRouteState(view, sec).excluded);
         // 区間フィルター適用時は円グラフではなく、区間所要時間と
         // 区間遅れ時間の折れ線グラフを2つ出す
         return rankingSectionChartHtml(view, population, sec.trips);
@@ -4630,6 +4747,7 @@ if (typeof document !== "undefined") {
       // 読み込み中・取得不可の間は誤解を避けるため一覧を出さない
       let sectionMetrics = null;
       let sectionRoutes = [];
+      let sectionRouteState = null;
       let sectionState = null; // loading | unavailable | error | ok
       if (rankingSectionApplied && view.serviceDate) {
         loadRankingSection(view.serviceDate);
@@ -4640,10 +4758,11 @@ if (typeof document !== "undefined") {
         if (sec && sec.status === "ok") {
           sectionMetrics = sec.trips;
           sectionRoutes = Array.isArray(sec.routes) ? sec.routes : [];
+          sectionRouteState = rankingSectionRouteState(view, sec);
           filtered = sortRankingSectionEntries(
             filterRankingSectionRoutes(
               filterRankingSection(filtered, sectionMetrics),
-              sectionMetrics, rankingSectionRouteExcluded),
+              sectionMetrics, sectionRouteState.excluded),
             sectionMetrics, rankingSectionSort);
         } else {
           filtered = [];
@@ -4673,10 +4792,9 @@ if (typeof document !== "undefined") {
       const filterLine = rankingRouteFilters.size
         ? `<div class="rank-count">系統フィルター適用中：${[...rankingRouteFilters.values()].map((f) => `${escapeHtml(f.label)}（${escapeHtml(opShort(f.op))}）`).join("、")} ${filtered.length.toLocaleString("ja-JP")}件／全${view.observedCount.toLocaleString("ja-JP")}件 <button class="chip" data-rank-route-clear="1" type="button">解除</button></div>`
         : "";
-      const sectionRouteNote = sectionRoutes.length > 1 &&
-          rankingSectionRouteExcluded.size
+      const sectionRouteNote = sectionRoutes.length > 1 && sectionRouteState
         ? `・経路${sectionRoutes.filter((r) =>
-            !rankingSectionRouteExcluded.has(r.id)).length}/${sectionRoutes.length}選択中`
+            !sectionRouteState.excluded.has(r.id)).length}/${sectionRoutes.length}選択中`
         : "";
       const sectionLine = rankingSectionApplied
         ? `<div class="rank-count">区間フィルター適用中：${escapeHtml(rankingSectionApplied.from)}→${escapeHtml(rankingSectionApplied.to)}（${escapeHtml((RANKING_SECTION_SORTS.find((s) => s.key === rankingSectionSort) || {}).label || "")}${sectionRouteNote}） ${sectionState === "ok" ? `${filtered.length.toLocaleString("ja-JP")}件／全${view.observedCount.toLocaleString("ja-JP")}件` : sectionState === "unavailable" ? "この日は各停実績が無いため使えません" : sectionState === "error" ? "区間データを読み込めませんでした" : "区間データを読み込み中…"} <button class="chip" data-rank-section-clear="1" type="button">解除</button></div>`
@@ -4773,7 +4891,7 @@ if (typeof document !== "undefined") {
       $("tabs-wrap").style.display = ranking ? "none" : "";
       $("alerts").style.display = ranking ? "none" : "";
       if (ranking && !rankingInputFocused()) {
-        $("content").innerHTML = renderRanking();
+        replaceRankingContent(renderRanking());
         setupMarquees();
       }
       lastMinute = Math.floor(nowUnix / 60);
@@ -4825,7 +4943,7 @@ if (typeof document !== "undefined") {
 
     const content = $("content");
     if (ranking) {
-      if (!rankingInputFocused()) content.innerHTML = renderRanking();
+      if (!rankingInputFocused()) replaceRankingContent(renderRanking());
     } else if (isBeforeOperatingDay(DATA.serviceDate, nowUnix)) {
       // 翌運行日分が04:00前に先行デプロイされている間は終了画面を維持。
       // 分境界の再描画で04:00に自動で通常表示へ切り替わる。
@@ -5329,7 +5447,7 @@ if (typeof document !== "undefined") {
       if (ev.target.closest("[data-rank-section-clear]")) {
         rankingSectionApplied = null;
         rankingSectionSort = "delay";
-        rankingSectionRouteExcluded = new Set();
+        rankingSectionRouteExcluded = null;
         rankingShowCount = {};
         render();
         return;
@@ -5342,7 +5460,7 @@ if (typeof document !== "undefined") {
         if (rankingSectionApplied) {
           rankingSectionApplied = {
             from: rankingSectionApplied.to, to: rankingSectionApplied.from };
-          rankingSectionRouteExcluded = new Set();
+          rankingSectionRouteExcluded = null;
           rankingShowCount = {};
           render();
         } else if (!maybeAutoApplyRankingSection()) {
@@ -5361,7 +5479,7 @@ if (typeof document !== "undefined") {
           if (!rankingSectionApplied ||
               rankingSectionApplied.from !== from ||
               rankingSectionApplied.to !== to) {
-            rankingSectionRouteExcluded = new Set();
+            rankingSectionRouteExcluded = null;
           }
           rankingSectionApplied = { from, to };
           rankingShowCount = {};
@@ -5370,7 +5488,15 @@ if (typeof document !== "undefined") {
         return;
       }
       if (ev.target.closest("[data-rank-section-routes-all]")) {
+        // 全選択は手動選択として空集合で保持する（初期状態の
+        // 最多経路のみ選択とは区別する）
         rankingSectionRouteExcluded = new Set();
+        rankingShowCount = {};
+        render();
+        return;
+      }
+      if (ev.target.closest("[data-rank-section-routes-most]")) {
+        rankingSectionRouteExcluded = null;
         rankingShowCount = {};
         render();
         return;
@@ -5379,13 +5505,31 @@ if (typeof document !== "undefined") {
       if (sectionRouteBtn) {
         const routeId = sectionRouteBtn.getAttribute(
           "data-rank-section-route") || "";
-        if (rankingSectionRouteExcluded.has(routeId)) {
-          rankingSectionRouteExcluded.delete(routeId);
-        } else if (routeId) {
-          rankingSectionRouteExcluded.add(routeId);
+        if (routeId) {
+          // 初期状態（最多経路のみ選択）から触った場合は、現在の
+          // 実効選択を起点に手動選択へ移す
+          if (rankingSectionRouteExcluded === null) {
+            const state = currentRankingSectionRouteState();
+            rankingSectionRouteExcluded = state
+              ? new Set(state.excluded) : new Set();
+          }
+          if (rankingSectionRouteExcluded.has(routeId)) {
+            rankingSectionRouteExcluded.delete(routeId);
+          } else {
+            rankingSectionRouteExcluded.add(routeId);
+          }
         }
         rankingShowCount = {};
         render();
+        // 再描画でボタン要素が作り直されフォーカスが外れるため、
+        // 同じ経路のボタンへスクロールさせずに戻す（スクロール
+        // 位置自体は replaceRankingContent が保持する）
+        const nextBtn = document.querySelector(
+          `[data-rank-section-route="${routeId}"]`);
+        if (nextBtn) {
+          try { nextBtn.focus({ preventScroll: true }); }
+          catch (e) { nextBtn.focus(); }
+        }
         return;
       }
       const sectionSortBtn = ev.target.closest("[data-rank-section-sort]");
