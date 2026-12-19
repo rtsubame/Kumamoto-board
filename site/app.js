@@ -1865,14 +1865,17 @@ function rankingSectionEffectiveRouteExcluded(routes, counts,
 // 差分区間内の各停留所について「同じ停留所を通る他経路の集合」
 // が隣の停留所と変わる地点を分岐・合流の境目とみなす方式で、
 // 境目の前後を示し、境目は「→」でつなぐ。違いが無い中間
-// （集合が変わらない並び）は省略する。他経路だけが通る区間を
-// 通らない場合（分岐直前から合流直後へ直行）は、その区間の
-// 分岐直後・合流直前を「（○○を通らない）」として示す。
+// （集合が変わらない並び）は省略する。書くのは停車する停留所
+// のみで、通らない停留所は書かない（2026-12-19 ユーザー要望。
+// 通過するバス停が多いと「○○を通らない」が煩雑なため）。
+// 他経路だけが通る区間を通らない場合は、分岐直前から合流直後へ
+// 「→」で直接つないで直行を示す。
 // それでも表示が同じになってしまう経路同士（繰り返し停留所等）
-// については、代表的な異なる停留所（最大4停。相手だけが通る
-// 場合は「○○を通らない」）を追加して区別できるようにする。
+// については、代表的な異なる停留所（最大4停）を追加して区別
+// できるようにする。相手だけが通る停留所しか違いが無い場合は、
+// 自経路の停留所をすべて示して区別する。
 // 戻り値は routes と同じ順の {id, parts, text} で、parts は
-// {kind: "common"|"diff"|"missing"|"sep", text} の列。
+// {kind: "common"|"diff"|"sep", text} の列。
 function rankingSectionLcs(a, b) {
   const dp = Array.from({ length: a.length + 1 },
     () => new Array(b.length + 1).fill(0));
@@ -1924,8 +1927,8 @@ function rankingSectionUnmatched(a, b) {
 function rankingSectionRouteDiffs(routes) {
   const list = Array.isArray(routes) ? routes : [];
   const vias = list.map((r) => (r && Array.isArray(r.via) ? r.via : []));
-  // 停留所列の最初と最後だけ示して中間を省略する（通らない区間の
-  // 注記と単一経路表示用。差分区間本体は下の renderBranchStops で
+  // 停留所列の最初と最後だけ示して中間を省略する（単一経路表示用。
+  // 差分区間本体は下の renderBranchStops で
   // 分岐・合流の境目も示す）。全経由は title で確認可。
   const renderStops = (stops, sep, extra) => {
     if (stops.length <= 2) return stops.join(sep);
@@ -1998,12 +2001,10 @@ function rankingSectionRouteDiffs(routes) {
   // 区間の中で更に分かれる場合も、各停留所を通る他経路の集合が
   // 変わる地点として現れるため、何段の分岐でも境目の前後が残る。
   // 集合が変わらない中間（違いが無い並び）は省略する。他経路だけが
-  // 通る区間を通らない場合（対応する2停の間を直行）は、その区間の
-  // 最初と最後を「（○○を通らない）」として示し、直行する境目も
-  // 分岐・合流の境目として示す。
+  // 通る区間を通らない場合（対応する2停の間を直行）は、通らない
+  // 停留所を書かず、直行する境目を「→」で示すだけにする。
   const gapInfo = allGaps.map((gaps) => gaps.map(() => ({
-    shown: new Set(), boundaries: new Set(), missingNotes: [],
-    extraShow: [], extraMissing: [],
+    shown: new Set(), boundaries: new Set(), extraShow: [],
   })));
   for (let g = 0; g <= core.length; g++) {
     allGaps.forEach((gaps, ri) => {
@@ -2014,7 +2015,6 @@ function rankingSectionRouteDiffs(routes) {
       info.shown.add(seg.length - 1);
       // 各停留所を通る他経路の集合（対応付けで対応が付いた経路）
       const sharedWith = seg.map(() => new Set());
-      const missingByKey = new Map();
       allGaps.forEach((otherGaps, rj) => {
         if (rj === ri) return;
         const other = otherGaps[g].stops;
@@ -2025,17 +2025,14 @@ function rankingSectionRouteDiffs(routes) {
           const [i1, j1] = pairs[t];
           const [i2, j2] = pairs[t + 1];
           if (i2 === i1 + 1 && j2 > j1 + 1) {
-            // この経路は i1 から i2 へ直行し、他経路はその間を通る
-            const detour = other.slice(j1 + 1, j2);
-            missingByKey.set(
-              `${i1}\u0000${i2}\u0000${detour.join("\u0000")}`, detour);
+            // この経路は i1 から i2 へ直行し、他経路はその間を通る。
+            // 通らない停留所は書かず、直行の境目だけ「→」で示す
             info.shown.add(i1);
             info.shown.add(i2);
             info.boundaries.add(i2);
           }
         }
       });
-      info.missingNotes = [...missingByKey.values()];
       for (let k = 1; k < seg.length; k++) {
         const before = sharedWith[k - 1];
         const after = sharedWith[k];
@@ -2049,25 +2046,19 @@ function rankingSectionRouteDiffs(routes) {
       }
     });
   }
-  // 区間表示の文字列（差分本体＋通らない注記）。表示が同じになる
+  // 区間表示の文字列（停車する停留所のみ）。表示が同じになる
   // 経路同士の判定と、実際の描画の両方で使う。
   const renderGap = (ri, g) => {
     const seg = allGaps[ri][g].stops;
     const info = gapInfo[ri][g];
     const shown = new Set([...info.shown, ...info.extraShow]);
-    let text = renderBranchStops(seg, shown, info.boundaries);
-    for (const detour of info.missingNotes) {
-      text += `（${renderStops(detour, "・")}を通らない）`;
-    }
-    if (info.extraMissing.length) {
-      text += `（${info.extraMissing.join("・")}を通らない）`;
-    }
-    return text;
+    return renderBranchStops(seg, shown, info.boundaries);
   };
   // それでも同じ区間表示になる経路同士（繰り返し停留所等で境目が
   // 現れない場合）についてだけ、代表的な異なる停留所を追加する。
-  // 追加は1区間あたり最大4停（多い場合は最初・中間・最後の代表）で、
-  // 相手だけが通る場合は「○○を通らない」として最大3停まで示す。
+  // 追加は1区間あたり最大4停（多い場合は最初・中間・最後の代表）。
+  // 相手だけが通る停留所しか違いが無い場合は、通らない停留所を
+  // 書かず、自経路の停留所をすべて示して区別する。
   for (let g = 0; g <= core.length; g++) {
     const groups = new Map();
     allGaps.forEach((gaps, ri) => {
@@ -2081,42 +2072,31 @@ function rankingSectionRouteDiffs(routes) {
       for (const ri of group) {
         const seg = allGaps[ri][g].stops;
         const extra = [];
-        const missing = [];
+        let differs = false;
         for (const rj of group) {
           if (rj === ri) continue;
           const other = allGaps[rj][g].stops;
           if (seg.join("\u0000") === other.join("\u0000")) continue;
+          differs = true;
           const un = rankingSectionUnmatched(seg, other);
           extra.push(...pickRepresentative(un.a, 3));
-          if (!un.a.length && un.b.length) {
-            for (const k of pickRepresentative(un.b, 3)) {
-              missing.push(other[k]);
-            }
-          }
         }
         gapInfo[ri][g].extraShow = pickRepresentative(extra, 4)
           .filter((k) => !gapInfo[ri][g].shown.has(k));
-        if (!gapInfo[ri][g].extraShow.length && missing.length &&
-            !gapInfo[ri][g].missingNotes.length) {
-          gapInfo[ri][g].extraMissing =
-            [...new Set(missing)].slice(0, 3);
+        if (differs && !gapInfo[ri][g].extraShow.length) {
+          // 自経路側に異なる停留所が無い（相手だけが通る停留所が
+          // 違い）場合は、自経路の停留所をすべて示す
+          gapInfo[ri][g].extraShow = seg.map((_, k) => k)
+            .filter((k) => !gapInfo[ri][g].shown.has(k));
         }
       }
     }
   }
-  // ある区間（gap）を通らない経路向けに、他経路が通る停留所。
-  // 他経路すべてに共通する停留所を優先し、無ければ最短の他経路の
-  // 区間を代表として示す。
-  const missingOf = (ri, g) => {
-    const others = allGaps
-      .filter((gaps, i) => i !== ri && gaps[g].stops.length)
-      .map((gaps) => gaps[g].stops);
-    if (!others.length) return [];
-    const common = others.reduce((acc, stops) =>
-      rankingSectionLcs(acc, stops), others[0].slice());
-    if (common.length) return common;
-    return others.reduce((a, b) => (b.length < a.length ? b : a));
-  };
+  // ある区間（gap）に停留所が無い経路でも、他経路がその区間を
+  // 通る場合は差分区間として扱い、分岐直前から合流直後へ「→」で
+  // 直接つないで直行を示す（通らない停留所は書かない）。
+  const othersStopInGap = (ri, g) => allGaps
+    .some((gaps, i) => i !== ri && gaps[g].stops.length);
   return list.map((r, ri) => {
     const via = vias[ri];
     if (!via.length) {
@@ -2134,8 +2114,7 @@ function rankingSectionRouteDiffs(routes) {
     for (let g = 0; g <= core.length; g++) {
       const gap = allGaps[ri][g];
       const seg = gap.stops;
-      const missing = seg.length ? [] : missingOf(ri, g);
-      if (!seg.length && !missing.length) continue;
+      if (!seg.length && !othersStopInGap(ri, g)) continue;
       const prev = g === 0 ? "始点" : core[g - 1];
       const next = g === core.length ? "終点" : core[g];
       if (parts.length) {
@@ -2147,24 +2126,15 @@ function rankingSectionRouteDiffs(routes) {
           parts.push({ kind: "common", text: `…共通${between}停…／` });
         }
       }
-      parts.push({ kind: "common", text: `${prev}→` });
+      parts.push({ kind: "common", text: prev });
       if (seg.length) {
         const info = gapInfo[ri][g];
         const shown = new Set([...info.shown, ...info.extraShow]);
+        parts.push({ kind: "common", text: "→" });
         parts.push({ kind: "diff",
           text: renderBranchStops(seg, shown, info.boundaries) });
-        for (const detour of info.missingNotes) {
-          parts.push({ kind: "missing",
-            text: `（${renderStops(detour, "・")}を通らない）` });
-        }
-        if (info.extraMissing.length) {
-          parts.push({ kind: "missing",
-            text: `（${info.extraMissing.join("・")}を通らない）` });
-        }
-      } else {
-        parts.push({ kind: "missing",
-          text: `${renderStops(missing, "・")}を通らない` });
       }
+      // seg が空の場合は prev から next へ直接つなぐ（直行）
       parts.push({ kind: "common", text: `→${next}` });
       lastCoreShown = g === core.length ? core.length : g;
     }
@@ -4239,7 +4209,7 @@ if (typeof document !== "undefined") {
     notes.push("1便ずれ修正：同じ系統・始発地で連続する便の始発・次停留所の実績が次便の定刻に一致し、最後の付け替え先の便が未観測（吸収境界）で正常に戻る形は、元データで車両実績の便紐付けが1便ずれているとみなし、実績を1便あとの便へ付け替えて最大遅れ・最大増加・区間指標を計算します（2026年12月19日決定。過去日・当日分の双方に読み出し時に適用し、観測便数は変わりません）。運行間隔8〜60分、付け替え後の始発遅れ-1〜5分、次停留所実績も付け替え先定刻に近接すること等を条件とし、単発ずれは吸収境界が確定し近接が厳しい場合だけ修正します。当日運行中で吸収境界が未確定の場合は3便以上の連鎖だけ暫定修正として表示します。各停実績が無い日は最大遅れを定刻差分で直しますが、始発区間が単独最大だった最大増加は次点が不明なため表示しません。修正した便には便行と各停詳細に注記します。");
     notes.push("当日・前日のほか2026年12月13日以降は日付指定可（90日保持、古い分は削除）。確定済みは「確定」表示。フィルター並びは運行中・時間帯・運行会社・区間・系統で、異種同士はAND。系統・運行会社は複数選択（いずれかに合う便が対象）、産交・都市バスは営業所でも可。会社全体＋その営業所は会社全体が対象。営業所情報なしは営業所選択時に対象外、会社全体選択時に対象。集計はフィルターにかかわらず全便が母数です。");
     notes.push("系統フィルターのパネル内の区分ボタンで、都市間バス（ひのくに号・やまびこ号・九州横断バス・あまくさ号・たかもり号・たかちほ号・あまぽ・阿蘇山上特急・高千穂〜阿蘇線等）／空港リムジンバス（AP系統と空港直行便）／熊本市内を通る一般路線バス／熊本市を通らない一般路線バスをワンタッチで選択できます（複数選択可）。一般路線の市内・市外は停留所座標が熊本市域内にあるかで判定します。区分が記録されていない過去日の便も、事業者・系統・始発終着・時刻の照合で区分付けして対象にします（照合できない便だけ対象外）。");
-    notes.push("区間フィルターは始点と終点の停留所名を指定し、その順に両方を通る便だけを抽出します（逆方向は対象外。同名の停留所は名前単位で扱い、同じ便で複数回現れる場合は両端とも実績が使える最も早い組み合わせを使います）。着目点は区間内で遅れがどのくらい増えたかと区間内の所要時間で、並び替えは区間遅れ増加順（標準。終点の遅れ分−始点の遅れ分の降順）、区間所要時間順（終点通過実績−始点通過実績の降順）、始点通過時刻順（昇順）から選べます。便全体の最大遅れ・最大増加は補助情報として小さく表示します。代表実績は最大遅れと同基準（原則発車、降車専用・終点は到着。みなし終点・みなし早着含む）で、未観測・異常区間・巻き戻りの実績は使わず、その便は区間実績なしとして抽出対象に残り並び替えでは末尾になります。始点・終点のどちらかを確定すると、もう片方は直通バスがある停留所だけが候補に出て、両方を確定すると自動で適用されます。経路違い（始点→終点間の経由停留所の並びが違う便）がある場合は、表示する経路を複数選択できます（初期状態は便数が一番多い経路のみ選択。全経路に共通する停留所との違い＝異なる停留所を太字で表示し、共通部分は薄く表示します。差分は分岐直前・分岐直後・合流直前・合流直後を示して中間を省略します。二手に分かれた区間の中で更に分岐・合流する場合も、その分岐・合流の前後の停留所を示し（境目は→でつなぎます）、違いが無い中間は省略します。他経路だけが通る区間を通らない場合はその停留所も示します。区間実績が無い便も経路選択の対象です）。区間フィルター適用中は円グラフの代わりに、横軸が始点の通過実績時間の折れ線グラフを2つ（区間所要時間と区間遅れ時間＝区間内の遅れ増加、画面の横幅いっぱいに表示）表示します。太線は当該便の前後同数を取る移動平均で、窓幅は奇数のみ（6便以下は移動平均なし、39便前後で5便、360便で15便、最大21便）、細線・点は各便の生データで、表示は「両方／生データのみ／移動平均のみ」を切り替えられます。経路違いを複数選択している場合は同じグラフに経路ごとに色の異なる線を出し、移動平均の窓幅は経路ごとの便数で決まります（凡例の経路番号は経路選択肢の番号と共通）。区間実績が無い便はグラフに入れず件数だけ注記します。折れ線グラフと円グラフは「画像で共有／保存」で、対象日と適用中フィルターを埋め込んだPNG画像にできます。各停実績の記録が無い日（2026年12月13日等）は使えません。");
+    notes.push("区間フィルターは始点と終点の停留所名を指定し、その順に両方を通る便だけを抽出します（逆方向は対象外。同名の停留所は名前単位で扱い、同じ便で複数回現れる場合は両端とも実績が使える最も早い組み合わせを使います）。着目点は区間内で遅れがどのくらい増えたかと区間内の所要時間で、並び替えは区間遅れ増加順（標準。終点の遅れ分−始点の遅れ分の降順）、区間所要時間順（終点通過実績−始点通過実績の降順）、始点通過時刻順（昇順）から選べます。便全体の最大遅れ・最大増加は補助情報として小さく表示します。代表実績は最大遅れと同基準（原則発車、降車専用・終点は到着。みなし終点・みなし早着含む）で、未観測・異常区間・巻き戻りの実績は使わず、その便は区間実績なしとして抽出対象に残り並び替えでは末尾になります。始点・終点のどちらかを確定すると、もう片方は直通バスがある停留所だけが候補に出て、両方を確定すると自動で適用されます。経路違い（始点→終点間の経由停留所の並びが違う便）がある場合は、表示する経路を複数選択できます（初期状態は便数が一番多い経路のみ選択。全経路に共通する停留所との違い＝異なる停留所を太字で表示し、共通部分は薄く表示します。差分は分岐直前・分岐直後・合流直前・合流直後を示して中間を省略します。二手に分かれた区間の中で更に分岐・合流する場合も、その分岐・合流の前後の停留所を示し（境目は→でつなぎます）、違いが無い中間は省略します。書くのは停車する停留所のみで、通らない停留所は書かず、直行する場合は分岐直前から合流直後へ→で直接つなぎます。区間実績が無い便も経路選択の対象です）。区間フィルター適用中は円グラフの代わりに、横軸が始点の通過実績時間の折れ線グラフを2つ（区間所要時間と区間遅れ時間＝区間内の遅れ増加、画面の横幅いっぱいに表示）表示します。太線は当該便の前後同数を取る移動平均で、窓幅は奇数のみ（6便以下は移動平均なし、39便前後で5便、360便で15便、最大21便）、細線・点は各便の生データで、表示は「両方／生データのみ／移動平均のみ」を切り替えられます。経路違いを複数選択している場合は同じグラフに経路ごとに色の異なる線を出し、移動平均の窓幅は経路ごとの便数で決まります（凡例の経路番号は経路選択肢の番号と共通）。区間実績が無い便はグラフに入れず件数だけ注記します。折れ線グラフと円グラフは「画像で共有／保存」で、対象日と適用中フィルターを埋め込んだPNG画像にできます。各停実績の記録が無い日（2026年12月13日等）は使えません。");
     notes.push("時間帯フィルターは最大増加区間の終点時刻（始発最大は始発時刻、同点はいずれかの終点）が選択時間帯（1時間刻み・複数可）に入る便のみ。定刻／実績基準を選択可。最大増加なし・基準時刻なし（追加前の実績時刻など）は対象外です。");
     notes.push("運行中フィルターは現在運行中の便のみ。系統・時間帯・運行会社と併用可。過去日・確定日は使えず、前日・過去日へ切替で自動解除されます。");
     notes.push("便タップで全停の定刻・通過時刻・遅れ・営業所・車両番号を全画面パネルで表示。通過は発車実績、降車専用・終点は到着実績（発／着併記）。最大遅れ地点は背景で強調し「最大遅れ地点へ」で移動でき、最大増加区間は赤帯と始点「→」・終点「最大増加+○分」で同点全区間を強調（始発時点は始発に表示）。異常区間・終点実績無効化・みなし終点到着・みなし早着は注記。巻き戻り実績は予測固定とみなして除外・注記（終点巻き戻りはみなし対象に戻すが、最後の観測が手前実績より早ければみなしません）。未観測は通過・遅れとも「—」（推定しません）。運行中は観測済み実績・未通過は定刻のみ（予測なし）。車両番号は観測できなければ「不明」。各停記録は2026年12月14日途中から、完全な記録は12月15日からで、それ以前は表示できません。");
