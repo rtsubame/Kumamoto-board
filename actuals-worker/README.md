@@ -100,6 +100,33 @@
   アーカイブには `ep` と詳細 flags ビット32 が残ります。新規の
   kv 行は増やさず既存行へ相乗りするため rows_read への影響は
   ありません
+- 1便ずれ修正（2026-12-19 ユーザー決定）: 同一事業者・系統
+  生コード・始発地・終着地・所要時間（各停記録がある場合は停車
+  パターンも同じ）の便群で、連続する便の始発・次停留所の実績が
+  次便定刻スロットに一致し、最後の付け替え先が未観測便（吸収
+  境界）で正常に戻る形を、元データの便紐付け誤りとみなして
+  実績を1便あとの便へ付け替えます（`detectTripShifts`）。
+  検知条件は運行間隔8〜60分（分単位）、付け替え後の始発遅れ
+  -1〜5分、次停留所実績が付け替え先定刻-2〜+6分に近接、連鎖の
+  近接（+3分以内）が過半数かつ2便以上、吸収境界が未観測である
+  こと。単発ずれは吸収境界が確定し始発・次停留所とも+3分以内の
+  場合だけ修正し、当日運行中で吸収境界が未確定の場合は3便以上の
+  連鎖だけ暫定修正（`shiftProvisional`）とします。始発実績が
+  実績異常区間で除外されている便は候補にしません。適用は
+  読み出し時（ランキング一覧・便詳細・区間フィルター）で、
+  過去確定日・当日分の双方に効きます。蓄積生データと便IDは
+  書き換えず、表示上の始発・終着定刻と最大遅れ・最大増加・
+  各停定刻・区間指標を付け替え先へ合わせるため観測便数は
+  変わりません。各停実績がある便は付け替え先定刻で最大増加を
+  再計算し、各停実績が無い日（2026-12-13等）は始発最大増加区間の
+  実績時刻で判定して最大遅れを定刻差分で直しますが、始発単独
+  最大の最大増加は次点不明のため表示しません
+  （`shiftIncUnknown`）。当日分は保持中メタの正確な定刻一覧＋
+  実績ブロブ、過去日は `detailDay` アーカイブから検知材料を作り、
+  過去日の範囲読みは直近1日分を DO メモリへ保持して再読みを
+  避けます（Pages側共有キャッシュと合わせ rows_read は
+  キャッシュミス時のみ。確定日応答の長期キャッシュに旧表示が
+  残らないよう Pages 側キャッシュキーを `ranking-v2` へ更新）
 - 遅れ（分）は表示時刻同士の差 `floor((定刻+遅れ秒)/60)-floor(定刻/60)`
 - 運休便・通過停留所は実績にせず、`start_date` が運行日と違う便は対象外。
   実績はスペース版と同方式で、毎回の観測でフィード内の過去実績を
@@ -231,9 +258,15 @@
   currentDelayMin, incFrom, incTo, incMin, incOrigin, incSchedSec,
   incSchedTime, incActualTime, incSegments, incCount, anomalies, anomaly,
   terminusInvalid, terminusPseudo, maxPseudo, incPseudo,
-  earlyPseudoStops, maxEarlyPseudo, incEarlyPseudo }` です
+  earlyPseudoStops, maxEarlyPseudo, incEarlyPseudo,
+  shiftCorrected, shiftFromOriginTime, shiftToOriginTime,
+  shiftProvisional, shiftIncUnknown }` です
   （RankingDay には anomalyExcludedCount と pseudoTerminusCount、
-  pseudoEarlyCount、pseudoEarlyTripCount も付きます。
+  pseudoEarlyCount、pseudoEarlyTripCount、shiftCorrectedCount、
+  shiftChainCount、shiftProvisionalCount も付きます。
+  shiftCorrected は1便ずれ修正を適用した便で、originTime／
+  destTime は付け替え先の定刻、shiftFromOriginTime は元データの
+  始発定刻です。便詳細・区間指標にも shiftCorrected 等が付きます。
   terminusPseudo は終点到着の擬似実績を適用したか、
   maxPseudo / incPseudo は最大遅れ・最大増加が擬似終点由来か。
   earlyPseudoStops はみなし早着を適用した停留所の seq 一覧、

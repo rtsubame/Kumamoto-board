@@ -1580,13 +1580,19 @@ function buildDetail(data, dep, rtByOp, dayStart, nowUnix, opts) {
 //     時刻を終点到着とみなして計算したか。実到着より早い側の値
 //     なので遅れを過大評価しない）、maxPseudo / incPseudo
 //     （最大遅れ・最大増加がその擬似終点由来か）、
+//     shiftCorrected / shiftFromOriginTime / shiftToOriginTime /
+//     shiftProvisional / shiftIncUnknown（1便ずれ修正。元データの
+//     便紐付け誤りとみなし、実績を次便へ付け替えた便。便IDは実績
+//     レコード側のIDを保持し、表示定刻は付け替え先のもの）、
 //     earlyPseudoStops / maxEarlyPseudo / incEarlyPseudo
 //     （みなし早着。都市間・空港リムジンの降車専用停で、公式
 //     フィードの実績が定刻に張り付いていても車両位置が定刻前に
 //     停留所より先にあったため、その位置時刻を通過時刻とみなして
 //     計算した停留所の seq 一覧と、最大遅れ・最大増加がそれ由来か。
 //     位置時刻は実際の通過より後なので早着を過小評価する安全側）}
-// RankingDay には anomalyExcludedCount（異常区間除外後に残る実績が
+// RankingDay には shiftCorrectedCount / shiftChainCount /
+// shiftProvisionalCount（1便ずれ修正の便数・連鎖数・暫定便数）と
+// anomalyExcludedCount（異常区間除外後に残る実績が
 // 無くランキング・集計の対象外となった便数。注記カウントのみ）も付く。
 // 便タップ詳細は GET /api/ranking/detail?date=YYYY-MM-DD&id=<便ID> で
 // 便単位に取得する（2026-12-14 追加）: {detail:{serviceDate,id,op,
@@ -2244,6 +2250,12 @@ function buildRankingView(day) {
       ? day.pseudoEarlyCount : 0,
     pseudoEarlyTripCount: Number.isFinite(day.pseudoEarlyTripCount)
       ? day.pseudoEarlyTripCount : 0,
+    shiftCorrectedCount: Number.isFinite(day.shiftCorrectedCount)
+      ? day.shiftCorrectedCount
+      : entries.filter((e) => e.shiftCorrected).length,
+    shiftProvisionalCount: Number.isFinite(day.shiftProvisionalCount)
+      ? day.shiftProvisionalCount
+      : entries.filter((e) => e.shiftProvisional).length,
     runningCount: entries.filter((e) => e.running).length,
     // 未観測便数（totalTrips が無ければ注記を出さない）
     unobservedCount: totalTrips === null
@@ -3500,6 +3512,12 @@ if (typeof document !== "undefined") {
     if (hasInc) {
       explain.push("赤帯＝最大増加区間（同点全区間・「→」から次停留所へ、始発時点は始発に表示）／背景＝最大遅れ地点。");
     }
+    if (d.shiftCorrected || e.shiftCorrected) {
+      const fromTime = Number.isFinite(d.shiftFromOriginTime)
+        ? d.shiftFromOriginTime : e.shiftFromOriginTime;
+      explain.push(
+        `1便ずれ修正${(d.shiftProvisional || e.shiftProvisional) ? "（暫定）" : ""}：元データでは${fmtTime(fromTime)}発の便として記録された実績ですが、始発・次停留所の実績が次便の定刻に一致し、吸収境界の便が未観測のため、便の紐付けが1便ずれているとみなして${fmtTime(e.originTime)}発の便の実績として付け替え、定刻・遅れを付け替え先で計算しています。`);
+    }
     if (stops.some((st) => st.earlyPseudo)) {
       explain.push("「みなし早着」は、公式フィードの実績が定刻に張り付いていても車両位置が定刻前に停留所より先にあったため、その位置時刻を通過時刻とみなして計算した停留所です。実際の通過はこれより前です。");
     }
@@ -3774,6 +3792,10 @@ if (typeof document !== "undefined") {
         sectionHtml = `<div class="rank-sub rank-section-main"><span>区間：${escapeHtml(rankingSectionApplied.from)}→${escapeHtml(rankingSectionApplied.to)} 区間実績なし（未観測・異常区間等のため）</span></div>`;
       }
     }
+    const shiftHtml = e.shiftCorrected
+      ? `<div class="rank-sub"><span class="rank-ref-badge">1便ずれ修正${e.shiftProvisional ? "（暫定）" : ""}</span>` +
+        `<span>元データの${escapeHtml(e.origin || "")} <span class="tnum">${fmtTime(e.shiftFromOriginTime)}</span>発の実績を次便 <span class="tnum">${fmtTime(e.originTime)}</span>発へ付け替え${e.shiftIncUnknown ? "。各停実績が無いため最大増加は表示しません" : ""}</span></div>`
+      : "";
     const detailKey = `${serviceDate || ""}|${e.id || ""}`;
     rankingEntryByKey.set(detailKey, { key: detailKey, entry: e, rank, serviceDate });
     return `<div class="rank-row rank-row-tap" data-rank-trip="${escapeHtml(detailKey)}" data-rank-trip-date="${escapeHtml(serviceDate || "")}" data-rank-trip-id="${escapeHtml(e.id || "")}" title="タップで各停留所の定刻・通過時刻・遅れを表示">` +
@@ -3788,6 +3810,7 @@ if (typeof document !== "undefined") {
         `</span>` +
       `</div>` +
       anomalyHtml +
+      shiftHtml +
       // 運行中便は現在の遅れ分数の後で改行（headLine と maxLine を別行に）。
       // 運行中でない便は従来どおり1行にまとめる
       sectionHtml +
@@ -3830,6 +3853,7 @@ if (typeof document !== "undefined") {
     notes.push("運行中便は次停と現在遅れ（直近通過実績）も表示。終点到着済みは運行中とみなさず、過去日・確定日は表示しません。");
     notes.push("便別一覧は定刻・早着便含む観測全便を最大遅れ降順（同点は始発時刻順）。実績が1度も取れなかった便は対象外。系統別・事業者別集計（平均最大遅れ・5分以上率・ワースト）も観測全便が母数です。");
     notes.push("実績異常区間は欠測で実際と異なる時刻に刻印された場合の対策で、実際の通過時刻は異常扱いしません。一括刻印の証拠（秒まで同一時刻、間隔に対してあり得ない速さなど）があり定刻合計3分以上の区間（始発と次停留所の2停だけの刻印も含む）だけを除外し、前後の実績は数えます。区間の最後の停留所は正常として数えますが、終点直前・終点まで及ぶ場合は最後まで除外します。最大増加は異常区間をまたいで判定しません。証拠に届かない形でも位置記録がその時刻に停留所近くでなかったことを示せば除外。終点到着が異常実績から約3分以内なら終点実績も除外。残る実績がある便は通常どおり含め（バッジ詳細はタップ時）、無い便は対象外で件数のみ注記。当日蓄積分は再判定・回復し、過去確定分は変更前計算のままです。");
+    notes.push("1便ずれ修正：同じ系統・始発地で連続する便の始発・次停留所の実績が次便の定刻に一致し、最後の付け替え先の便が未観測（吸収境界）で正常に戻る形は、元データで車両実績の便紐付けが1便ずれているとみなし、実績を1便あとの便へ付け替えて最大遅れ・最大増加・区間指標を計算します（2026年12月19日決定。過去日・当日分の双方に読み出し時に適用し、観測便数は変わりません）。運行間隔8〜60分、付け替え後の始発遅れ-1〜5分、次停留所実績も付け替え先定刻に近接すること等を条件とし、単発ずれは吸収境界が確定し近接が厳しい場合だけ修正します。当日運行中で吸収境界が未確定の場合は3便以上の連鎖だけ暫定修正として表示します。各停実績が無い日は最大遅れを定刻差分で直しますが、始発区間が単独最大だった最大増加は次点が不明なため表示しません。修正した便には便行と各停詳細に注記します。");
     notes.push("当日・前日のほか2026年12月13日以降は日付指定可（90日保持、古い分は削除）。確定済みは「確定」表示。フィルター並びは運行中・時間帯・運行会社・区間・系統で、異種同士はAND。系統・運行会社は複数選択（いずれかに合う便が対象）、産交・都市バスは営業所でも可。会社全体＋その営業所は会社全体が対象。営業所情報なしは営業所選択時に対象外、会社全体選択時に対象。集計はフィルターにかかわらず全便が母数です。");
     notes.push("系統フィルターのパネル内の区分ボタンで、都市間バス（ひのくに号・やまびこ号・九州横断バス・あまくさ号・たかもり号・たかちほ号・あまぽ・阿蘇山上特急・高千穂〜阿蘇線等）／空港リムジンバス（AP系統と空港直行便）／熊本市内を通る一般路線バス／熊本市を通らない一般路線バスをワンタッチで選択できます（複数選択可）。一般路線の市内・市外は停留所座標が熊本市域内にあるかで判定します。区分が記録されていない過去日の便も、事業者・系統・始発終着・時刻の照合で区分付けして対象にします（照合できない便だけ対象外）。");
     notes.push("区間フィルターは始点と終点の停留所名を指定し、その順に両方を通る便だけを抽出します（逆方向は対象外。同名の停留所は名前単位で扱い、同じ便で複数回現れる場合は両端とも実績が使える最も早い組み合わせを使います）。着目点は区間内で遅れがどのくらい増えたかと区間内の所要時間で、並び替えは区間遅れ増加順（標準。終点の遅れ分−始点の遅れ分の降順）、区間所要時間順（終点通過実績−始点通過実績の降順）、始点通過時刻順（昇順）から選べます。便全体の最大遅れ・最大増加は補助情報として小さく表示します。代表実績は最大遅れと同基準（原則発車、降車専用・終点は到着。みなし終点・みなし早着含む）で、未観測・異常区間・巻き戻りの実績は使わず、その便は区間実績なしとして抽出対象に残り並び替えでは末尾になります。始点・終点のどちらかを確定すると、もう片方は直通バスがある停留所だけが候補に出て、両方を確定すると自動で適用されます。経路違い（始点→終点間の経由停留所の並びが違う便）がある場合は、表示する経路を複数選択できます（デフォルト全選択。経路の違い＝異なる停留所を太字で表示し、共通部分は薄く表示します。区間実績が無い便も経路選択の対象です）。区間フィルター適用中は円グラフの代わりに、横軸が始点の通過実績時間の折れ線グラフを2つ（区間所要時間と区間遅れ時間＝区間内の遅れ増加、画面の横幅いっぱいに表示）表示します。太線は当該便の前後同数を取る移動平均で、窓幅は奇数のみ（6便以下は移動平均なし、39便前後で5便、360便で15便、最大21便）、細線・点は各便の生データで、表示は「両方／生データのみ／移動平均のみ」を切り替えられます（区間実績が無い便はグラフに入れず件数だけ注記）。折れ線グラフと円グラフは「画像で共有／保存」で、対象日と適用中フィルターを埋め込んだPNG画像にできます。各停実績の記録が無い日（2026年12月13日等）は使えません。");
@@ -3846,6 +3870,7 @@ if (typeof document !== "undefined") {
       if (view.anomalyExcludedCount > 0) counts += `、異常区間除外後に残る実績が無く対象外となった便が${view.anomalyExcludedCount.toLocaleString("ja-JP")}便`;
       if (view.pseudoTerminusCount > 0) counts += `、終点到着を検知できずひとつ前通過記録のある便で到着とみなした便が${view.pseudoTerminusCount.toLocaleString("ja-JP")}便`;
       if (view.pseudoEarlyCount > 0) counts += `、みなし早着を適用した降車専用停が${view.pseudoEarlyCount.toLocaleString("ja-JP")}停（${view.pseudoEarlyTripCount.toLocaleString("ja-JP")}便）`;
+      if (view.shiftCorrectedCount > 0) counts += `、1便ずれを修正した便が${view.shiftCorrectedCount.toLocaleString("ja-JP")}便${view.shiftProvisionalCount > 0 ? `（うち暫定${view.shiftProvisionalCount.toLocaleString("ja-JP")}便）` : ""}`;
       if (view.runningCount > 0) counts += `、運行中が${view.runningCount.toLocaleString("ja-JP")}便`;
       counts += "）です。";
       if (view.unobservedCount !== null) {

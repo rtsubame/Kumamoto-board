@@ -2805,7 +2805,416 @@ function rankingEntryCategory(e, catSig) {
   const cat = sig ? catSig[sig] : null;
   return RANKING_CATEGORIES.has(cat) ? cat : null;
 }
-function rankingDayToApi(state, live, catSig = null) {
+// ---------- 1便ずれ修正（2026-12-19 ユーザー決定） ----------
+// 元データで車両実績の trip_id 紐付けが1便ずれる形を、遅延
+// ランキングでは「紐付けが誤っている」とみなして修正する。過去確定
+// 日・当日蓄積分の双方へ読み出し時に適用し、蓄積済み生データは
+// 書き換えない（便IDは実績レコード側のIDを保持し、表示上の始発・
+// 終着定刻、最大遅れ、最大増加、各停定刻、区間指標を付け替え先の
+// 便へ合わせる。観測便数は変わらない）。
+//
+// 実例: 土日 2026-12-13・12-19 の熊本駅前発ひのくに号は、始発・
+// 桜町バスターミナルの実績が次便定刻スロットに一致する便が連続し、
+// 09:19発が未観測で吸収されて正常に戻った。平日 12-16・12-18 は
+// 05:59発の実績が次便06:14発スロットに一致し、06:14発が欠落する
+// 単発ずれ。物理的には1便分の出発が欠け、以降の車両は次便スロット
+// どおり走り、紐付けだけが1便ずれている。
+//
+// 検知条件（実際の遅れを誤って修正しないための安全側条件）:
+// - 同一事業者・系統生コード・始発地・終着地・所要時間（各停記録が
+//   ある場合は停車パターンも同じ）の便群を始発定刻順に並べる。
+// - 運行間隔（付け替え先との定刻差）が8〜60分で分単位に一致する。
+// - 始発実績が付け替え先の始発定刻の-1〜+5分にあり、付け替え後の
+//   始発遅れが-1〜5分に収まる。次停留所実績がある場合は、付け替え
+//   先の次停留所定刻の-2〜+6分にも一致する（渋滞で始発だけ次便時刻
+//   に偶然一致した便を拾わない）。各停実績が無い旧日は始発最大増加
+//   区間の実績時刻（分精度）だけで判定し、許容幅を-1〜+3分に絞る。
+// - 候補便が連続する連鎖として現れ、連鎖の最後の付け替え先が
+//   未観測便（吸収境界）であること。単発ずれは吸収境界が確定して
+//   いる場合だけ（確定日、または吸収便の次の便が観測できている
+//   場合）に限り、始発・次停留所とも付け替え先定刻+3分以内の
+//   厳しい近接を要求する。連鎖でも近接（+3分以内）が過半数かつ
+//   2便以上あることを要求する。
+// - 当日運行中で吸収境界がまだ確定していない場合は、3便以上の
+//   連鎖だけを暫定修正として適用する（後続便の観測で連鎖が伸びる
+//   か、吸収境界が確定するか、通常便が現れて取り消される）。
+// - 始発実績が実績異常区間（始発刻印等）で除外されている便は候補に
+//   しない。2026-12-19 の07:19発は桜町実績が自便スロットに一致し、
+//   始発だけが次停留所時刻で汚染されていたため付け替えない。
+//
+// 修正方法: 実績を1便あとの便へ付け替える。連鎖では開始スロットが
+// 未観測になり、最後の実績が未観測だった吸収便へ入る。各停実績が
+// ある便は付け替え先定刻で最大増加を再計算する。各停実績が無い日は
+// 最大遅れを定刻差分だけ差し引く（分単位の付け替えでは正確）が、
+// 始発区間が単独最大だった最大増加は次点が不明なため表示しない
+// （過小評価した値を出さない）。
+const TRIP_SHIFT_MIN_HEADWAY_SEC = 8 * 60;
+const TRIP_SHIFT_MAX_HEADWAY_SEC = 60 * 60;
+function tripShiftGroupKey(op, raw, origin, dest, durationSec) {
+  return [op || "", raw || "", origin || "", dest || "",
+    Number.isFinite(durationSec) ? durationSec : ""].join("\u001f");
+}
+function tripShiftActualOf(ctx, id, e) {
+  const map = ctx && ctx.actuals;
+  const found = map instanceof Map ? map.get(id)
+    : (map && typeof map === "object" ? map[id] : null);
+  if (found && Number.isFinite(found.originActual)) {
+    return { originActual: found.originActual,
+      secondActual: Number.isFinite(found.secondActual)
+        ? found.secondActual : null,
+      secondSched: Number.isFinite(found.secondSched)
+        ? found.secondSched : null,
+      pattern: found.pattern || "",
+      summaryOnly: false };
+  }
+  // 各停実績が無い日（2026-12-13等）は、始発最大増加区間の実績時刻
+  // だけが残っている。始発遅れが最大増加でない便は判定できない。
+  normalizeRankingEntry(e);
+  for (const seg of e.iSegs || []) {
+    if (seg[1] && Number.isFinite(seg[6])) {
+      return { originActual: seg[6], secondActual: null,
+        secondSched: null, pattern: "", summaryOnly: true };
+    }
+  }
+  if (e.iO && Number.isFinite(e.iAT)) {
+    return { originActual: e.iAT, secondActual: null,
+      secondSched: null, pattern: "", summaryOnly: true };
+  }
+  return null;
+}
+function evalTripShiftCandidate(wrap, targetOt) {
+  const e = wrap.e;
+  if (!wrap.actual || e.canc || e.md === null || e.md === undefined) {
+    return null;
+  }
+  const headway = targetOt - e.ot;
+  if (headway < TRIP_SHIFT_MIN_HEADWAY_SEC ||
+      headway > TRIP_SHIFT_MAX_HEADWAY_SEC || headway % 60 !== 0) {
+    return null;
+  }
+  const diff = wrap.actual.originActual - targetOt;
+  const maxDiff = wrap.actual.summaryOnly ? 180 : 300;
+  if (diff < -60 || diff > maxDiff) return null;
+  const originDelay = delayMinutes(targetOt, diff);
+  if (originDelay < -1 || originDelay > 5) return null;
+  let secondDiff = null;
+  if (Number.isFinite(wrap.actual.secondActual) &&
+      Number.isFinite(wrap.actual.secondSched)) {
+    secondDiff = wrap.actual.secondActual -
+      (wrap.actual.secondSched + headway);
+    if (secondDiff < -120 || secondDiff > 360) return null;
+    const secondDelay = delayMinutes(
+      wrap.actual.secondSched + headway, secondDiff);
+    if (secondDelay < -1 || secondDelay > 6) return null;
+    if (Math.abs(secondDiff - diff) > 420) return null;
+  }
+  const tight = diff <= 180 &&
+    (secondDiff === null || secondDiff <= 180);
+  return { targetOt, headway, diff, secondDiff, tight,
+    summaryOnly: wrap.actual.summaryOnly };
+}
+// 区分署名（GTFS収録全便分）から吸収境界候補の始発定刻を引く。
+// 署名は曜日種別を区別しないため、候補間隔がその日の同じ便群の
+// 運行間隔として現れている場合だけ採用する（他曜日種別のスロットに
+// 偶然一致した遅れ便を拾わない）。
+const tripShiftCatSigCache = new WeakMap();
+function tripShiftCatSigCandidates(ctx, groupKey) {
+  const sigs = ctx && ctx.catSig;
+  if (!sigs || typeof sigs !== "object") return [];
+  let byGroup = tripShiftCatSigCache.get(sigs);
+  if (!byGroup) {
+    byGroup = new Map();
+    for (const sig of Object.keys(sigs)) {
+      const parts = sig.split("\u001f");
+      if (parts.length !== 6) continue;
+      const ot = Number(parts[3]);
+      const dt = Number(parts[5]);
+      if (!Number.isFinite(ot) || !Number.isFinite(dt)) continue;
+      const key = tripShiftGroupKey(parts[0], parts[1], parts[2],
+        parts[4], dt - ot);
+      if (!byGroup.has(key)) byGroup.set(key, []);
+      byGroup.get(key).push(ot);
+    }
+    for (const list of byGroup.values()) list.sort((a, b) => a - b);
+    tripShiftCatSigCache.set(sigs, byGroup);
+  }
+  return byGroup.get(groupKey) || [];
+}
+// state の便群から1便ずれ連鎖を検知する。
+// ctx: { finalized, nowSec（運行日00:00からの秒。当日分のみ）,
+//        schedule（当日の正確な定刻一覧。メタ由来）,
+//        catSig（区分署名。過去日の吸収境界候補用）,
+//        actuals（便ID→始発・次停留所実績。各停記録由来） }
+// 戻り値: { byId: Map<便ID, 修正情報>, chains: [...], count }
+function detectTripShifts(state, ctx = {}) {
+  const result = { byId: new Map(), chains: [], count: 0 };
+  if (!state || !state.entries) return result;
+  const finalized = !!(ctx.finalized || state.finalized);
+  // 当日の正確な定刻一覧（メタ由来）を便群ごとに持つ
+  const scheduleByGroup = new Map();
+  if (Array.isArray(ctx.schedule)) {
+    for (const s of ctx.schedule) {
+      if (!s || !Number.isFinite(s.ot) || !Number.isFinite(s.dt)) continue;
+      const key = tripShiftGroupKey(s.op, s.rr ?? s.r, s.o, s.d,
+        s.dt - s.ot);
+      if (!scheduleByGroup.has(key)) scheduleByGroup.set(key, []);
+      scheduleByGroup.get(key).push(s);
+    }
+    for (const list of scheduleByGroup.values()) {
+      list.sort((a, b) => a.ot - b.ot);
+    }
+  }
+  const groups = new Map();
+  for (const [id, e] of Object.entries(state.entries)) {
+    if (!e || !Number.isFinite(e.ot) || !Number.isFinite(e.dt) ||
+        !e.o || !e.d || e.md === null || e.md === undefined || e.canc) {
+      continue;
+    }
+    const actual = tripShiftActualOf(ctx, id, e);
+    const key = tripShiftGroupKey(e.op, e.rr ?? e.r, e.o, e.d,
+      e.dt - e.ot) + "\u001f" + (actual ? actual.pattern : "");
+    if (!groups.has(key)) groups.set(key, []);
+    groups.get(key).push({ id, e, actual });
+  }
+  for (const [key, wraps] of groups) {
+    wraps.sort((a, b) => a.e.ot - b.e.ot);
+    const groupKey = key.split("\u001f").slice(0, 5).join("\u001f");
+    const schedule = scheduleByGroup.get(groupKey) || null;
+    const observedOts = new Set(wraps.map((w) => w.e.ot));
+    const intervals = new Set();
+    for (let i = 1; i < wraps.length; i++) {
+      const gap = wraps[i].e.ot - wraps[i - 1].e.ot;
+      if (gap >= TRIP_SHIFT_MIN_HEADWAY_SEC &&
+          gap <= TRIP_SHIFT_MAX_HEADWAY_SEC) intervals.add(gap);
+    }
+    let catSigOts = null;
+    const absorberCandidate = (wrap, nextObservedOt) => {
+      // 当日分はメタの正確な定刻で次のスロットを引く
+      if (schedule) {
+        const next = schedule.find((s) => s.ot > wrap.e.ot &&
+          (!wrap.actual || !wrap.actual.pattern || !s.pattern ||
+            s.pattern === wrap.actual.pattern) &&
+          (!wrap.e.of || !s.of || s.of === wrap.e.of));
+        if (next && !observedOts.has(next.ot)) {
+          const cand = evalTripShiftCandidate(wrap, next.ot);
+          if (cand) return { ...cand, targetObserved: false,
+            exactSchedule: true };
+        }
+        return null;
+      }
+      if (catSigOts === null) {
+        catSigOts = tripShiftCatSigCandidates(ctx, groupKey);
+      }
+      let best = null;
+      for (const ot of catSigOts) {
+        if (ot <= wrap.e.ot || observedOts.has(ot)) continue;
+        if (nextObservedOt !== null && ot >= nextObservedOt) continue;
+        const headway = ot - wrap.e.ot;
+        if (!intervals.has(headway) &&
+            !(nextObservedOt !== null &&
+              intervals.has(nextObservedOt - ot))) {
+          continue;
+        }
+        const cand = evalTripShiftCandidate(wrap, ot);
+        if (!cand) continue;
+        if (!best || Math.abs(cand.diff) < Math.abs(best.diff)) {
+          best = { ...cand, targetObserved: false, exactSchedule: false };
+        }
+      }
+      return best;
+    };
+    const cands = wraps.map((wrap, i) => {
+      const next = wraps[i + 1] || null;
+      if (next) {
+        const cand = evalTripShiftCandidate(wrap, next.e.ot);
+        if (cand) return { ...cand, targetObserved: true };
+      }
+      return absorberCandidate(wrap, next ? next.e.ot : null);
+    });
+    let i = 0;
+    while (i < wraps.length) {
+      if (!cands[i]) { i += 1; continue; }
+      // 連鎖の終端を探す。内部の便は次観測便へ、最後の便は
+      // 未観測の吸収便へ付け替わる形だけを連鎖とする
+      let end = i;
+      while (cands[end] && cands[end].targetObserved &&
+          end + 1 < wraps.length && cands[end + 1]) {
+        end += 1;
+      }
+      const chainCands = cands.slice(i, end + 1);
+      const last = chainCands[chainCands.length - 1];
+      const length = end - i + 1;
+      const tightCount = chainCands.filter((c) => c.tight).length;
+      const nextAfterAbsorber = wraps[end + 1] || null;
+      const absorberConfirmed = !last.targetObserved &&
+        (finalized || !!nextAfterAbsorber);
+      const provisional = !last.targetObserved && !absorberConfirmed &&
+        length >= 3 && end === wraps.length - 1;
+      let accept = false;
+      if (!last.targetObserved && (absorberConfirmed || provisional)) {
+        if (length === 1) {
+          // 単発ずれは吸収境界確定＋厳しい近接の場合だけ
+          accept = absorberConfirmed && last.tight &&
+            (!last.summaryOnly || last.diff <= 60);
+        } else {
+          accept = tightCount >= 2 &&
+            tightCount >= Math.ceil(length / 2);
+        }
+      }
+      if (accept) {
+        const chain = { ids: [], fromOriginTime: wraps[i].e.ot,
+          absorberOriginTime: last.targetOt, provisional,
+          length };
+        for (let j = i; j <= end; j++) {
+          const wrap = wraps[j];
+          const cand = cands[j];
+          result.byId.set(wrap.id, {
+            id: wrap.id,
+            offsetSec: cand.headway,
+            fromOriginTime: wrap.e.ot,
+            toOriginTime: cand.targetOt,
+            fromDestTime: wrap.e.dt,
+            toDestTime: wrap.e.dt + cand.headway,
+            chainLength: length,
+            absorberOriginTime: last.targetOt,
+            provisional,
+            summaryOnly: cand.summaryOnly,
+          });
+          chain.ids.push(wrap.id);
+        }
+        result.chains.push(chain);
+        result.count += length;
+      }
+      i = end + 1;
+    }
+  }
+  return result;
+}
+// 付け替えを蓄積 entry のコピーへ適用する。stops（各停実績）が
+// あれば付け替え先定刻で最大増加を再計算し、無ければ要約値へ
+// 定刻差分を適用する（始発単独最大の最大増加は次点不明のため
+// 表示しない）。
+function applyTripShiftToEntry(e, corr, stops = null) {
+  const offsetMin = corr.offsetSec / 60;
+  const out = { ...e,
+    iSegs: (e.iSegs || []).map((seg) => [...seg]),
+    ep: e.ep ? { ...e.ep } : e.ep,
+    pv: e.pv ? { ...e.pv } : e.pv,
+    ans: e.ans ? [...e.ans] : e.ans,
+    rb: e.rb ? [...e.rb] : e.rb };
+  normalizeRankingEntry(out);
+  out.ot += corr.offsetSec;
+  out.dt += corr.offsetSec;
+  if (Number.isFinite(out.md)) out.md -= offsetMin;
+  if (Number.isFinite(out.msc)) out.msc += corr.offsetSec;
+  if (Number.isFinite(out.cd)) out.cd -= offsetMin;
+  if (out.pv) {
+    if (Number.isFinite(out.pv.min)) out.pv.min -= offsetMin;
+    if (Number.isFinite(out.pv.sched)) out.pv.sched += corr.offsetSec;
+  }
+  let incUnknown = false;
+  if (Array.isArray(stops) && stops.length) {
+    const shiftedStops = stops.map((st) => ({
+      ...st, sched: st.sched + corr.offsetSec }));
+    const computed = detailIncFromStops(shiftedStops);
+    if (computed.incMin !== null) {
+      out.iM = computed.incMin;
+      out.iSegs = (computed.incMin > 0
+        ? computed.segments : computed.segments.slice(0, 1))
+        .map((seg) => [seg.origin ? seg.toSeq : seg.toSeq,
+          seg.origin ? 1 : 0, seg.from ?? null, seg.to ?? null,
+          seg.schedSec ?? null, seg.schedTime ?? null,
+          seg.actualTime ?? null]);
+      syncIncPrimary(out);
+    } else {
+      resetRankingInc(out);
+      incUnknown = true;
+    }
+  } else if (out.iM !== null && out.iM !== undefined) {
+    const segs = normalizeIncSegs(out);
+    const originSegs = segs.filter((seg) => seg[1]);
+    const otherSegs = segs.filter((seg) => !seg[1]);
+    for (const seg of otherSegs) {
+      if (Number.isFinite(seg[5])) seg[5] += corr.offsetSec;
+    }
+    if (otherSegs.length) {
+      // 非始発区間が最大増加のまま残る。始発区間は付け替え後の値が
+      // 同点の場合だけ残す
+      const correctedOrigin = out.iM - offsetMin;
+      out.iSegs = otherSegs;
+      if (originSegs.length && correctedOrigin === out.iM) {
+        for (const seg of originSegs) {
+          if (Number.isFinite(seg[5])) seg[5] += corr.offsetSec;
+        }
+        out.iSegs = [...originSegs, ...otherSegs];
+      }
+      syncIncPrimary(out);
+    } else if (originSegs.length) {
+      // 始発区間が単独最大だった場合、付け替え後の最大増加は
+      // 次点が要約に残っていないため不明。過小な値を出さない
+      resetRankingInc(out);
+      incUnknown = true;
+    }
+  }
+  out.shiftCorr = { ...corr, incUnknown };
+  return out;
+}
+// 付け替えを便詳細（API形式）へ適用する。各停定刻を付け替え先へ
+// 合わせ、遅れ・最大遅れ・最大増加を再計算する。
+function applyTripShiftToDetail(detail, corr) {
+  if (!detail || !corr || !Array.isArray(detail.stops)) return detail;
+  const offsetMin = corr.offsetSec / 60;
+  const stops = detail.stops.map((st) => {
+    const sched = st.sched + corr.offsetSec;
+    return { ...st, sched,
+      delayMin: st.actual === null || st.actual === undefined
+        ? null : delayMinutes(sched, st.actual - sched),
+      inc: false, incStart: false, incEnd: false, incOrigin: false,
+      max: false };
+  });
+  let maxSeq = null;
+  let maxDelayMin = null;
+  for (const st of stops) {
+    if (st.actual === null || st.actual === undefined || st.anomaly ||
+        st.rollback || (st.invalid && !st.pseudo)) continue;
+    if (maxDelayMin === null || st.delayMin > maxDelayMin) {
+      maxDelayMin = st.delayMin;
+      maxSeq = st.seq;
+    }
+  }
+  // 保存済み最大値の方が大きい場合（実績が詳細に残っていない等）は
+  // 定刻差分を引いた保存値を保つ
+  if (Number.isFinite(detail.maxDelayMin) &&
+      (maxDelayMin === null ||
+        detail.maxDelayMin - offsetMin > maxDelayMin)) {
+    maxDelayMin = detail.maxDelayMin - offsetMin;
+    maxSeq = detail.maxSeq ?? maxSeq;
+  }
+  for (const st of stops) st.max = maxSeq !== null && st.seq === maxSeq;
+  const computed = detailIncFromStops(stops);
+  markDetailIncStops(stops, computed.segments, computed.incMin);
+  return { ...detail, stops,
+    originTime: Number.isFinite(detail.originTime)
+      ? detail.originTime + corr.offsetSec : detail.originTime,
+    destTime: Number.isFinite(detail.destTime)
+      ? detail.destTime + corr.offsetSec : detail.destTime,
+    maxSeq, maxDelayMin,
+    incMin: computed.incMin,
+    incCount: detailIncHighlightSegments(
+      computed.segments, computed.incMin).length,
+    incSegments: detailIncHighlightSegments(
+      computed.segments, computed.incMin)
+      .map((seg) => ({ fromSeq: seg.fromSeq, toSeq: seg.toSeq,
+        from: seg.from ?? null, to: seg.to ?? null,
+        origin: !!seg.origin, pseudo: !!seg.pseudo,
+        earlyPseudo: !!seg.earlyPseudo })),
+    shiftCorrected: true,
+    shiftFromOriginTime: corr.fromOriginTime,
+    shiftToOriginTime: corr.toOriginTime,
+    shiftProvisional: !!corr.provisional,
+  };
+}
+function rankingDayToApi(state, live, catSig = null, shiftCtx = null) {
   if (!state) return null;
   const isLive = live !== undefined ? !!live : !state.finalized;
   const entries = [];
@@ -2816,7 +3225,20 @@ function rankingDayToApi(state, live, catSig = null) {
   let pseudoEarlyCount = 0; // みなし早着を適用した降車専用停の数
   let pseudoEarlyTripCount = 0; // みなし早着を適用した便数
   const dayStart = state.serviceDate ? dayStartUnix(state.serviceDate) : null;
-  for (const [id, e] of Object.entries(state.entries)) {
+  // 1便ずれ修正（読み出し時。過去確定日・当日分の双方へ適用）
+  const tripShifts = detectTripShifts(state, {
+    ...(shiftCtx || {}),
+    catSig: (shiftCtx && shiftCtx.catSig) || catSig,
+    finalized: !!(state.finalized ||
+      (shiftCtx && shiftCtx.finalized)),
+  });
+  for (const [id, rawEntry] of Object.entries(state.entries)) {
+    const shiftCorr = tripShifts.byId.get(id) || null;
+    const e = shiftCorr
+      ? applyTripShiftToEntry(rawEntry, shiftCorr,
+          shiftCtx && typeof shiftCtx.detailStopsFor === "function"
+            ? shiftCtx.detailStopsFor(id) : null)
+      : rawEntry;
     normalizeRankingEntry(e);
     if (e.md === null && ((e.ans && e.ans.length) || e.an)) {
       anomalyExcludedCount += 1;
@@ -2984,6 +3406,12 @@ function rankingDayToApi(state, live, catSig = null) {
             time: e.an.tm, endTime: e.an.tm, spanSec: e.an.sp,
             source: null, lastCounted: false } : null),
       terminusInvalid: !!e.tb,
+      // 1便ずれ修正（元データの便紐付け誤りを次便へ付け替えた便）
+      shiftCorrected: !!shiftCorr,
+      shiftFromOriginTime: shiftCorr ? shiftCorr.fromOriginTime : null,
+      shiftToOriginTime: shiftCorr ? shiftCorr.toOriginTime : null,
+      shiftProvisional: !!(shiftCorr && shiftCorr.provisional),
+      shiftIncUnknown: !!(e.shiftCorr && e.shiftCorr.incUnknown),
     });
   }
   entries.sort((a, b) => b.maxDelayMin - a.maxDelayMin ||
@@ -3000,6 +3428,11 @@ function rankingDayToApi(state, live, catSig = null) {
     pseudoTerminusCount,
     pseudoEarlyCount,
     pseudoEarlyTripCount,
+    shiftCorrectedCount: tripShifts.count,
+    shiftChainCount: tripShifts.chains.length,
+    shiftProvisionalCount: tripShifts.chains
+      .filter((c) => c.provisional)
+      .reduce((sum, c) => sum + c.length, 0),
     entries,
   };
 }
@@ -3785,10 +4218,15 @@ function selectRankingDays(slots, serviceDate, catSig = null) {
       rankingDateRetained(yesterday, serviceDate)) {
     prevState = slots.ranking; // 切替直後でアーカイブ前
   }
+  const shiftCtxFor = typeof slots.shiftContextFor === "function"
+    ? slots.shiftContextFor : () => null;
   return {
     today: rankingDayToApi(todayState,
-      !!work && todayState === work && !work.finalized, catSig),
-    prev: rankingDayToApi(prevState, false, catSig),
+      !!work && todayState === work && !work.finalized, catSig,
+      todayState ? shiftCtxFor(todayState,
+        !!work && todayState === work && !work.finalized) : null),
+    prev: rankingDayToApi(prevState, false, catSig,
+      prevState ? shiftCtxFor(prevState, false) : null),
   };
 }
 
@@ -4169,6 +4607,8 @@ export class ActualsStore {
     this.debugPredDeps = null; // {serviceDate, map: Map<便ID, Map<seq, unix>>}
     this.debugVehHistory = null; // {車両番号: {trip, at}}
     this.blobCache = null; // 実績ブロブ（重いティックで更新）
+    this.shiftCtxCache = null; // 1便ずれ検知用・過去日詳細の保持分（直近1日）
+    this.shiftResultCache = null; // 1便ずれ検知結果の保持分（直近1件）
     this.sql.exec(
       "CREATE TABLE IF NOT EXISTS kv (k TEXT PRIMARY KEY, v TEXT NOT NULL)");
   }
@@ -4463,7 +4903,189 @@ export class ActualsStore {
   // ブロブ＋当日メタ＋作業コピーから生成する。過去日で詳細が
   // 保存されていない場合（2026-12-14 以前等）は detail=null で
   // 理由を返す（各停実績なしの旨を表示するため）。
-  rankingDetail(dateStr, id, nowUnix) {
+  // --- 1便ずれ修正の読み出し時コンテキスト ---
+  // 当日分は保持中メタ（正確な定刻一覧）＋実績ブロブ、過去日は
+  // detailDay アーカイブ（各停実績）から検知材料を作る。過去日の
+  // detailDay 範囲読み（1日約4,100行）は確定日不変のため、直近1日分
+  // だけ DO メモリへ保持して再読みを避ける（Pages側共有キャッシュと
+  // 合わせ、rows_read はキャッシュミス時のみ）。各停実績が無い日は
+  // 要約値（始発最大増加区間の実績時刻）だけで判定する。
+  loadDetailRecords(dateStr) {
+    const namesRow = this.getJson(this.detailNamesKey(dateStr), null);
+    if (!namesRow || !Array.isArray(namesRow.names)) return null;
+    const prefix = `detailDay:${dateStr}:`;
+    const rows = this.sql.exec(
+      "SELECT k, v FROM kv WHERE k >= ? AND k < ?",
+      prefix, prefixUpperBound(prefix)).toArray();
+    const records = new Map();
+    for (const row of rows) {
+      const id = row.k.slice(prefix.length);
+      if (id === "__names") continue;
+      try {
+        const record = JSON.parse(row.v);
+        if (record && Array.isArray(record.n)) records.set(id, record);
+      } catch { /* 壊れた行は読み飛ばす */ }
+    }
+    return { names: namesRow.names, records,
+      archivedAt: namesRow.archivedAt || null };
+  }
+  shiftContextForState(state, nowUnix, catSig = null, preloaded = null) {
+    if (!state || !state.serviceDate) return null;
+    const dateStr = state.serviceDate;
+    const sd = serviceDateOf(nowUnix);
+    const dayStart = dayStartUnix(dateStr);
+    if (dateStr === sd) {
+      const meta = this.loadStoredRankingMeta(sd);
+      const blob = this.getJson("blob", null);
+      if (meta && blob && blob.serviceDate === sd && blob.trips) {
+        const schedule = [];
+        const actuals = new Map();
+        for (const [id, mt] of Object.entries(meta.trips)) {
+          if (!mt || !Array.isArray(mt.s) || !mt.s.length) continue;
+          const pattern = mt.s.map((st) => st[1]).join(",");
+          schedule.push({ id,
+            op: id.includes(":") ? id.split(":")[0] : "",
+            rr: mt.rr ?? null, r: mt.r ?? null, o: mt.o, ot: mt.ot,
+            d: mt.d, dt: mt.dt, of: mt.of ?? null, pattern });
+          const entry = state.entries ? state.entries[id] : null;
+          const bt = blob.trips[id];
+          if (!bt) continue;
+          const terminusSeq = mt.s[mt.s.length - 1][0];
+          const noPickup = new Set(Array.isArray(mt.np) ? mt.np : []);
+          const ansRanges = entry && Array.isArray(entry.ans)
+            ? entry.ans : [];
+          const rollbackSeqs = new Set(
+            entry && Array.isArray(entry.rb) ? entry.rb : []);
+          const actualOf = (st) => {
+            if (!st) return { actual: null, sched: null };
+            const seq = st[0];
+            const kind = (seq === terminusSeq || noPickup.has(seq))
+              ? "arr" : "dep";
+            const sched = kind === "arr" ? st[2] : st[3];
+            const src = kind === "arr" ? bt.arrivals : bt.actuals;
+            const t = src ? src[String(seq)] : undefined;
+            const usable = Number.isFinite(t) &&
+              t >= dayStart - 3600 && t <= dayStart + 28 * 3600 &&
+              !inAnomalyExclusion(seq, ansRanges, terminusSeq) &&
+              !rollbackSeqs.has(seq);
+            return { actual: usable ? t - dayStart : null, sched };
+          };
+          const origin = actualOf(mt.s[0]);
+          const second = actualOf(mt.s[1]);
+          if (origin.actual !== null) {
+            actuals.set(id, { originActual: origin.actual,
+              secondActual: second.actual, secondSched: second.sched,
+              pattern });
+          }
+        }
+        return { finalized: !!state.finalized,
+          nowSec: nowUnix - dayStart, schedule, actuals, catSig,
+          detailStopsFor: (id) => {
+            const mt = meta.trips[id];
+            const rawEntry = state.entries ? state.entries[id] : null;
+            if (!mt || !rawEntry) return null;
+            const entry = JSON.parse(JSON.stringify(rawEntry));
+            repairRankingEarlyPseudo(
+              { serviceDate: sd, entries: { [id]: entry } },
+              meta, blob, nowUnix);
+            const core = rankingDetailCore(meta, mt,
+              blob.trips[id] || null, entry, !!state.finalized,
+              dayStart);
+            return core ? core.stops : null;
+          } };
+      }
+      return { finalized: !!state.finalized,
+        nowSec: nowUnix - dayStart, catSig };
+    }
+    if (!preloaded && this.shiftCtxCache &&
+        this.shiftCtxCache.dateStr === dateStr &&
+        this.shiftCtxCache.finalizedAt === (state.finalizedAt || null)) {
+      const namesRow = this.getJson(this.detailNamesKey(dateStr), null);
+      if (namesRow &&
+          (namesRow.archivedAt || null) ===
+            this.shiftCtxCache.archivedAt) {
+        return this.shiftCtxCache.ctx;
+      }
+    }
+    const detail = preloaded || this.loadDetailRecords(dateStr);
+    if (!detail || !detail.records.size) {
+      return { finalized: true, catSig };
+    }
+    const cacheKey = [dateStr, state.finalizedAt || "",
+      detail.archivedAt || "", detail.records.size].join("|");
+    const actuals = new Map();
+    for (const [id, record] of detail.records) {
+      const actualOf = (i) => {
+        if (!Array.isArray(record.s) || !Array.isArray(record.y) ||
+            record.y[i] === null || record.y[i] === undefined ||
+            !Number.isFinite(record.s[i])) {
+          return { actual: null, sched: null };
+        }
+        const flags = (record.f && record.f[i]) || 0;
+        // 異常区間・終点無効化・巻き戻りの実績は判定に使わない
+        if (flags & 1 || flags & 2 || flags & 8) {
+          return { actual: null, sched: record.s[i] };
+        }
+        return { actual: record.s[i] + record.y[i],
+          sched: record.s[i] };
+      };
+      const origin = actualOf(0);
+      const second = actualOf(1);
+      if (origin.actual !== null) {
+        actuals.set(id, { originActual: origin.actual,
+          secondActual: second.actual, secondSched: second.sched,
+          pattern: record.n.join(",") });
+      }
+    }
+    const ctx = { finalized: true, actuals, catSig,
+      detailStopsFor: (id) => {
+        const record = detail.records.get(id);
+        if (!record) return null;
+        const api = rankingDetailRecordToApi(
+          dateStr, id, record, detail.names);
+        return api ? api.stops : null;
+      } };
+    if (!preloaded) {
+      this.shiftCtxCache = { key: cacheKey, ctx, dateStr,
+        finalizedAt: state.finalizedAt || null,
+        archivedAt: detail.archivedAt || null };
+    }
+    return ctx;
+  }
+  // 指定日の1便ずれ修正情報（便ID→修正情報）を返す。
+  tripShiftsForDate(dateStr, nowUnix, catSig = null, preloaded = null) {
+    const work = this.getJsonChunked("ranking", null);
+    const state = work && work.serviceDate === dateStr
+      ? work : this.loadArchive(dateStr);
+    if (!state) return { byId: new Map(), chains: [], count: 0 };
+    const cacheKey = [dateStr, state.updatedAt || "",
+      state.finalizedAt || "", state.finalized ? 1 : 0,
+      preloaded ? `${preloaded.archivedAt || ""}:${preloaded.records.size}`
+        : ""].join("|");
+    if (this.shiftResultCache &&
+        this.shiftResultCache.key === cacheKey) {
+      return this.shiftResultCache.result;
+    }
+    const ctx = this.shiftContextForState(
+      state, nowUnix, catSig, preloaded);
+    const result = detectTripShifts(state, {
+      ...(ctx || {}), catSig,
+      finalized: !!(state.finalized || (ctx && ctx.finalized)) });
+    this.shiftResultCache = { key: cacheKey, result };
+    return result;
+  }
+  // 便タップ詳細（1便ずれ修正を適用して返す）。
+  rankingDetail(dateStr, id, nowUnix, catSig = null) {
+    const result = this.rankingDetailInner(dateStr, id, nowUnix);
+    if (result && result.detail) {
+      const corr = this.tripShiftsForDate(dateStr, nowUnix, catSig)
+        .byId.get(id);
+      if (corr) result.detail = applyTripShiftToDetail(
+        result.detail, corr);
+    }
+    return result;
+  }
+  rankingDetailInner(dateStr, id, nowUnix) {
     const sd = serviceDateOf(nowUnix);
     if (!/^\d{4}-\d{2}-\d{2}$/.test(dateStr || "") ||
         !rankingDateRetained(dateStr, sd) || !id) {
@@ -4589,7 +5211,7 @@ export class ActualsStore {
   // 始点→終点の順に両方を通る便だけを含む（区間実績が取れない便は
   // 指標が null のまま含まれる）。routes は経路違いの選択肢
   // （経由停留所の並びで区別）で、各便の指標には routeId が付く。
-  rankingSection(dateStr, fromName, toName, nowUnix) {
+  rankingSection(dateStr, fromName, toName, nowUnix, catSig = null) {
     const sd = serviceDateOf(nowUnix);
     if (!/^\d{4}-\d{2}-\d{2}$/.test(dateStr || "") ||
         !rankingDateRetained(dateStr, sd) ||
@@ -4610,6 +5232,10 @@ export class ActualsStore {
           ? (work.updatedAt || nowUnix) : nowUnix;
         const fromIdx = meta.names.indexOf(fromName);
         const toIdx = meta.names.indexOf(toName);
+        // 1便ずれ修正: 区間指標も付け替え先定刻で計算する
+        const tripShifts = work && work.serviceDate === sd
+          ? this.tripShiftsForDate(sd, nowUnix, catSig)
+          : { byId: new Map() };
         if (fromIdx >= 0 && toIdx >= 0) {
           const dayStart = dayStartUnix(sd);
           for (const [id, mt] of Object.entries(meta.trips)) {
@@ -4631,7 +5257,17 @@ export class ActualsStore {
               blob.trips ? blob.trips[id] || null : null,
               entry, finalized, dayStart);
             if (!core) continue;
-            const metric = rankingSectionMetric(core.stops, fromName, toName);
+            const shiftCorr = tripShifts.byId.get(id) || null;
+            const stops = shiftCorr
+              ? core.stops.map((st) => ({
+                  ...st, sched: st.sched + shiftCorr.offsetSec }))
+              : core.stops;
+            const metric = rankingSectionMetric(stops, fromName, toName);
+            if (metric && shiftCorr) {
+              metric.shiftCorrected = true;
+              metric.shiftFromOriginTime = shiftCorr.fromOriginTime;
+              metric.shiftProvisional = !!shiftCorr.provisional;
+            }
             if (metric) {
               items.push({ id, metric,
                 op: id.includes(":") ? id.split(":")[0] : "",
@@ -4657,16 +5293,12 @@ export class ActualsStore {
     if (fromIdx >= 0 && toIdx >= 0) {
       // detailDay を日付範囲で読む（索引範囲検索。全表走査ではない。
       // 同じ区間の再計算は Pages 側共有キャッシュで抑える）
-      const prefix = `detailDay:${dateStr}:`;
-      const rows = this.sql.exec(
-        "SELECT k, v FROM kv WHERE k >= ? AND k < ?",
-        prefix, prefixUpperBound(prefix)).toArray();
-      for (const row of rows) {
-        const id = row.k.slice(prefix.length);
-        if (id === "__names") continue;
-        let record = null;
-        try { record = JSON.parse(row.v); } catch { continue; }
-        if (!record || !Array.isArray(record.n)) continue;
+      const detail = this.loadDetailRecords(dateStr);
+      const records = detail ? detail.records : new Map();
+      // 1便ずれ修正: 区間指標も付け替え先定刻で計算する
+      const tripShifts = this.tripShiftsForDate(
+        dateStr, nowUnix, catSig, detail);
+      for (const [id, record] of records) {
         let seenFrom = false, candidate = false;
         for (const nIdx of record.n) {
           if (nIdx === fromIdx) seenFrom = true;
@@ -4675,7 +5307,17 @@ export class ActualsStore {
         if (!candidate) continue;
         const detail = rankingDetailRecordToApi(dateStr, id, record, names);
         if (!detail) continue;
-        const metric = rankingSectionMetric(detail.stops, fromName, toName);
+        const shiftCorr = tripShifts.byId.get(id) || null;
+        const stops = shiftCorr
+          ? detail.stops.map((st) => ({
+              ...st, sched: st.sched + shiftCorr.offsetSec }))
+          : detail.stops;
+        const metric = rankingSectionMetric(stops, fromName, toName);
+        if (metric && shiftCorr) {
+          metric.shiftCorrected = true;
+          metric.shiftFromOriginTime = shiftCorr.fromOriginTime;
+          metric.shiftProvisional = !!shiftCorr.provisional;
+        }
         if (metric) {
           items.push({ id, metric, op: detail.op || "",
             routeLabel: detail.route || null });
@@ -5046,7 +5688,8 @@ export class ActualsStore {
       const sd = serviceDateOf(nowUnix);
       this.purgeAndMigrateRanking(nowUnix, sd);
       const result = this.rankingDetail(
-        url.searchParams.get("date"), url.searchParams.get("id"), nowUnix);
+        url.searchParams.get("date"), url.searchParams.get("id"), nowUnix,
+        await this.catSigForRead());
       await this.ensureAlarm(nowUnix);
       return new Response(JSON.stringify(
         result.detail ? { detail: result.detail }
@@ -5062,7 +5705,8 @@ export class ActualsStore {
       this.purgeAndMigrateRanking(nowUnix, sd);
       const result = url.pathname === "/ranking/section"
         ? this.rankingSection(url.searchParams.get("date"),
-            url.searchParams.get("from"), url.searchParams.get("to"), nowUnix)
+            url.searchParams.get("from"), url.searchParams.get("to"), nowUnix,
+            await this.catSigForRead())
         : this.rankingStops(url.searchParams.get("date"), nowUnix,
             url.searchParams.get("from")
               ? { side: "from", name: url.searchParams.get("from") }
@@ -5098,17 +5742,23 @@ export class ActualsStore {
           if (!dayState && work && work.serviceDate === dateParam) dayState = work;
         }
         await this.ensureAlarm(nowUnix);
+        const catSig = await this.catSigForRead();
         return new Response(JSON.stringify({
           day: rankingDayToApi(dayState,
             dateParam === sd && !!work && dayState === work && !work.finalized,
-            await this.catSigForRead()),
+            catSig,
+            dayState ? this.shiftContextForState(
+              dayState, nowUnix, catSig) : null),
           feedHealth: this.loadState().feedHealth || null,
         }), { headers: { "Content-Type": "application/json" } });
       }
+      const catSig = await this.catSigForRead();
       const days = selectRankingDays({
         ranking: work,
         archiveOf: (d) => this.loadArchive(d),
-      }, sd, await this.catSigForRead());
+        shiftContextFor: (state) =>
+          this.shiftContextForState(state, nowUnix, catSig),
+      }, sd, catSig);
       await this.ensureAlarm(nowUnix);
       days.feedHealth = this.loadState().feedHealth || null;
       days.earliestDate = RANKING_EARLIEST_DATE;
@@ -5378,6 +6028,7 @@ export const __test = {
   decodePosTrack, haversineM, mergeIncCandidates, normalizeIncSegs,
   anomalyExclusionEnd, inAnomalyExclusion, anomalyLastCounted,
   rankingDetailRecordToApi, detailIncFromStops, rankingSectionMetric,
+  detectTripShifts, applyTripShiftToEntry, applyTripShiftToDetail,
   rankingSectionReachable, rankingSectionRoutes, rankingSectionRouteId,
   rankingSectionRouteLabel,
   buildDebugDataIndex, updateDebugPredDeps, updateDebugVehHistory,

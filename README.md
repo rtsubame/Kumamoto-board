@@ -270,9 +270,12 @@ pages deploy が同梱しなかったため、この方式に切り替え済み�
   incOrigin, incSchedSec, incSchedTime, incActualTime,
   incSegments, incCount, anomalies,
   anomaly, terminusInvalid, terminusPseudo, maxPseudo, incPseudo,
-  earlyPseudoStops, maxEarlyPseudo, incEarlyPseudo}、
+  earlyPseudoStops, maxEarlyPseudo, incEarlyPseudo,
+  shiftCorrected, shiftFromOriginTime, shiftToOriginTime,
+  shiftProvisional, shiftIncUnknown}、
   RankingDay には anomalyExcludedCount と pseudoTerminusCount、
-  pseudoEarlyCount、pseudoEarlyTripCount も付く）。時刻は
+  pseudoEarlyCount、pseudoEarlyTripCount、shiftCorrectedCount、
+  shiftChainCount、shiftProvisionalCount も付く）。時刻は
   運行日開始からの秒。feedHealth.stale が非空ならフィード鮮度異常
   として画面に注意表示する）。実績は毎回の観測で再評価して最大だけを
   単調更新し（スペース版と同方式）、運行中判定は終点到着の直接観測・
@@ -345,6 +348,27 @@ pages deploy が同梱しなかったため、この方式に切り替え済み�
   アーカイブには entry の ep と詳細フラグ（ビット32）が残る）。
   便行にはみなし早着由来の最大増加・最大遅れに注記し、説明書きに
   停数・便数を出す）。
+  1便ずれ修正（2026-12-19 ユーザー決定）: 同一事業者・系統・
+  始発地・終着地・所要時間の便群で、連続する便の始発・次停留所の
+  実績が次便定刻スロットに一致し、最後の付け替え先が未観測便
+  （吸収境界）で正常に戻る形は、元データで車両実績の便紐付けが
+  1便ずれているとみなし、実績を1便あとの便へ付け替えて最大遅れ・
+  最大増加・各停詳細・区間フィルター・集計・円グラフへ反映する
+  （実例: 土日 2026-12-13・12-19 熊本駅前発ひのくに号の朝の連鎖と
+  09:19発未観測での吸収、平日 12-16・12-18 の05:59発単発ずれ＋
+  06:14発欠落）。検知は運行間隔8〜60分、付け替え後の始発遅れ
+  -1〜5分、次停留所実績も付け替え先定刻-2〜+6分に近接、連鎖の
+  吸収境界が未観測であることを条件とし、単発ずれは吸収境界確定＋
+  始発・次停留所とも+3分以内の厳しい近接の場合だけ修正する
+  （実際の遅れを誤って修正しないため）。当日運行中で吸収境界が
+  未確定の場合は3便以上の連鎖だけ暫定修正として表示する。
+  読み出し時適用で過去確定日・当日分の双方に効き、蓄積生データと
+  便IDは書き換えず表示定刻を付け替え先へ合わせるため観測便数は
+  変わらない。各停実績が無い日（2026-12-13等）は始発最大増加区間の
+  実績時刻で判定し、最大遅れを定刻差分で直すが、始発単独最大の
+  最大増加は次点不明のため表示しない。始発刻印で始発実績が異常
+  区間除外されている便（2026-12-19 07:19発）は付け替えない。
+  修正便には便行・各停詳細に注記し、説明書きに件数を出す）。
   当日分の蓄積済み便は各停実績ブロブと座標記録から観測ごとに
   再判定して修復し、過去日の確定分は変更前の計算のまま）。便をタップすると、スペース版と同じモーダル（モバイルでも全画面にせずポップアップ、フォントはスペース版より小さめ）で順位・事業者・
   系統・始発→終点・日付・営業所・車両番号・最大遅れと、その便の
