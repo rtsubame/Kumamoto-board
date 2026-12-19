@@ -2111,6 +2111,7 @@ function rankingSectionChartPoints(entries, metrics) {
     }
     points.push({
       id: e.id,
+      routeId: m.routeId || null,
       fromActual: m.fromActual,
       travelMin: m.travelSec / 60,
       sectionDelayMin: m.sectionDelayMin,
@@ -2157,6 +2158,66 @@ function rankingSectionChartTrend(points, key) {
     for (let j = from; j < to; j++) sum += pts[j][key];
     return { t: p.fromActual, value: sum / (to - from), count: to - from };
   });
+}
+// 経路違いを含む場合の色分け（2026-12-19 ユーザー要望）: 選択中の
+// 経路が複数あるときは、同じグラフに経路ごとに色の異なる線を重ねる。
+// 色は経路番号（便数の多い順の並び。経路選択肢の「経路○」と共通）
+// で決めるため、選択を変えても同じ経路は同じ色になる。移動平均の
+// 窓幅は経路ごとの便数で決める（経路ごとに便数が大きく違うため）。
+const RANKING_SECTION_ROUTE_COLORS = [
+  "#4e79a7", "#e15759", "#59a14f", "#f28e2b", "#b07aa1",
+  "#76b7b2", "#9c755f", "#ff9da7", "#edc948", "#8a8a8a",
+];
+// points を経路ごとにまとめる。routeInfos は選択中経路の
+// {id, number, diffText}（便数の多い順）。実績のある経路だけ返し、
+// routeInfos に無い経路の点は末尾に番号順で付ける。
+function rankingSectionChartSeries(points, routeInfos) {
+  const byRoute = new Map();
+  for (const pt of points || []) {
+    const key = pt.routeId || "";
+    if (!byRoute.has(key)) byRoute.set(key, []);
+    byRoute.get(key).push(pt);
+  }
+  const series = [];
+  const used = new Set();
+  for (const info of routeInfos || []) {
+    if (!info || !info.id || used.has(info.id)) continue;
+    const pts = byRoute.get(info.id);
+    if (!pts || !pts.length) continue;
+    used.add(info.id);
+    const number = Number.isFinite(info.number) && info.number >= 1
+      ? info.number : series.length + 1;
+    series.push({
+      routeId: info.id, number,
+      diffText: info.diffText || "",
+      color: RANKING_SECTION_ROUTE_COLORS[
+        (number - 1) % RANKING_SECTION_ROUTE_COLORS.length],
+      points: pts,
+      trendWindow: rankingSectionChartTrendWindow(pts.length),
+    });
+  }
+  for (const [routeId, pts] of byRoute) {
+    if (!routeId || used.has(routeId) || !pts.length) continue;
+    const number = series.length + 1;
+    series.push({
+      routeId, number, diffText: "",
+      color: RANKING_SECTION_ROUTE_COLORS[
+        (number - 1) % RANKING_SECTION_ROUTE_COLORS.length],
+      points: pts,
+      trendWindow: rankingSectionChartTrendWindow(pts.length),
+    });
+  }
+  return series;
+}
+// 凡例用の短い経路名。差分表示から始点・終点の定型部分を除き、
+// 長い場合は切り詰める（全経由は経路選択肢の title で確認可）。
+function rankingSectionChartRouteShortLabel(diffText) {
+  let label = String(diffText || "")
+    .replace(/^始点→/, "")
+    .replace(/→終点経由（途中\d+停）$/, "")
+    .replace(/経由（途中\d+停）$/, "");
+  if (label.length > 20) label = label.slice(0, 19) + "…";
+  return label;
 }
 // グラフ軸の目盛り（きりのよい刻み）。min/max を含む範囲を
 // 4〜6目盛り程度に刻む。戻り値は {lo, hi, ticks}。
@@ -2449,6 +2510,8 @@ if (typeof module !== "undefined" && module.exports) {
     sortRankingSectionEntries, rankingSectionMetricOf,
     rankingSectionChartPoints, rankingSectionChartTrend,
     rankingSectionChartTrendWindow, rankingChartAxis,
+    rankingSectionChartSeries, rankingSectionChartRouteShortLabel,
+    RANKING_SECTION_ROUTE_COLORS,
     filterRankingSectionRoutes, rankingSectionRouteDiffs,
     rankingSectionMostFrequentRouteId,
     rankingSectionEffectiveRouteExcluded,
@@ -4066,7 +4129,7 @@ if (typeof document !== "undefined") {
     notes.push("1便ずれ修正：同じ系統・始発地で連続する便の始発・次停留所の実績が次便の定刻に一致し、最後の付け替え先の便が未観測（吸収境界）で正常に戻る形は、元データで車両実績の便紐付けが1便ずれているとみなし、実績を1便あとの便へ付け替えて最大遅れ・最大増加・区間指標を計算します（2026年12月19日決定。過去日・当日分の双方に読み出し時に適用し、観測便数は変わりません）。運行間隔8〜60分、付け替え後の始発遅れ-1〜5分、次停留所実績も付け替え先定刻に近接すること等を条件とし、単発ずれは吸収境界が確定し近接が厳しい場合だけ修正します。当日運行中で吸収境界が未確定の場合は3便以上の連鎖だけ暫定修正として表示します。各停実績が無い日は最大遅れを定刻差分で直しますが、始発区間が単独最大だった最大増加は次点が不明なため表示しません。修正した便には便行と各停詳細に注記します。");
     notes.push("当日・前日のほか2026年12月13日以降は日付指定可（90日保持、古い分は削除）。確定済みは「確定」表示。フィルター並びは運行中・時間帯・運行会社・区間・系統で、異種同士はAND。系統・運行会社は複数選択（いずれかに合う便が対象）、産交・都市バスは営業所でも可。会社全体＋その営業所は会社全体が対象。営業所情報なしは営業所選択時に対象外、会社全体選択時に対象。集計はフィルターにかかわらず全便が母数です。");
     notes.push("系統フィルターのパネル内の区分ボタンで、都市間バス（ひのくに号・やまびこ号・九州横断バス・あまくさ号・たかもり号・たかちほ号・あまぽ・阿蘇山上特急・高千穂〜阿蘇線等）／空港リムジンバス（AP系統と空港直行便）／熊本市内を通る一般路線バス／熊本市を通らない一般路線バスをワンタッチで選択できます（複数選択可）。一般路線の市内・市外は停留所座標が熊本市域内にあるかで判定します。区分が記録されていない過去日の便も、事業者・系統・始発終着・時刻の照合で区分付けして対象にします（照合できない便だけ対象外）。");
-    notes.push("区間フィルターは始点と終点の停留所名を指定し、その順に両方を通る便だけを抽出します（逆方向は対象外。同名の停留所は名前単位で扱い、同じ便で複数回現れる場合は両端とも実績が使える最も早い組み合わせを使います）。着目点は区間内で遅れがどのくらい増えたかと区間内の所要時間で、並び替えは区間遅れ増加順（標準。終点の遅れ分−始点の遅れ分の降順）、区間所要時間順（終点通過実績−始点通過実績の降順）、始点通過時刻順（昇順）から選べます。便全体の最大遅れ・最大増加は補助情報として小さく表示します。代表実績は最大遅れと同基準（原則発車、降車専用・終点は到着。みなし終点・みなし早着含む）で、未観測・異常区間・巻き戻りの実績は使わず、その便は区間実績なしとして抽出対象に残り並び替えでは末尾になります。始点・終点のどちらかを確定すると、もう片方は直通バスがある停留所だけが候補に出て、両方を確定すると自動で適用されます。経路違い（始点→終点間の経由停留所の並びが違う便）がある場合は、表示する経路を複数選択できます（初期状態は便数が一番多い経路のみ選択。全経路に共通する停留所との違い＝異なる停留所を太字で表示し、共通部分は薄く表示します。長い差分は頭・末尾と停数だけを示して省略し、頭・末尾が同じで省略部分の中だけが違う経路同士は代表的な異なる停留所も示します。区間実績が無い便も経路選択の対象です）。区間フィルター適用中は円グラフの代わりに、横軸が始点の通過実績時間の折れ線グラフを2つ（区間所要時間と区間遅れ時間＝区間内の遅れ増加、画面の横幅いっぱいに表示）表示します。太線は当該便の前後同数を取る移動平均で、窓幅は奇数のみ（6便以下は移動平均なし、39便前後で5便、360便で15便、最大21便）、細線・点は各便の生データで、表示は「両方／生データのみ／移動平均のみ」を切り替えられます（区間実績が無い便はグラフに入れず件数だけ注記）。折れ線グラフと円グラフは「画像で共有／保存」で、対象日と適用中フィルターを埋め込んだPNG画像にできます。各停実績の記録が無い日（2026年12月13日等）は使えません。");
+    notes.push("区間フィルターは始点と終点の停留所名を指定し、その順に両方を通る便だけを抽出します（逆方向は対象外。同名の停留所は名前単位で扱い、同じ便で複数回現れる場合は両端とも実績が使える最も早い組み合わせを使います）。着目点は区間内で遅れがどのくらい増えたかと区間内の所要時間で、並び替えは区間遅れ増加順（標準。終点の遅れ分−始点の遅れ分の降順）、区間所要時間順（終点通過実績−始点通過実績の降順）、始点通過時刻順（昇順）から選べます。便全体の最大遅れ・最大増加は補助情報として小さく表示します。代表実績は最大遅れと同基準（原則発車、降車専用・終点は到着。みなし終点・みなし早着含む）で、未観測・異常区間・巻き戻りの実績は使わず、その便は区間実績なしとして抽出対象に残り並び替えでは末尾になります。始点・終点のどちらかを確定すると、もう片方は直通バスがある停留所だけが候補に出て、両方を確定すると自動で適用されます。経路違い（始点→終点間の経由停留所の並びが違う便）がある場合は、表示する経路を複数選択できます（初期状態は便数が一番多い経路のみ選択。全経路に共通する停留所との違い＝異なる停留所を太字で表示し、共通部分は薄く表示します。長い差分は頭・末尾と停数だけを示して省略し、頭・末尾が同じで省略部分の中だけが違う経路同士は代表的な異なる停留所も示します。区間実績が無い便も経路選択の対象です）。区間フィルター適用中は円グラフの代わりに、横軸が始点の通過実績時間の折れ線グラフを2つ（区間所要時間と区間遅れ時間＝区間内の遅れ増加、画面の横幅いっぱいに表示）表示します。太線は当該便の前後同数を取る移動平均で、窓幅は奇数のみ（6便以下は移動平均なし、39便前後で5便、360便で15便、最大21便）、細線・点は各便の生データで、表示は「両方／生データのみ／移動平均のみ」を切り替えられます。経路違いを複数選択している場合は同じグラフに経路ごとに色の異なる線を出し、移動平均の窓幅は経路ごとの便数で決まります（凡例の経路番号は経路選択肢の番号と共通）。区間実績が無い便はグラフに入れず件数だけ注記します。折れ線グラフと円グラフは「画像で共有／保存」で、対象日と適用中フィルターを埋め込んだPNG画像にできます。各停実績の記録が無い日（2026年12月13日等）は使えません。");
     notes.push("時間帯フィルターは最大増加区間の終点時刻（始発最大は始発時刻、同点はいずれかの終点）が選択時間帯（1時間刻み・複数可）に入る便のみ。定刻／実績基準を選択可。最大増加なし・基準時刻なし（追加前の実績時刻など）は対象外です。");
     notes.push("運行中フィルターは現在運行中の便のみ。系統・時間帯・運行会社と併用可。過去日・確定日は使えず、前日・過去日へ切替で自動解除されます。");
     notes.push("便タップで全停の定刻・通過時刻・遅れ・営業所・車両番号を全画面パネルで表示。通過は発車実績、降車専用・終点は到着実績（発／着併記）。最大遅れ地点は背景で強調し「最大遅れ地点へ」で移動でき、最大増加区間は赤帯と始点「→」・終点「最大増加+○分」で同点全区間を強調（始発時点は始発に表示）。異常区間・終点実績無効化・みなし終点到着・みなし早着は注記。巻き戻り実績は予測固定とみなして除外・注記（終点巻き戻りはみなし対象に戻すが、最後の観測が手前実績より早ければみなしません）。未観測は通過・遅れとも「—」（推定しません）。運行中は観測済み実績・未通過は定刻のみ（予測なし）。車両番号は観測できなければ「不明」。各停記録は2026年12月14日途中から、完全な記録は12月15日からで、それ以前は表示できません。");
@@ -4238,7 +4301,7 @@ if (typeof document !== "undefined") {
       const ca = counts.get(a.id), cb = counts.get(b.id);
       return ((cb && cb.count) || 0) - ((ca && ca.count) || 0);
     });
-    const rows = orderedRoutes.map((r) => {
+    const rows = orderedRoutes.map((r, routeIndex) => {
       const selected = !state.excluded.has(r.id);
       const c = counts.get(r.id) || { count: r.count || 0,
         measured: r.measuredCount || 0 };
@@ -4260,7 +4323,7 @@ if (typeof document !== "undefined") {
         .map((part) => `<span class="rank-section-route-${part.kind}">${escapeHtml(part.text)}</span>`)
         .join("");
       return `<button class="rank-filter-option rank-section-route-option${selected ? " active" : ""}" data-rank-section-route="${escapeHtml(r.id)}" type="button" aria-pressed="${selected}" title="${escapeHtml(viaTitle)}">` +
-        `<span class="rank-section-route-main">${selected ? "☑" : "☐"} ${diffHtml}</span>` +
+        `<span class="rank-section-route-main">${selected ? "☑" : "☐"} 経路${routeIndex + 1}：${diffHtml}</span>` +
         `<span class="tnum rank-section-route-count">${c.count.toLocaleString("ja-JP")}便（区間実績あり${c.measured.toLocaleString("ja-JP")}便）</span>` +
         (sub ? `<span class="rank-section-route-sub">${escapeHtml(sub)}</span>` : "") +
         `</button>`;
@@ -4365,21 +4428,33 @@ if (typeof document !== "undefined") {
   // 縦2軸ではなく、区間所要時間と区間遅れ時間（区間内の遅れ増加）を
   // 別々の折れ線グラフで表示する。横軸はどちらも始点の通過実績時間。
   // 区間実績が無い便は点を打たず件数だけ注記する。定刻所要が全便
-  // 同じ場合は所要時間グラフに破線で示す。
-  function rankingSectionChartHtml(view, population, metrics) {
+  // 同じ場合は所要時間グラフに破線で示す。選択中の経路が複数あり
+  // 実績のある経路が2つ以上ある場合は、同じグラフに経路ごとに色の
+  // 異なる複数の線を出す（太線＝経路ごとの移動平均で窓幅は経路ごとの
+  // 便数で決め、細線・点＝経路色の生データ。凡例の経路番号は
+  // 経路選択肢の番号と共通）。経路が1つの場合は従来表示のまま。
+  function rankingSectionChartHtml(view, population, metrics, routeInfos) {
     const { points, noActualCount } =
       rankingSectionChartPoints(population, metrics);
     const mode = rankingSectionChartMode;
+    const series = rankingSectionChartSeries(points, routeInfos);
+    const multi = series.length >= 2;
     const trendWindow = rankingSectionChartTrendWindow(points.length);
     const trendLabel = trendWindow <= 1
       ? "移動平均なし" : `${trendWindow}便移動平均`;
-    const modeNote = mode === "raw"
-      ? "各便の生データを表示しています。"
-      : trendWindow <= 1
-        ? "便数が少ないため移動平均は掛けず、太線も各便の生データです。"
+    const modeNote = multi
+      ? (mode === "raw"
+        ? "経路ごとに色分けして各便の生データを表示しています。"
         : mode === "trend"
-          ? `${trendWindow}便の移動平均（太線）だけを表示しています。`
-          : `太線は${trendWindow}便の移動平均、細線・点は各便の生データです。`;
+          ? "経路ごとに色分けした移動平均（太線、窓幅は経路ごとの便数で決定）だけを表示しています。"
+          : "経路ごとに色分けし、太線は経路ごとの移動平均（窓幅は経路ごとの便数で決定）、細線・点は各便の生データです。")
+      : mode === "raw"
+        ? "各便の生データを表示しています。"
+        : trendWindow <= 1
+          ? "便数が少ないため移動平均は掛けず、太線も各便の生データです。"
+          : mode === "trend"
+            ? `${trendWindow}便の移動平均（太線）だけを表示しています。`
+            : `太線は${trendWindow}便の移動平均、細線・点は各便の生データです。`;
     const head = `<div class="rank-pie" id="rank-distribution">` +
       `<h3>区間所要時間・区間遅れ時間の推移</h3>` +
       `<div class="rank-count">${escapeHtml(rankingSectionApplied.from)}→${escapeHtml(rankingSectionApplied.to)}。横軸はどちらも始点の通過実績時間で、上が区間所要時間（分）、下が区間遅れ時間（区間内で増えた遅れ・分）の折れ線グラフです。${modeNote}母数 ${population.length.toLocaleString("ja-JP")}便（フィルター後の便）` +
@@ -4398,7 +4473,11 @@ if (typeof document !== "undefined") {
         `（${rankingSectionApplied.from}→${rankingSectionApplied.to}）`,
       serviceDate: view.serviceDate,
       lines: rankingChartMetaLines(view, population.length,
-        (mode === "raw" ? "各便の生データ"
+        (multi
+          ? (mode === "raw" ? "経路ごとに色分け（各便の生データ）"
+            : mode === "trend" ? "経路ごとに色分け／太線：経路ごとの移動平均"
+            : "経路ごとに色分け／太線：経路ごとの移動平均／細線：各便")
+          : mode === "raw" ? "各便の生データ"
           : trendWindow <= 1 ? "移動平均なし（各便の生データ）"
           : mode === "trend" ? `太線：${trendWindow}便移動平均`
           : `太線：${trendWindow}便移動平均／細線：各便`) +
@@ -4419,9 +4498,8 @@ if (typeof document !== "undefined") {
     const vw = typeof window !== "undefined" ? window.innerWidth : 640;
     const W = vw >= 1280 ? 1200 : vw >= 900 ? 960 : 640;
     rankingSectionChartWidthBucket = W;
-    const H = 320;
-    const ml = 48, mr = 12, mt = 36, mb = 48;
-    const pw = W - ml - mr, ph = H - mt - mb;
+    const ml = 48, mr = 12, mb = 48;
+    const pw = W - ml - mr;
     const xMin0 = Math.min(...points.map((p) => p.fromActual));
     const xMax0 = Math.max(...points.map((p) => p.fromActual));
     const xPad = Math.max(900, (xMax0 - xMin0) * 0.02);
@@ -4429,18 +4507,6 @@ if (typeof document !== "undefined") {
     const x = (v) => ml + ((v - xMin) / (xMax - xMin)) * pw;
     const fmtTick = (v) => Number.isInteger(v) ? String(v)
       : String(Math.round(v * 10) / 10);
-    // 横軸目盛り（1時間刻みを基本に、範囲に応じて間引く。2グラフ共通）
-    const spanH = (xMax - xMin) / 3600;
-    const xStepH = spanH <= 6 ? 1 : spanH <= 12 ? 2 : spanH <= 18 ? 3 : 6;
-    const xTicks = [];
-    for (let t = Math.ceil(xMin / 3600) * 3600; t <= xMax; t += 3600) {
-      if ((t / 3600) % xStepH === 0) xTicks.push(t);
-    }
-    if (!xTicks.length) xTicks.push(xMin0);
-    const xTickHtml = xTicks.map((t) =>
-      `<line class="rank-chart-grid" x1="${x(t).toFixed(1)}" y1="${mt}" x2="${x(t).toFixed(1)}" y2="${mt + ph}"/>` +
-      `<text class="rank-chart-tick" x="${x(t).toFixed(1)}" y="${mt + ph + 22}" text-anchor="middle">${fmtTime(t)}</text>`
-    ).join("");
     // 定刻所要が全便ほぼ同じなら所要時間グラフに破線で示す
     const schedVals = points.map((p) => p.schedTravelMin)
       .filter((v) => Number.isFinite(v));
@@ -4449,13 +4515,75 @@ if (typeof document !== "undefined") {
     // 便数が多いほど生データの点は小さく・薄くする
     const dotR = points.length > 200 ? 1.6
       : points.length > 80 ? 2.2 : 3.5;
+    // 凡例（表示中の線だけ出す。経路が複数ある場合は経路ごとの
+    // 色と番号・短い経路名・便数・窓幅を示し、行が増えた分だけ
+    // グラフ上部を広げる）
+    const legendItemsFor = (cfg) => {
+      const items = [];
+      if (multi) {
+        for (const s of series) {
+          const short = rankingSectionChartRouteShortLabel(s.diffText);
+          items.push({
+            color: s.color,
+            label: `経路${s.number}` + (short ? ` ${short}` : "") +
+              `（${s.points.length}便` +
+              (mode !== "raw"
+                ? (s.trendWindow <= 1 ? "・移動平均なし"
+                  : `・${s.trendWindow}便移動平均`)
+                : "") + `）`,
+          });
+        }
+      } else {
+        if (mode !== "raw") {
+          items.push({ cls: cfg.trendCls, label: trendLabel });
+        }
+        if (mode !== "trend") {
+          items.push({ cls: mode === "raw" ? cfg.rawOnlyCls : cfg.rawCls,
+            label: "各便（生データ）" });
+        }
+      }
+      if (cfg.sched && schedSame) {
+        items.push({ cls: "rank-chart-sched",
+          label: `定刻所要 ${Math.round(schedVals[0])}分` });
+      }
+      return items;
+    };
+    const textWidth = (label) => [...label].reduce((sum, ch) =>
+      sum + (ch.codePointAt(0) > 0xff ? 14 : 7.5), 0);
+    const layoutLegend = (items) => {
+      const placed = [];
+      let lx = ml, row = 0;
+      for (const item of items) {
+        const w = 34 + textWidth(item.label) + 18;
+        if (lx > ml && lx + w > ml + pw) { row += 1; lx = ml; }
+        placed.push({ ...item, x: lx, y: 16 + row * 20 });
+        lx += w;
+      }
+      return { placed, rows: items.length ? row + 1 : 0 };
+    };
     const singleChart = (cfg) => {
+      const { placed, rows } = layoutLegend(legendItemsFor(cfg));
+      const mt = 16 + rows * 20;
+      const H = 320 + (mt - 36);
+      const ph = H - mt - mb;
       const axis = rankingChartAxis(
         Math.min(...points.map((p) => p[cfg.key])),
         Math.max(...points.map((p) => p[cfg.key])),
         { includeZero: true });
       const y = (v) => mt + ph -
         ((v - axis.lo) / (axis.hi - axis.lo)) * ph;
+      // 横軸目盛り（1時間刻みを基本に、範囲に応じて間引く）
+      const spanH = (xMax - xMin) / 3600;
+      const xStepH = spanH <= 6 ? 1 : spanH <= 12 ? 2 : spanH <= 18 ? 3 : 6;
+      const xTicks = [];
+      for (let t = Math.ceil(xMin / 3600) * 3600; t <= xMax; t += 3600) {
+        if ((t / 3600) % xStepH === 0) xTicks.push(t);
+      }
+      if (!xTicks.length) xTicks.push(xMin0);
+      const xTickHtml = xTicks.map((t) =>
+        `<line class="rank-chart-grid" x1="${x(t).toFixed(1)}" y1="${mt}" x2="${x(t).toFixed(1)}" y2="${mt + ph}"/>` +
+        `<text class="rank-chart-tick" x="${x(t).toFixed(1)}" y="${mt + ph + 22}" text-anchor="middle">${fmtTime(t)}</text>`
+      ).join("");
       const grid = axis.ticks.map((v) =>
         `<line class="rank-chart-grid" x1="${ml}" y1="${y(v).toFixed(1)}" x2="${ml + pw}" y2="${y(v).toFixed(1)}"/>` +
         `<text class="rank-chart-tick ${cfg.tickCls}" x="${ml - 6}" y="${(y(v) + 5).toFixed(1)}" text-anchor="end">${fmtTick(v)}</text>`
@@ -4466,51 +4594,66 @@ if (typeof document !== "undefined") {
       const schedLine = cfg.sched && schedSame
         ? `<line class="rank-chart-sched" x1="${ml}" y1="${y(schedVals[0]).toFixed(1)}" x2="${ml + pw}" y2="${y(schedVals[0]).toFixed(1)}"/>`
         : "";
-      // 生データ（各便を結ぶ細線＋点）。生データのみ表示では
-      // 線の太さはそのままで、色は薄くする前に戻す
-      // （2026-12-19 ユーザー要望）
+      const dotTitle = (p, routeNumber) =>
+        `<title>${routeNumber ? `経路${routeNumber}／` : ""}始点通過 ${fmtTime(p.fromActual)}／区間所要 ${Math.round(p.travelMin)}分／区間遅れ ${p.sectionDelayMin > 0 ? "+" : ""}${p.sectionDelayMin}分</title>`;
       let rawHtml = "";
-      if (mode !== "trend") {
-        const rawCls = mode === "raw" ? cfg.rawOnlyCls : cfg.rawCls;
-        const dotCls = mode === "raw" ? cfg.dotOnlyCls : cfg.dotCls;
-        const line = points.length < 2 ? "" :
-          `<polyline class="${rawCls}" points="${points.map((p) =>
-            `${x(p.fromActual).toFixed(1)},${y(p[cfg.key]).toFixed(1)}`).join(" ")}" fill="none"/>`;
-        const dots = points.map((p) =>
-          `<circle class="${dotCls}" cx="${x(p.fromActual).toFixed(1)}" cy="${y(p[cfg.key]).toFixed(1)}" r="${dotR}">` +
-          `<title>始点通過 ${fmtTime(p.fromActual)}／区間所要 ${Math.round(p.travelMin)}分／区間遅れ ${p.sectionDelayMin > 0 ? "+" : ""}${p.sectionDelayMin}分</title></circle>`
-        ).join("");
-        rawHtml = line + dots;
-      }
-      // 傾向線（便数に応じた窓幅の移動平均。便の間隔が空いても
-      // 線は切らずにつなぐ。点は打たない）
       let trendHtml = "";
-      if (mode !== "raw") {
-        const trend = rankingSectionChartTrend(points, cfg.key);
-        trendHtml = trend.length < 2 ? "" :
-          `<polyline class="${cfg.trendCls}" points="${trend.map((tp) =>
-            `${x(tp.t).toFixed(1)},${y(tp.value).toFixed(1)}`).join(" ")}" fill="none"/>`;
+      if (multi) {
+        // 経路ごとに色分け。生データも経路色で出し（両方表示では
+        // 薄く、生データのみでは色を戻す）、太線は経路ごとの
+        // 移動平均（窓幅は経路ごとの便数で決定）
+        if (mode !== "trend") {
+          rawHtml = series.map((s) => {
+            const line = s.points.length < 2 ? "" :
+              `<polyline points="${s.points.map((p) =>
+                `${x(p.fromActual).toFixed(1)},${y(p[cfg.key]).toFixed(1)}`).join(" ")}" fill="none" stroke="${s.color}" stroke-width="1.2" stroke-linejoin="round" stroke-linecap="round" opacity="${mode === "raw" ? 1 : 0.35}"/>`;
+            const dots = s.points.map((p) =>
+              `<circle cx="${x(p.fromActual).toFixed(1)}" cy="${y(p[cfg.key]).toFixed(1)}" r="${dotR}" fill="${s.color}" opacity="${mode === "raw" ? 1 : 0.45}">${dotTitle(p, s.number)}</circle>`
+            ).join("");
+            return line + dots;
+          }).join("");
+        }
+        if (mode !== "raw") {
+          trendHtml = series.map((s) => {
+            const trend = rankingSectionChartTrend(s.points, cfg.key);
+            if (!trend.length) return "";
+            if (trend.length < 2) {
+              return `<circle cx="${x(trend[0].t).toFixed(1)}" cy="${y(trend[0].value).toFixed(1)}" r="3.5" fill="${s.color}"/>`;
+            }
+            return `<polyline points="${trend.map((tp) =>
+              `${x(tp.t).toFixed(1)},${y(tp.value).toFixed(1)}`).join(" ")}" fill="none" stroke="${s.color}" stroke-width="3.5" stroke-linejoin="round" stroke-linecap="round"/>`;
+          }).join("");
+        }
+      } else {
+        // 生データ（各便を結ぶ細線＋点）。生データのみ表示では
+        // 線の太さはそのままで、色は薄くする前に戻す
+        // （2026-12-19 ユーザー要望）
+        if (mode !== "trend") {
+          const rawCls = mode === "raw" ? cfg.rawOnlyCls : cfg.rawCls;
+          const dotCls = mode === "raw" ? cfg.dotOnlyCls : cfg.dotCls;
+          const line = points.length < 2 ? "" :
+            `<polyline class="${rawCls}" points="${points.map((p) =>
+              `${x(p.fromActual).toFixed(1)},${y(p[cfg.key]).toFixed(1)}`).join(" ")}" fill="none"/>`;
+          const dots = points.map((p) =>
+            `<circle class="${dotCls}" cx="${x(p.fromActual).toFixed(1)}" cy="${y(p[cfg.key]).toFixed(1)}" r="${dotR}">${dotTitle(p, null)}</circle>`
+          ).join("");
+          rawHtml = line + dots;
+        }
+        // 傾向線（便数に応じた窓幅の移動平均。便の間隔が空いても
+        // 線は切らずにつなぐ。点は打たない）
+        if (mode !== "raw") {
+          const trend = rankingSectionChartTrend(points, cfg.key);
+          trendHtml = trend.length < 2 ? "" :
+            `<polyline class="${cfg.trendCls}" points="${trend.map((tp) =>
+              `${x(tp.t).toFixed(1)},${y(tp.value).toFixed(1)}`).join(" ")}" fill="none"/>`;
+        }
       }
-      // 凡例（表示中の線だけ出す）
-      const legendItems = [];
-      if (mode !== "raw") {
-        legendItems.push({ cls: cfg.trendCls, label: trendLabel });
-      }
-      if (mode !== "trend") {
-        legendItems.push({ cls: mode === "raw" ? cfg.rawOnlyCls : cfg.rawCls,
-          label: "各便（生データ）" });
-      }
-      if (cfg.sched && schedSame) {
-        legendItems.push({ cls: "rank-chart-sched",
-          label: `定刻所要 ${Math.round(schedVals[0])}分` });
-      }
-      let legendX = ml;
-      const legend = legendItems.map((item) => {
-        const html =
-          `<line class="${item.cls}" x1="${legendX}" y1="16" x2="${legendX + 28}" y2="16"/>` +
-          `<text class="rank-chart-legend" x="${legendX + 34}" y="21">${item.label}</text>`;
-        legendX += 34 + item.label.length * 15 + 18;
-        return html;
+      const legend = placed.map((item) => {
+        const lineAttrs = item.color
+          ? `stroke="${item.color}" stroke-width="3.5" stroke-linecap="round"`
+          : `class="${item.cls}"`;
+        return `<line ${lineAttrs} x1="${item.x}" y1="${item.y}" x2="${item.x + 28}" y2="${item.y}"/>` +
+          `<text class="rank-chart-legend" x="${item.x + 34}" y="${item.y + 5}">${escapeHtml(item.label)}</text>`;
       }).join("");
       return `<svg class="rank-section-chart" viewBox="0 0 ${W} ${H}" role="img" ` +
         `aria-label="${escapeHtml(rankingSectionApplied.from)}から${escapeHtml(rankingSectionApplied.to)}の${cfg.label}の推移グラフ">` +
@@ -4557,12 +4700,29 @@ if (typeof document !== "undefined") {
         view.serviceDate, rankingSectionApplied.from,
         rankingSectionApplied.to));
       if (sec && sec.status === "ok") {
+        const routeState = rankingSectionRouteState(view, sec);
         population = filterRankingSectionRoutes(
           filterRankingSection(population, sec.trips), sec.trips,
-          rankingSectionRouteState(view, sec).excluded);
+          routeState.excluded);
+        // 選択中経路（便数の多い順。番号は経路選択肢と共通）を
+        // グラフへ渡し、複数経路なら経路ごとに色分けする
+        const diffById = new Map(
+          rankingSectionRouteDiffs(sec.routes).map((d) => [d.id, d]));
+        const routeInfos = [...(sec.routes || [])]
+          .sort((a, b) => {
+            const ca = routeState.counts.get(a.id);
+            const cb = routeState.counts.get(b.id);
+            return ((cb && cb.count) || 0) - ((ca && ca.count) || 0);
+          })
+          .map((r, routeIndex) => routeState.excluded.has(r.id) ? null : {
+            id: r.id, number: routeIndex + 1,
+            diffText: diffById.get(r.id) ? diffById.get(r.id).text : "",
+          })
+          .filter(Boolean);
         // 区間フィルター適用時は円グラフではなく、区間所要時間と
         // 区間遅れ時間の折れ線グラフを2つ出す
-        return rankingSectionChartHtml(view, population, sec.trips);
+        return rankingSectionChartHtml(view, population, sec.trips,
+          routeInfos);
       }
       // 区間データ取得中・取得不可の間は円グラフも出さない
       // （区間フィルター未適用の母数で誤解させないため）
