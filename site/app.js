@@ -1858,10 +1858,14 @@ function rankingSectionEffectiveRouteExcluded(routes, counts,
 // 煩雑になるため、系統番号の方を目立つ表記にし、バス停表記は
 // 経路が一意に定まるバス停だけにする。その経路だけが通る停留所が
 // あれば、分岐直後ではなく経路単独区間のうち主要バス停を
-// 「○○経由」と書く（主要度は区間APIの stopImportance＝その日に
-// その停留所を通る便数。駅・バスターミナル・空港・大学・病院・
-// 県庁・市役所・ICは目印として少し重みを付ける。stopImportance が
-// 無い旧応答では従来どおり手前の停留所）。単独区間が無ければ
+// 「○○経由」と書く。重み付けは、その路線名の経由地表示に
+// 載っているバス停（区間APIの routes[].viaPoints。前処理が省略
+// 表記も含めて実際の停留所へ解決済み）を最重要とし、次に主要度
+// （区間APIの stopImportance＝その日にその停留所を通る便数。
+// 駅・バスターミナル・空港・大学・病院・県庁・市役所・ICは目印
+// として少し重みを付ける）で選ぶ（2026-12-20 ユーザー要望。
+// viaPoints・stopImportance が無い旧応答では従来どおり手前の
+// 停留所）。単独区間が無ければ
 // その経路だけが通らない停留所（他経路すべてが通る停留所）を
 // 「○○を通らない」と書く。途中停車なしの経路はその旨を書く
 // （経由並びが空の経路は1つしか無いため一意に定まる）。
@@ -1869,8 +1873,9 @@ function rankingSectionEffectiveRouteExcluded(routes, counts,
 // 関係の経路等）は、一意に定まるまで停留所を2つ、3つと増やす
 // （2026-12-19 ユーザー要望）。増やす停留所は「通る停留所」と
 // 「通らない停留所」の組み合わせで、他経路すべてと区別できる
-// 最小の組み合わせを選ぶ（区別できる他経路数が同点なら主要
-// バス停・通る停留所・手前の停留所を優先）。停留所の集合自体が
+// 最小の組み合わせを選ぶ（区別できる他経路数が同点なら経由地
+// 表示に載っている停留所・主要バス停・通る停留所・手前の停留所
+// を優先）。停留所の集合自体が
 // 他経路と同一（並び・繰り返しだけが
 // 違う）場合は停留所の有無では区別できないため、最も他経路と
 // 重ならない停留所1つで示し、系統番号と途中停数（選択肢の補足）
@@ -1890,6 +1895,22 @@ function rankingSectionRouteStopLabels(routes, stopImportance) {
   const vias = list.map((r) =>
     (r && Array.isArray(r.via) ? r.via.filter(Boolean) : []));
   const sets = vias.map((via) => new Set(via));
+  // 経路ごとに、路線名の経由地表示に載っている停留所の割合
+  // （その停留所が経由地表示に載っている便数÷経路の便数）。
+  // 経路内に系統が混在する場合は、多くの便で経由地表示に
+  // 載っている停留所ほど重い
+  const viaPointRatios = list.map((r) => {
+    const map = new Map();
+    const total = r && Number.isFinite(r.count) && r.count > 0
+      ? r.count : 0;
+    for (const x of (r && Array.isArray(r.viaPoints) ? r.viaPoints : [])) {
+      const label = x && typeof x === "object" ? x.label : x;
+      const count = x && typeof x === "object" &&
+        Number.isFinite(x.count) ? x.count : total;
+      if (label) map.set(label, total ? count / total : 1);
+    }
+    return map;
+  });
   // 各停留所を通る経路数と、他経路での平均出現位置
   const passCount = new Map();
   const posSum = new Map();
@@ -1923,8 +1944,14 @@ function rankingSectionRouteStopLabels(routes, stopImportance) {
         stops: [], kind: "none", kinds: [], unique: true };
     }
     if (list.length < 2) {
-      return { id: r && r.id, text: `${via[0]}経由`, stop: via[0],
-        stops: [via[0]], kind: "via", kinds: ["via"], unique: true };
+      const best = [...new Set(via)]
+        .map((stop, pos) => ({ stop, pos,
+          viaPoint: viaPointRatios[ri].get(stop) || 0,
+          importance: importanceOf(stop) }))
+        .sort((a, b) => b.viaPoint - a.viaPoint ||
+          b.importance - a.importance || a.pos - b.pos)[0];
+      return { id: r && r.id, text: `${best.stop}経由`, stop: best.stop,
+        stops: [best.stop], kind: "via", kinds: ["via"], unique: true };
     }
     // 候補: 通る停留所と通らない停留所。distinguishes は、その
     // 停留所の有無でこの経路と区別できる他経路の集合。score は
@@ -1939,6 +1966,7 @@ function rankingSectionRouteStopLabels(routes, stopImportance) {
         if (oi !== ri && !set.has(stop)) distinguishes.add(oi);
       });
       candidates.push({ stop, kind: "via", pos: k, distinguishes,
+        viaPoint: viaPointRatios[ri].get(stop) || 0,
         importance: importanceOf(stop),
         score: (list.length - 1) - distinguishes.size });
     });
@@ -1948,15 +1976,32 @@ function rankingSectionRouteStopLabels(routes, stopImportance) {
       sets.forEach((set, oi) => {
         if (oi !== ri && set.has(stop)) distinguishes.add(oi);
       });
+      // 通らない停留所は、その停留所を通る他経路で経由地表示に
+      // 載っている割合の最大値を重みとする
+      let viaPoint = 0;
+      sets.forEach((set, oi) => {
+        if (oi !== ri && set.has(stop)) {
+          viaPoint = Math.max(viaPoint,
+            viaPointRatios[oi].get(stop) || 0);
+        }
+      });
       candidates.push({ stop, kind: "missing",
-        pos: (posSum.get(stop) || 0) / count, distinguishes,
+        pos: (posSum.get(stop) || 0) / count, distinguishes, viaPoint,
         importance: importanceOf(stop),
         score: (list.length - 1) - distinguishes.size });
     }
     for (const c of candidates) c.text = textOf([c]);
+    // 自経路の経由地表示に載っている停留所を最重要とする。
+    // 通らない停留所が他経路の経由地表示に載っていることは、
+    // 通らない候補同士の同点解消にだけ使う（自経路の停留所や
+    // 主要バス停より優先しない）
     candidates.sort((a, b) => a.score - b.score ||
+      (b.kind === "via" ? b.viaPoint : 0) -
+        (a.kind === "via" ? a.viaPoint : 0) ||
       b.importance - a.importance ||
       (a.kind === b.kind ? 0 : a.kind === "via" ? -1 : 1) ||
+      (b.kind === "missing" ? b.viaPoint : 0) -
+        (a.kind === "missing" ? a.viaPoint : 0) ||
       a.pos - b.pos);
     const others = list.map((_, oi) => oi).filter((oi) => oi !== ri);
     // 停留所集合が同一の他経路があると、有無の組み合わせでは
@@ -1968,7 +2013,8 @@ function rankingSectionRouteStopLabels(routes, stopImportance) {
     if (!indistinguishable) {
       // 最小の組み合わせを厳密に探す（1停→2停→…と増やす）。
       // まだ区別できていない他経路を1つ選び、それと区別できる
-      // 候補で分岐する。候補は優先順（score・主要バス停・通る
+      // 候補で分岐する。候補は優先順（score・経由地表示・主要
+      // バス停・通る
       // 停留所・手前）
       // に試すため、同点では読みやすい組み合わせが残る。
       let nodes = 0;

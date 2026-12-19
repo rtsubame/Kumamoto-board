@@ -104,6 +104,11 @@
             "SNS"/"植木IC経由"/"各停"。区間フィルターの経路選択肢用。
             該当便のみ。判定は route_long_name 由来で
             service_badge_gtfs と同判定、特快は AP-1）,
+      "vp": [namesのindex, ...]（路線名の経由地表示に載っている
+            地点に対応する停留所。省略表記（「子飼」=子飼橋、
+            「二里木」=楠団地（二里木経由）の括弧内等）も解決済み。
+            区間フィルターの経路表記で最重要の重み付けにする用。
+            無ければ省略）,
       "cat": 便の区分（遅延ランキングの区分フィルター用）。
             "intercity"（都市間バス）/ "airport"（空港リムジンバス）/
             "city"（熊本市内を通る一般路線バス）/
@@ -611,6 +616,122 @@ def compute_via(route_long, headsign, stop_names_seq, boarding_idx, anchor):
             seen.add(p)
             out.append(p)
     return out
+
+
+# 路線名の経由地表示に載っている地点を、便の実際の停留所へ解決する
+# （区間フィルターの経路表記で最重要の重み付けにする用。2026-12-20
+# ユーザー要望）。経由地表示は省略表記が多い（例:「子飼」=
+# 子飼橋、「県庁」=熊本県庁前、「楠団地」=楠団地（楡木経由）、
+# 「二里木」=楠団地（二里木経由）の括弧内）ため、停留所名の
+# 本体・括弧内・全体の各表記と地点表記（括弧内含む）を照合し、
+# 一致度を点数化する。地点の並びと停車順の対応付け（DP）で、
+# 同名・類似名が複数ある場合も前後の地点との位置関係で選ぶ。
+# 停車しない地点（経由地表示だけの地名）は対応付けない。
+
+def _place_variants(s):
+    """地名表記の異形一覧 [(正規化文字列, 括弧内か)]。本体・括弧内
+    （末尾「経由」は落とす）・括弧を外した全体を返す。"""
+    raw = re.sub(r"\s+", "", s or "")
+    out = []
+
+    def add(t, paren):
+        t = unicodedata.normalize("NFKC", t or "")
+        t = (t.replace("ッ", "ツ").replace("っ", "つ")
+             .replace("ヶ", "ケ").replace("ヵ", "カ"))
+        if t and (t, paren) not in out:
+            out.append((t, paren))
+
+    add(re.sub(r"[（(][^）)]*[）)]", "", raw), False)
+    for inner in re.findall(r"[（(]([^）)]*)[）)]", raw):
+        add(re.sub(r"経由$", "", inner), True)
+    add(re.sub(r"[（()）]", "", raw), False)
+    return out
+
+
+_via_point_score_cache = {}
+
+
+def via_point_match_score(point, stop_name):
+    """経由地表示の地点表記と停留所名の一致度（0=不一致）。"""
+    key = (point, stop_name)
+    cached = _via_point_score_cache.get(key)
+    if cached is not None:
+        return cached
+    best = 0.0
+    for p, p_paren in _place_variants(point):
+        if len(p) < 2:
+            continue
+        for s, s_paren in _place_variants(stop_name):
+            if len(s) < 2:
+                continue
+            if p == s:
+                score = 100.0
+            elif (p + "前") in s or (p + "駅前") in s:
+                # 「県庁」=熊本県庁前 のような前後省略
+                score = 92.0
+            elif s.startswith(p):
+                score = 80.0 + 10.0 * len(p) / len(s)
+            elif p.startswith(s):
+                score = 75.0 + 10.0 * len(s) / len(p)
+            elif p in s:
+                score = 65.0 + 10.0 * len(p) / len(s)
+            elif s in p:
+                score = 60.0 + 10.0 * len(s) / len(p)
+            else:
+                continue
+            if p_paren or s_paren:
+                score -= 5.0  # 本体一致を括弧内一致より優先
+            if score > best:
+                best = score
+    _via_point_score_cache[key] = best
+    return best
+
+
+_via_stop_indices_cache = {}
+
+
+def ranking_via_stop_indices(route_long, stop_names_seq):
+    """路線名の経由地表示に載っている地点に対応する停留所の
+    stop_names_seq 内 index 一覧（停車順・重複なし）。地点と
+    停留所を順序を保って対応付け、一致度の合計が最大になる
+    組み合わせを選ぶ（地点の読み飛ばし可、停留所の読み飛ばし可）。"""
+    key = (route_long or "", tuple(stop_names_seq or ()))
+    cached = _via_stop_indices_cache.get(key)
+    if cached is not None:
+        return list(cached)
+    points = route_points(route_long or "")
+    names = list(stop_names_seq or [])
+    result = []
+    if points and names:
+        scores = [[via_point_match_score(p, n) for n in names]
+                  for p in points]
+        # dp[i][j] = points[i:] と names[j:] の最良対応付け
+        # (合計点, 対応付けた停留所 index 列)
+        dp = [[None] * (len(names) + 1) for _ in range(len(points) + 1)]
+        for j in range(len(names) + 1):
+            dp[len(points)][j] = (0.0, ())
+        for i in range(len(points)):
+            dp[i][len(names)] = (0.0, ())
+        for i in range(len(points) - 1, -1, -1):
+            for j in range(len(names) - 1, -1, -1):
+                # 地点を読み飛ばす / 停留所を読み飛ばす
+                best = dp[i + 1][j]
+                if dp[i][j + 1][0] > best[0]:
+                    best = dp[i][j + 1]
+                sc = scores[i][j]
+                if sc >= 60.0:
+                    rest = dp[i + 1][j + 1]
+                    cand = (sc + rest[0], (j,) + rest[1])
+                    if cand[0] > best[0]:
+                        best = cand
+                dp[i][j] = best
+        seen = set()
+        for j in dp[0][0][1]:
+            if j not in seen:
+                seen.add(j)
+                result.append(j)
+    _via_stop_indices_cache[key] = tuple(result)
+    return result
 
 
 def is_late_night_route(route_long):
@@ -1201,10 +1322,16 @@ def main():
                     [stops.get(r["stop_id"], "") for r in entries],
                     OPERATOR_INFO[op]["name"])
                 ranking_badge = "SNS" if b == "スーパーノンストップ" else b
+            # 路線名の経由地表示に載っている停留所（省略表記も解決。
+            # 区間フィルターの経路表記の最重要の重み付け用）
+            ranking_vp = [r_stops[j][1] for j in ranking_via_stop_indices(
+                route_long.get(trow["route_id"], ""),
+                [stops.get(r["stop_id"], "") for r in entries])]
             ranking_trips[f"{op}:{tid}"] = {
                 "r": ranking_label,
                 "rr": route_code.get(trow["route_id"], ""),
                 **({"bd": ranking_badge} if ranking_badge else {}),
+                **({"vp": ranking_vp} if ranking_vp else {}),
                 "cat": ranking_category(
                     ranking_label, route_code.get(trow["route_id"], ""),
                     route_long.get(trow["route_id"], ""),

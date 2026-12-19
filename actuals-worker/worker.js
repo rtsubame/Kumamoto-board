@@ -3763,6 +3763,10 @@ function rankingDetailArchiveRecord(header, core) {
     // 区間フィルターの経路選択肢用。無い旧レコードは停車パターン
     // から補う）
     bd: header.bd ?? null,
+    // 路線名の経由地表示に載っている停留所（前処理メタ vp 由来。
+    // 名前辞書 index 列。区間フィルターの経路表記の最重要の
+    // 重み付け用。無い旧レコードは保持中メタの一致便から補う）
+    vp: Array.isArray(header.vp) && header.vp.length ? header.vp : null,
     veh: core.vehicleLabel || null,
     maxSeq: core.maxSeq ?? null, maxDelayMin: core.maxDelayMin ?? null,
     incMin: core.incMin ?? null, incCount: core.incCount ?? 0,
@@ -4149,12 +4153,44 @@ function rankingSectionStopImportance(tripStopNameLists, wantedNames) {
   }
   return counts;
 }
+// 路線名の経由地表示に載っている停留所（前処理メタ vp。省略表記も
+// 解決済み。2026-12-20 ユーザー要望で経路表記の最重要の重み付け）。
+// vp が無い過去日（詳細アーカイブ導入前）は、保持中メタ（当日分）
+// の便から「事業者・系統表示名・停留所名列」が一致する便の vp で
+// 補う。同じキーで vp が食い違う場合は誤判定を避けて補わない。
+function rankingSectionViaPointFallbackMap(meta) {
+  const map = new Map();
+  if (!meta || !Array.isArray(meta.names) || !meta.trips) return map;
+  for (const [id, mt] of Object.entries(meta.trips)) {
+    if (!mt || !Array.isArray(mt.vp) || !mt.vp.length) continue;
+    const op = id.includes(":") ? id.split(":")[0] : "";
+    const seq = (mt.s || []).map((st) => meta.names[st[1]] || "");
+    const key = [op, mt.r || "", seq.join("\u001f")].join("\u001f");
+    const stops = [...new Set(mt.vp.map((idx) => meta.names[idx])
+      .filter(Boolean))].sort();
+    const prev = map.get(key);
+    if (prev === undefined) {
+      map.set(key, stops);
+    } else if (prev !== null &&
+        JSON.stringify(prev) !== JSON.stringify(stops)) {
+      map.set(key, null); // 食い違う場合は補わない
+    }
+  }
+  return map;
+}
+function rankingSectionViaPointFallback(map, op, routeLabel, stopNames) {
+  if (!map || !map.size) return [];
+  const key = [op || "", routeLabel || "",
+    (stopNames || []).join("\u001f")].join("\u001f");
+  return map.get(key) || [];
+}
 // 便ごとの区間実績（metric.viaNames 付き）に経路IDを付け、経路一覧を
-// 集計する。items は [{id, metric, op, routeLabel, badge}]。trips は
-// 便ID→指標（viaNames を落とし routeId を付けたもの）、routes は
-// 便数降順の経路一覧（種別バッジの代表 badges 付き。経路内に
-// 種別の違う便が混在する場合は複数入る）。区間実績が無い便も
-// 経路には数える。
+// 集計する。items は [{id, metric, op, routeLabel, badge,
+// viaPointStops}]。trips は便ID→指標（viaNames を落とし routeId を
+// 付けたもの）、routes は便数降順の経路一覧（種別バッジの代表
+// badges と、路線名の経由地表示に載っている停留所の便数
+// viaPoints 付き。経路内に種別の違う便が混在する場合はバッジが
+// 複数入る）。区間実績が無い便も経路には数える。
 function rankingSectionRoutes(items) {
   const trips = {};
   const byKey = new Map(); // 経由並びJSON -> 集計
@@ -4185,6 +4221,7 @@ function rankingSectionRoutes(items) {
         operators: new Set(),
         routeLabelCounts: new Map(),
         badgeCounts: new Map(),
+        viaPointCounts: new Map(),
       };
       byKey.set(key, agg);
     }
@@ -4205,6 +4242,17 @@ function rankingSectionRoutes(items) {
     if (item.badge) {
       agg.badgeCounts.set(item.badge,
         (agg.badgeCounts.get(item.badge) || 0) + 1);
+    }
+    // 路線名の経由地表示に載っている停留所（区間の経由停留所に
+    // あるものだけ。同じ便で複数回現れても1便）
+    if (Array.isArray(item.viaPointStops)) {
+      const viaSet = new Set(via);
+      for (const stop of new Set(item.viaPointStops)) {
+        if (stop && viaSet.has(stop)) {
+          agg.viaPointCounts.set(stop,
+            (agg.viaPointCounts.get(stop) || 0) + 1);
+        }
+      }
     }
     const { viaNames, ...rest } = metric;
     trips[item.id] = { ...rest, routeId: agg.id };
@@ -4235,6 +4283,12 @@ function rankingSectionRoutes(items) {
         .sort((a, b) => b[1] - a[1] ||
           RANKING_SECTION_BADGE_ORDER.indexOf(a[0]) -
             RANKING_SECTION_BADGE_ORDER.indexOf(b[0]))
+        .map(([label, count]) => ({ label, count })),
+      // 路線名の経由地表示に載っている停留所と、その停留所が
+      // 経由地表示に載っている便数（経路表記の最重要の重み付け用）
+      viaPoints: [...agg.viaPointCounts.entries()]
+        .sort((a, b) => b[1] - a[1] ||
+          String(a[0]).localeCompare(String(b[0]), "ja"))
         .map(([label, count]) => ({ label, count })),
     }));
   return { trips, routes };
@@ -4681,6 +4735,7 @@ export class ActualsStore {
     this.sql = ctx.storage.sql;
     this.rankingMeta = null; // ranking.json のメモリ保持分（運行日で照合）
     this.catSigCache = null; // 区分署名マップのメモリ保持分 {sigs, sources}
+    this.vpFallbackCache = null; // 経由地表示停留所の補完マップ保持分
     this.catSigFetchAttemptAt = 0; // 読み出し時 catSig 取得の試行時刻（秒）
     // デバッグ再現記録のメモリ保持分（DO再起動時は最新スナップ
     // ショットと保存済み data.json 版から復元する）
@@ -4964,7 +5019,7 @@ export class ActualsStore {
       const core = rankingDetailCore(meta, mt, blob.trips[id] || null,
         e, true, dayStart);
       const record = rankingDetailArchiveRecord(
-        { ...e, bd: mt.bd ?? e.bd ?? null }, core);
+        { ...e, bd: mt.bd ?? e.bd ?? null, vp: mt.vp ?? null }, core);
       if (record) rows.push([this.detailKey(dateStr, id), record]);
     }
     const write = () => {
@@ -5357,7 +5412,9 @@ export class ActualsStore {
                 op: id.includes(":") ? id.split(":")[0] : "",
                 routeLabel,
                 badge: rankingSectionServiceBadge(routeLabel, mt.rr,
-                  core.stops.map((st) => st.name), mt.bd) });
+                  core.stops.map((st) => st.name), mt.bd),
+                viaPointStops: (Array.isArray(mt.vp) ? mt.vp : [])
+                  .map((idx) => meta.names[idx]).filter(Boolean) });
             }
           }
         }
@@ -5394,6 +5451,21 @@ export class ActualsStore {
       // 1便ずれ修正: 区間指標も付け替え先定刻で計算する
       const tripShifts = this.tripShiftsForDate(
         dateStr, nowUnix, catSig, detail);
+      // 路線名の経由地表示停留所（vp）が無い旧アーカイブ用に、
+      // 保持中メタ（当日分）の一致便から補うマップ（メモリ保持。
+      // 追加の行読みは無い）
+      let vpFallback = null;
+      const currentMeta = this.loadStoredRankingMeta(sd);
+      if (currentMeta) {
+        const cacheKey =
+          `${currentMeta.serviceDate}@${currentMeta.generatedAt || ""}`;
+        if (!this.vpFallbackCache ||
+            this.vpFallbackCache.key !== cacheKey) {
+          this.vpFallbackCache = { key: cacheKey,
+            map: rankingSectionViaPointFallbackMap(currentMeta) };
+        }
+        vpFallback = this.vpFallbackCache.map;
+      }
       for (const [id, record] of records) {
         let seenFrom = false, candidate = false;
         for (const nIdx of record.n) {
@@ -5415,11 +5487,15 @@ export class ActualsStore {
           metric.shiftProvisional = !!shiftCorr.provisional;
         }
         if (metric) {
+          const stopNames = detail.stops.map((st) => st.name);
           items.push({ id, metric, op: detail.op || "",
             routeLabel: detail.route || null,
             badge: rankingSectionServiceBadge(detail.route,
-              detail.routeRaw, detail.stops.map((st) => st.name),
-              record.bd) });
+              detail.routeRaw, stopNames, record.bd),
+            viaPointStops: Array.isArray(record.vp) && record.vp.length
+              ? record.vp.map((idx) => names[idx]).filter(Boolean)
+              : rankingSectionViaPointFallback(vpFallback,
+                  detail.op || "", record.r || detail.route, stopNames) });
         }
       }
     }
@@ -6133,6 +6209,7 @@ export const __test = {
   rankingSectionReachable, rankingSectionRoutes, rankingSectionRouteId,
   rankingSectionStopImportance,
   rankingSectionServiceBadge,
+  rankingSectionViaPointFallbackMap, rankingSectionViaPointFallback,
   rankingSectionRouteLabel,
   buildDebugDataIndex, updateDebugPredDeps, updateDebugVehHistory,
   encodeDebugSnapshotPayload, debugSnapKey, debugDataVersionId,

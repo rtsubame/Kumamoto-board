@@ -55,7 +55,10 @@ python3 build_data.py --download --out ../site/data.json
   d:行先名, dt:終着到着秒, s:[[stop_sequence, namesのindex, 到着秒,
   発車秒, ptsのindex（座標が無ければ-1）],...],
   np:[降車専用（pickup_type=1）のstop_sequence...]
-  （ある便のみ）, of:営業所名（産交バス・熊本都市バスのみ）,
+  （ある便のみ）, vp:[路線名の経由地表示に載っている停留所の
+  namesのindex...]（省略表記も実際の停留所へ解決済み。
+  区間フィルターの経路表記の最重要の重み付け用。ある便のみ）,
+  of:営業所名（産交バス・熊本都市バスのみ）,
   cat:便の区分（"intercity"=都市間バス / "airport"=空港リムジン
   バス / "city"=熊本市内を通る一般路線バス / "noncity"=熊本市を
   通らない一般路線バス）}}}`。cat は遅延ランキングの区分
