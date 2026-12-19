@@ -180,9 +180,10 @@ async function handleRtRelay(request, ctx) {
 }
 
 const ACTUALS_CACHE_KEY_URL = "https://rt-cache.local/api/actuals";
-// 1便ずれ修正（2026-12-19）の読み出し時適用を確定日の長期
+// 1便ずれ修正（2026-12-19）の読み出し時適用と、区間フィルター
+// 経路選択肢の種別バッジ追加（2026-12-19）を確定日の長期
 // キャッシュに残った旧応答へ阻まれないよう、キャッシュキーを更新
-const RANKING_CACHE_KEY_URL = "https://rt-cache.local/api/ranking-v2";
+const RANKING_CACHE_KEY_URL = "https://rt-cache.local/api/ranking-v3";
 const ACTUALS_CACHE_TTL_SECONDS = 90;
 
 // GET /api/actuals: 実績蓄積 Durable Object（actuals-worker/）の

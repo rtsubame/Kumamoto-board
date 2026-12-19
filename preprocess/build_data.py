@@ -100,6 +100,10 @@
       "of": "営業所名"（産交バス・熊本都市バスのみ。trips.txt の
             jp_office_id を office_jp.txt で解決。運行会社フィルター用。
             他事業者は省略）,
+      "bd": 種別バッジ（空港リムジン特快="特快"、ひのくに号の
+            "SNS"/"植木IC経由"/"各停"。区間フィルターの経路選択肢用。
+            該当便のみ。判定は route_long_name 由来で
+            service_badge_gtfs と同判定、特快は AP-1）,
       "cat": 便の区分（遅延ランキングの区分フィルター用）。
             "intercity"（都市間バス）/ "airport"（空港リムジンバス）/
             "city"（熊本市内を通る一般路線バス）/
@@ -1183,9 +1187,24 @@ def main():
             ranking_label = ranking_route_label(
                 route_code.get(trow["route_id"], ""),
                 route_long.get(trow["route_id"], ""), ranking_dest)
+            # 種別バッジ（区間フィルターの経路選択肢用）: 空港
+            # リムジン特快は AP-1、ひのくに号は SNS／植木IC経由／
+            # 各停（発車標の種別バッジと同判定。スーパーノン
+            # ストップは短縮形 SNS で持つ）
+            ranking_badge = None
+            if route_code.get(trow["route_id"], "") == "AP-1":
+                ranking_badge = "特快"
+            elif ranking_label == "ひのくに号":
+                b = service_badge_gtfs(
+                    route_long.get(trow["route_id"], ""),
+                    trow.get("trip_headsign", ""),
+                    [stops.get(r["stop_id"], "") for r in entries],
+                    OPERATOR_INFO[op]["name"])
+                ranking_badge = "SNS" if b == "スーパーノンストップ" else b
             ranking_trips[f"{op}:{tid}"] = {
                 "r": ranking_label,
                 "rr": route_code.get(trow["route_id"], ""),
+                **({"bd": ranking_badge} if ranking_badge else {}),
                 "cat": ranking_category(
                     ranking_label, route_code.get(trow["route_id"], ""),
                     route_long.get(trow["route_id"], ""),

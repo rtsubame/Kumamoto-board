@@ -3759,6 +3759,10 @@ function rankingDetailArchiveRecord(header, core) {
   return {
     v: 1,
     op: header.op || null, r: header.r ?? null, of: header.of ?? null,
+    // 種別バッジ（特快／SNS／植木IC経由／各停。前処理メタ bd 由来。
+    // 区間フィルターの経路選択肢用。無い旧レコードは停車パターン
+    // から補う）
+    bd: header.bd ?? null,
     veh: core.vehicleLabel || null,
     maxSeq: core.maxSeq ?? null, maxDelayMin: core.maxDelayMin ?? null,
     incMin: core.incMin ?? null, incCount: core.incCount ?? 0,
@@ -4082,10 +4086,54 @@ function rankingSectionRouteLabel(viaNames) {
   return `${via[0]}・${via[1]}・…・${via[via.length - 2]}・` +
     `${via[via.length - 1]}経由（途中${via.length}停）`;
 }
+// 種別バッジ（2026-12-19 ユーザー要望）: 区間フィルターの経路
+// 選択肢で、空港リムジンバスは特快、ひのくに号はSNS／植木IC経由／
+// 各停のバッジをそれぞれ付ける。判定の正は前処理が ranking.json の
+// 便メタ bd に記録する値（GTFS route_long_name 由来。特快は AP-1、
+// ひのくに号は route_long_name の各停／植木／SNS 表記）で、
+// 詳細アーカイブにも bd を保存する。bd が無い過去日・旧メタは、
+// 系統表示名・生コード・停車パターンから補う:
+// - 特快: 生コード AP-1。生コードが無い場合は空港リムジンで
+//   停車が桜町バスターミナル・通町筋・阿蘇くまもと空港だけの便
+//   （AP-2／AP-3 は県庁前・自衛隊前等に停まるため該当しない）
+// - ひのくに号: 植木ICに停まらなければ SNS（益城インター口経由）。
+//   植木ICに停まる便は、高速停留所に細かく停まる各停
+//   （鹿央・小原・山川・瀬高・久留米IC・宮の陣等に停車）と、
+//   菊水IC・八女IC・広川・基山・筑紫野だけの植木IC経由に分ける
+const RANKING_SECTION_BADGE_ORDER = ["特快", "SNS", "植木IC経由", "各停"];
+function rankingSectionServiceBadge(routeLabel, rawCode, stopNames,
+    storedBadge) {
+  if (RANKING_SECTION_BADGE_ORDER.includes(storedBadge)) {
+    return storedBadge;
+  }
+  if (storedBadge === "スーパーノンストップ") return "SNS";
+  const code = String(rawCode || "").trim();
+  const names = (stopNames || []).filter(Boolean)
+    .map((n) => String(n).replace(/\s/g, "")
+      .replace(/ＩＣ/g, "IC").replace(/Ｉ/g, "I"));
+  if (code === "AP-1") return "特快";
+  if (routeLabel === "空港リムジン") {
+    const tokkaiStops = new Set(["桜町バスターミナル",
+      "熊本桜町バスターミナル", "通町筋", "阿蘇くまもと空港"]);
+    return names.length && names.every((n) => tokkaiStops.has(n))
+      ? "特快" : null;
+  }
+  if (routeLabel === "ひのくに号") {
+    if (!names.some((n) => n.startsWith("植木"))) return "SNS";
+    const kakuteiStops = ["鹿央", "小原", "山川", "瀬高",
+      "久留米IC", "宮の陣"];
+    return names.some((n) =>
+      kakuteiStops.some((k) => n.startsWith(k)))
+      ? "各停" : "植木IC経由";
+  }
+  return null;
+}
 // 便ごとの区間実績（metric.viaNames 付き）に経路IDを付け、経路一覧を
-// 集計する。items は [{id, metric, op, routeLabel}]。trips は
+// 集計する。items は [{id, metric, op, routeLabel, badge}]。trips は
 // 便ID→指標（viaNames を落とし routeId を付けたもの）、routes は
-// 便数降順の経路一覧。区間実績が無い便も経路には数える。
+// 便数降順の経路一覧（種別バッジの代表 badges 付き。経路内に
+// 種別の違う便が混在する場合は複数入る）。区間実績が無い便も
+// 経路には数える。
 function rankingSectionRoutes(items) {
   const trips = {};
   const byKey = new Map(); // 経由並びJSON -> 集計
@@ -4115,6 +4163,7 @@ function rankingSectionRoutes(items) {
         schedTravelMinMax: null,
         operators: new Set(),
         routeLabelCounts: new Map(),
+        badgeCounts: new Map(),
       };
       byKey.set(key, agg);
     }
@@ -4131,6 +4180,10 @@ function rankingSectionRoutes(items) {
     if (item.routeLabel) {
       agg.routeLabelCounts.set(item.routeLabel,
         (agg.routeLabelCounts.get(item.routeLabel) || 0) + 1);
+    }
+    if (item.badge) {
+      agg.badgeCounts.set(item.badge,
+        (agg.badgeCounts.get(item.badge) || 0) + 1);
     }
     const { viaNames, ...rest } = metric;
     trips[item.id] = { ...rest, routeId: agg.id };
@@ -4155,6 +4208,13 @@ function rankingSectionRoutes(items) {
         .slice(0, 5)
         .map(([label, count]) => ({ label, count })),
       routeLabelCount: agg.routeLabelCounts.size,
+      // 種別バッジ（特快／SNS／植木IC経由／各停。便数降順、
+      // 同数は上記の順）。混在経路では複数入る
+      badges: [...agg.badgeCounts.entries()]
+        .sort((a, b) => b[1] - a[1] ||
+          RANKING_SECTION_BADGE_ORDER.indexOf(a[0]) -
+            RANKING_SECTION_BADGE_ORDER.indexOf(b[0]))
+        .map(([label, count]) => ({ label, count })),
     }));
   return { trips, routes };
 }
@@ -4882,7 +4942,8 @@ export class ActualsStore {
       if (!mt) continue;
       const core = rankingDetailCore(meta, mt, blob.trips[id] || null,
         e, true, dayStart);
-      const record = rankingDetailArchiveRecord(e, core);
+      const record = rankingDetailArchiveRecord(
+        { ...e, bd: mt.bd ?? e.bd ?? null }, core);
       if (record) rows.push([this.detailKey(dateStr, id), record]);
     }
     const write = () => {
@@ -5269,9 +5330,13 @@ export class ActualsStore {
               metric.shiftProvisional = !!shiftCorr.provisional;
             }
             if (metric) {
+              const routeLabel =
+                rankingDisplayRoute(mt.r, mt.rr, mt.o, mt.d);
               items.push({ id, metric,
                 op: id.includes(":") ? id.split(":")[0] : "",
-                routeLabel: rankingDisplayRoute(mt.r, mt.rr, mt.o, mt.d) });
+                routeLabel,
+                badge: rankingSectionServiceBadge(routeLabel, mt.rr,
+                  core.stops.map((st) => st.name), mt.bd) });
             }
           }
         }
@@ -5320,7 +5385,10 @@ export class ActualsStore {
         }
         if (metric) {
           items.push({ id, metric, op: detail.op || "",
-            routeLabel: detail.route || null });
+            routeLabel: detail.route || null,
+            badge: rankingSectionServiceBadge(detail.route,
+              detail.routeRaw, detail.stops.map((st) => st.name),
+              record.bd) });
         }
       }
     }
@@ -6030,6 +6098,7 @@ export const __test = {
   rankingDetailRecordToApi, detailIncFromStops, rankingSectionMetric,
   detectTripShifts, applyTripShiftToEntry, applyTripShiftToDetail,
   rankingSectionReachable, rankingSectionRoutes, rankingSectionRouteId,
+  rankingSectionServiceBadge,
   rankingSectionRouteLabel,
   buildDebugDataIndex, updateDebugPredDeps, updateDebugVehHistory,
   encodeDebugSnapshotPayload, debugSnapKey, debugDataVersionId,

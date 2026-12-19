@@ -1856,17 +1856,23 @@ function rankingSectionEffectiveRouteExcluded(routes, counts,
 }
 // 経路違いの表記（2026-12-19 ユーザー要望）: 差分表示はどうしても
 // 煩雑になるため、系統番号の方を目立つ表記にし、バス停表記は
-// 経路が一意に定まるバス停一つだけにする。その経路だけが通る
-// 停留所があれば最も手前のものを「○○経由」、無ければその経路
-// だけが通らない停留所（他経路すべてが通る停留所）を
-// 「○○を通らない」と書く。途中停車なしの経路はその旨を書く
-// （経由並びが空の経路は1つしか無いため一意に定まる）。
-// 1停では一意に定まらない経路（他経路と停留所の有無がすべて
-// 重なる場合。岩倉台ループの有無のような包含関係の経路等）は、
-// 最も他経路と重ならない停留所1つで示し、系統番号と途中停数
-// （選択肢の補足）で区別する。その場合も表記が他経路と重なら
-// ないよう、便数の多い順に割り当てて重複を避ける。
-// 戻り値は routes と同じ順の {id, text, stop, kind, unique}。
+// 経路が一意に定まるバス停だけにする。その経路だけが通る停留所が
+// あれば最も手前のものを「○○経由」、無ければその経路だけが
+// 通らない停留所（他経路すべてが通る停留所）を「○○を通らない」と
+// 書く。途中停車なしの経路はその旨を書く（経由並びが空の経路は
+// 1つしか無いため一意に定まる）。
+// 1停では一意に定まらない経路（岩倉台ループの有無のような包含
+// 関係の経路等）は、一意に定まるまで停留所を2つ、3つと増やす
+// （2026-12-19 ユーザー要望）。増やす停留所は「通る停留所」と
+// 「通らない停留所」の組み合わせで、他経路すべてと区別できる
+// 最小の組み合わせを選ぶ（同点では通る停留所・手前の停留所を
+// 優先）。停留所の集合自体が他経路と同一（並び・繰り返しだけが
+// 違う）場合は停留所の有無では区別できないため、最も他経路と
+// 重ならない停留所1つで示し、系統番号と途中停数（選択肢の補足）
+// で区別する。その場合も表記が他経路と重ならないよう、便数の
+// 多い順に割り当てて重複を避ける。
+// 戻り値は routes と同じ順の
+// {id, text, stop, stops, kind, kinds, unique}。
 function rankingSectionRouteStopLabels(routes) {
   const list = Array.isArray(routes) ? routes : [];
   const vias = list.map((r) =>
@@ -1885,48 +1891,121 @@ function rankingSectionRouteStopLabels(routes) {
     });
   });
   const usedTexts = new Set();
+  const textOf = (chosen) => {
+    const viaStops = chosen.filter((c) => c.kind === "via")
+      .sort((a, b) => a.pos - b.pos).map((c) => c.stop);
+    const missingStops = chosen.filter((c) => c.kind === "missing")
+      .sort((a, b) => a.pos - b.pos).map((c) => c.stop);
+    const parts = [];
+    if (viaStops.length) parts.push(`${viaStops.join("・")}経由`);
+    if (missingStops.length) {
+      parts.push(`${missingStops.join("・")}を通らない`);
+    }
+    return parts.join("／");
+  };
   return list.map((r, ri) => {
     const via = vias[ri];
     if (!via.length) {
       usedTexts.add("途中停車なし");
       return { id: r && r.id, text: "途中停車なし", stop: null,
-        kind: "none", unique: true };
+        stops: [], kind: "none", kinds: [], unique: true };
     }
     if (list.length < 2) {
       return { id: r && r.id, text: `${via[0]}経由`, stop: via[0],
-        kind: "via", unique: true };
+        stops: [via[0]], kind: "via", kinds: ["via"], unique: true };
     }
-    // 候補: 通る停留所（score=同じ停留所を通る他経路数）と
-    // 通らない停留所（score=同じく通らない他経路数）。
-    // score 0 が「その1停で経路が一意に定まる」候補。
+    // 候補: 通る停留所と通らない停留所。distinguishes は、その
+    // 停留所の有無でこの経路と区別できる他経路の集合。score は
+    // 区別できない他経路数（0 ならその1停で一意に定まる）。
     const candidates = [];
     const seen = new Set();
     via.forEach((stop, k) => {
       if (seen.has(stop)) return;
       seen.add(stop);
-      candidates.push({ stop, kind: "via", pos: k,
-        score: (passCount.get(stop) || 1) - 1 });
+      const distinguishes = new Set();
+      sets.forEach((set, oi) => {
+        if (oi !== ri && !set.has(stop)) distinguishes.add(oi);
+      });
+      candidates.push({ stop, kind: "via", pos: k, distinguishes,
+        score: (list.length - 1) - distinguishes.size });
     });
     for (const [stop, count] of passCount) {
       if (sets[ri].has(stop)) continue;
+      const distinguishes = new Set();
+      sets.forEach((set, oi) => {
+        if (oi !== ri && set.has(stop)) distinguishes.add(oi);
+      });
       candidates.push({ stop, kind: "missing",
-        pos: (posSum.get(stop) || 0) / count,
-        score: (list.length - count) - 1 });
+        pos: (posSum.get(stop) || 0) / count, distinguishes,
+        score: (list.length - 1) - distinguishes.size });
     }
-    for (const c of candidates) {
-      c.text = c.kind === "via" ? `${c.stop}経由`
-        : `${c.stop}を通らない`;
-    }
+    for (const c of candidates) c.text = textOf([c]);
     candidates.sort((a, b) => a.score - b.score ||
       (a.kind === b.kind ? 0 : a.kind === "via" ? -1 : 1) ||
       a.pos - b.pos);
-    // 表記が他経路と重なる場合は、同程度に重ならない別の停留所へ
-    const best = candidates.find((c) => !usedTexts.has(c.text)) ||
-      candidates[0];
-    usedTexts.add(best.text);
-    return { id: r && r.id, text: best.text,
-      stop: best.stop, kind: best.kind, unique: best.score === 0 };
+    const others = list.map((_, oi) => oi).filter((oi) => oi !== ri);
+    // 停留所集合が同一の他経路があると、有無の組み合わせでは
+    // 区別できない（最小組み合わせ探索をしない）
+    const indistinguishable = others.some((oi) =>
+      sets[oi].size === sets[ri].size &&
+      [...sets[ri]].every((stop) => sets[oi].has(stop)));
+    let chosen = null;
+    if (!indistinguishable) {
+      // 最小の組み合わせを厳密に探す（1停→2停→…と増やす）。
+      // まだ区別できていない他経路を1つ選び、それと区別できる
+      // 候補で分岐する。候補は優先順（score・通る停留所・手前）
+      // に試すため、同点では読みやすい組み合わせが残る。
+      let nodes = 0;
+      const search = (uncovered, picked, limit) => {
+        if (!uncovered.length) return picked;
+        if (picked.length >= limit || nodes > 20000) return null;
+        nodes += 1;
+        const target = uncovered[0];
+        for (const c of candidates) {
+          if (!c.distinguishes.has(target)) continue;
+          const rest = uncovered.filter(
+            (oi) => !c.distinguishes.has(oi));
+          const found = search(rest, [...picked, c], limit);
+          if (found) return found;
+          if (nodes > 20000) return null;
+        }
+        return null;
+      };
+      for (let limit = 1; limit <= others.length && !chosen; limit++) {
+        nodes = 0;
+        chosen = search(others, [], limit);
+      }
+    }
+    if (!chosen) {
+      // 区別できない、または探索上限超過: 従来どおり最も他経路と
+      // 重ならない停留所1つ（表記重複は避ける）
+      const best = candidates.find((c) => !usedTexts.has(c.text)) ||
+        candidates[0];
+      chosen = [best];
+    }
+    const text = textOf(chosen);
+    usedTexts.add(text);
+    const ordered = [...chosen].sort((a, b) =>
+      (a.kind === b.kind ? a.pos - b.pos
+        : a.kind === "via" ? -1 : 1));
+    return { id: r && r.id, text,
+      stop: ordered[0].stop, stops: ordered.map((c) => c.stop),
+      kind: ordered[0].kind, kinds: ordered.map((c) => c.kind),
+      unique: !indistinguishable &&
+        others.every((oi) =>
+          chosen.some((c) => c.distinguishes.has(oi))) };
   });
+}
+// 経路に含まれる種別バッジ（空港リムジンの特快、ひのくに号の
+// SNS／植木IC経由／各停）の表示文字列。区間APIの routes[].badges
+// （{label, count} の配列）を便数の多い順に並べる。経路内に
+// 種別の違う便が混在する場合は複数出す。
+function rankingSectionRouteBadgesText(route) {
+  const badges = (route && Array.isArray(route.badges)
+    ? route.badges : [])
+    .map((x) => (x && typeof x === "object" ? x.label : x))
+    .filter(Boolean);
+  return badges.join("・");
 }
 // 経路を通る系統の表示文字列（便数の多い順。区間APIの routeLabels
 // は最大5件で、総数は routeLabelCount）。max 件まで示し、残りは
@@ -2046,7 +2125,7 @@ const RANKING_SECTION_ROUTE_COLORS = [
 ];
 // points を経路ごとにまとめる。routeInfos は選択中経路の
 // {id, number, labelText}（便数の多い順。labelText は系統番号と
-// 一意に定まるバス停1つの表記）。実績のある経路だけ返し、
+// 種別バッジと一意に定まるバス停の表記）。実績のある経路だけ返し、
 // routeInfos に無い経路の点は末尾に番号順で付ける。
 function rankingSectionChartSeries(points, routeInfos) {
   const byRoute = new Map();
@@ -2380,7 +2459,7 @@ if (typeof module !== "undefined" && module.exports) {
     rankingSectionChartSeries,
     RANKING_SECTION_ROUTE_COLORS,
     filterRankingSectionRoutes, rankingSectionRouteStopLabels,
-    rankingSectionRouteSystemsText,
+    rankingSectionRouteSystemsText, rankingSectionRouteBadgesText,
     rankingSectionMostFrequentRouteId,
     rankingSectionEffectiveRouteExcluded,
     dayStartUnix, operatingDayStartUnix, isBeforeOperatingDay,
@@ -3997,7 +4076,7 @@ if (typeof document !== "undefined") {
     notes.push("1便ずれ修正：同じ系統・始発地で連続する便の始発・次停留所の実績が次便の定刻に一致し、最後の付け替え先の便が未観測（吸収境界）で正常に戻る形は、元データで車両実績の便紐付けが1便ずれているとみなし、実績を1便あとの便へ付け替えて最大遅れ・最大増加・区間指標を計算します（2026年12月19日決定。過去日・当日分の双方に読み出し時に適用し、観測便数は変わりません）。運行間隔8〜60分、付け替え後の始発遅れ-1〜5分、次停留所実績も付け替え先定刻に近接すること等を条件とし、単発ずれは吸収境界が確定し近接が厳しい場合だけ修正します。当日運行中で吸収境界が未確定の場合は3便以上の連鎖だけ暫定修正として表示します。各停実績が無い日は最大遅れを定刻差分で直しますが、始発区間が単独最大だった最大増加は次点が不明なため表示しません。修正した便には便行と各停詳細に注記します。");
     notes.push("当日・前日のほか2026年12月13日以降は日付指定可（90日保持、古い分は削除）。確定済みは「確定」表示。フィルター並びは運行中・時間帯・運行会社・区間・系統で、異種同士はAND。系統・運行会社は複数選択（いずれかに合う便が対象）、産交・都市バスは営業所でも可。会社全体＋その営業所は会社全体が対象。営業所情報なしは営業所選択時に対象外、会社全体選択時に対象。集計はフィルターにかかわらず全便が母数です。");
     notes.push("系統フィルターのパネル内の区分ボタンで、都市間バス（ひのくに号・やまびこ号・九州横断バス・あまくさ号・たかもり号・たかちほ号・あまぽ・阿蘇山上特急・高千穂〜阿蘇線等）／空港リムジンバス（AP系統と空港直行便）／熊本市内を通る一般路線バス／熊本市を通らない一般路線バスをワンタッチで選択できます（複数選択可）。一般路線の市内・市外は停留所座標が熊本市域内にあるかで判定します。区分が記録されていない過去日の便も、事業者・系統・始発終着・時刻の照合で区分付けして対象にします（照合できない便だけ対象外）。");
-    notes.push("区間フィルターは始点と終点の停留所名を指定し、その順に両方を通る便だけを抽出します（逆方向は対象外。同名の停留所は名前単位で扱い、同じ便で複数回現れる場合は両端とも実績が使える最も早い組み合わせを使います）。着目点は区間内で遅れがどのくらい増えたかと区間内の所要時間で、並び替えは区間遅れ増加順（標準。終点の遅れ分−始点の遅れ分の降順）、区間所要時間順（終点通過実績−始点通過実績の降順）、始点通過時刻順（昇順）から選べます。便全体の最大遅れ・最大増加は補助情報として小さく表示します。代表実績は最大遅れと同基準（原則発車、降車専用・終点は到着。みなし終点・みなし早着含む）で、未観測・異常区間・巻き戻りの実績は使わず、その便は区間実績なしとして抽出対象に残り並び替えでは末尾になります。始点・終点のどちらかを確定すると、もう片方は直通バスがある停留所だけが候補に出て、両方を確定すると自動で適用されます。経路違い（始点→終点間の経由停留所の並びが違う便）がある場合は、表示する経路を複数選択できます（初期状態は便数が一番多い経路のみ選択。選択肢にはその経路を通る系統番号（事業者・愛称含む）を目立つ表記で出し、バス停表記は経路が一意に定まるバス停一つだけにします（その経路だけが通る停留所を「○○経由」、無ければその経路だけが通らない停留所を「○○を通らない」、途中停車なしはその旨。1停では一意に定まらない経路は最も他経路と重ならない停留所一つで示し、系統番号と途中停数で区別します）。全経由は選択肢にマウスを重ねると確認できます。区間実績が無い便も経路選択の対象です）。区間フィルター適用中は円グラフの代わりに、横軸が始点の通過実績時間の折れ線グラフを2つ（区間所要時間と区間遅れ時間＝区間内の遅れ増加、画面の横幅いっぱいに表示）表示します。太線は当該便の前後同数を取る移動平均で、窓幅は奇数のみ（6便以下は移動平均なし、39便前後で5便、360便で15便、最大21便）、細線・点は各便の生データで、表示は「両方／生データのみ／移動平均のみ」を切り替えられます。経路違いを複数選択している場合は同じグラフに経路ごとに色の異なる線を出し、移動平均の窓幅は経路ごとの便数で決まります（凡例の経路番号は経路選択肢の番号と共通）。区間実績が無い便はグラフに入れず件数だけ注記します。折れ線グラフと円グラフは「画像で共有／保存」で、対象日と適用中フィルターを埋め込んだPNG画像にできます。各停実績の記録が無い日（2026年12月13日等）は使えません。");
+    notes.push("区間フィルターは始点と終点の停留所名を指定し、その順に両方を通る便だけを抽出します（逆方向は対象外。同名の停留所は名前単位で扱い、同じ便で複数回現れる場合は両端とも実績が使える最も早い組み合わせを使います）。着目点は区間内で遅れがどのくらい増えたかと区間内の所要時間で、並び替えは区間遅れ増加順（標準。終点の遅れ分−始点の遅れ分の降順）、区間所要時間順（終点通過実績−始点通過実績の降順）、始点通過時刻順（昇順）から選べます。便全体の最大遅れ・最大増加は補助情報として小さく表示します。代表実績は最大遅れと同基準（原則発車、降車専用・終点は到着。みなし終点・みなし早着含む）で、未観測・異常区間・巻き戻りの実績は使わず、その便は区間実績なしとして抽出対象に残り並び替えでは末尾になります。始点・終点のどちらかを確定すると、もう片方は直通バスがある停留所だけが候補に出て、両方を確定すると自動で適用されます。経路違い（始点→終点間の経由停留所の並びが違う便）がある場合は、表示する経路を複数選択できます（初期状態は便数が一番多い経路のみ選択。選択肢にはその経路を通る系統番号（事業者・愛称含む）を目立つ表記で出し、バス停表記は経路が一意に定まるバス停だけにします（その経路だけが通る停留所を「○○経由」、無ければその経路だけが通らない停留所を「○○を通らない」、途中停車なしはその旨。1停では一意に定まらない経路は一意に定まるまで停留所を2つ、3つと増やします）。空港リムジンの特快、ひのくに号のSNS／植木IC経由／各停は種別バッジを付けます（経路内に種別の違う便が混在する場合は複数表示）。全経由は選択肢にマウスを重ねると確認できます。区間実績が無い便も経路選択の対象です）。区間フィルター適用中は円グラフの代わりに、横軸が始点の通過実績時間の折れ線グラフを2つ（区間所要時間と区間遅れ時間＝区間内の遅れ増加、画面の横幅いっぱいに表示）表示します。太線は当該便の前後同数を取る移動平均で、窓幅は奇数のみ（6便以下は移動平均なし、39便前後で5便、360便で15便、最大21便）、細線・点は各便の生データで、表示は「両方／生データのみ／移動平均のみ」を切り替えられます。経路違いを複数選択している場合は同じグラフに経路ごとに色の異なる線を出し、移動平均の窓幅は経路ごとの便数で決まります（凡例の経路番号は経路選択肢の番号と共通）。区間実績が無い便はグラフに入れず件数だけ注記します。折れ線グラフと円グラフは「画像で共有／保存」で、対象日と適用中フィルターを埋め込んだPNG画像にできます。各停実績の記録が無い日（2026年12月13日等）は使えません。");
     notes.push("時間帯フィルターは最大増加区間の終点時刻（始発最大は始発時刻、同点はいずれかの終点）が選択時間帯（1時間刻み・複数可）に入る便のみ。定刻／実績基準を選択可。最大増加なし・基準時刻なし（追加前の実績時刻など）は対象外です。");
     notes.push("運行中フィルターは現在運行中の便のみ。系統・時間帯・運行会社と併用可。過去日・確定日は使えず、前日・過去日へ切替で自動解除されます。");
     notes.push("便タップで全停の定刻・通過時刻・遅れ・営業所・車両番号を全画面パネルで表示。通過は発車実績、降車専用・終点は到着実績（発／着併記）。最大遅れ地点は背景で強調し「最大遅れ地点へ」で移動でき、最大増加区間は赤帯と始点「→」・終点「最大増加+○分」で同点全区間を強調（始発時点は始発に表示）。異常区間・終点実績無効化・みなし終点到着・みなし早着は注記。巻き戻り実績は予測固定とみなして除外・注記（終点巻き戻りはみなし対象に戻すが、最後の観測が手前実績より早ければみなしません）。未観測は通過・遅れとも「—」（推定しません）。運行中は観測済み実績・未通過は定刻のみ（予測なし）。車両番号は観測できなければ「不明」。各停記録は2026年12月14日途中から、完全な記録は12月15日からで、それ以前は表示できません。");
@@ -4179,7 +4258,10 @@ if (typeof document !== "undefined") {
           : `定刻${r.schedTravelMinMin}〜${r.schedTravelMinMax}分`)
         : "";
       // 系統番号を目立つ表記にし、バス停表記は経路が一意に
-      // 定まるバス停一つだけにする（2026-12-19 ユーザー要望）
+      // 定まるバス停だけにする（2026-12-19 ユーザー要望。
+      // 1停で定まらなければ一意に定まるまで増やす）。空港
+      // リムジンの特快、ひのくに号のSNS／植木IC経由／各停は
+      // 種別バッジを付ける（混在経路は複数出す）
       const opChips = (r.operators || [])
         .map((op) => opChip(op, true)).join("");
       const systemChips = (r.routeLabels || []).slice(0, 3)
@@ -4188,6 +4270,14 @@ if (typeof document !== "undefined") {
         (r.routeLabelCount > 3
           ? `<span class="rank-section-route-more">他${r.routeLabelCount - 3}系統</span>`
           : "");
+      const badgeChips = (r.badges || [])
+        .map((x) => {
+          const label = x && typeof x === "object" ? x.label : x;
+          if (!label) return "";
+          return label === "特快"
+            ? `<span class="tokkai rank-section-route-badge">${escapeHtml(label)}</span>`
+            : `<span class="badge-outline rank-section-route-badge">${escapeHtml(label)}</span>`;
+        }).join("");
       const viaCount = r.via && r.via.length
         ? `途中${r.via.length}停` : "途中0停";
       const sub = [sched, viaCount].filter(Boolean).join("／");
@@ -4196,7 +4286,7 @@ if (typeof document !== "undefined") {
         : `${rankingSectionApplied.from}→${rankingSectionApplied.to}（途中停車なし）`;
       const stopLabel = stopLabelById.get(r.id);
       return `<button class="rank-filter-option rank-section-route-option${selected ? " active" : ""}" data-rank-section-route="${escapeHtml(r.id)}" type="button" aria-pressed="${selected}" title="${escapeHtml(viaTitle)}">` +
-        `<span class="rank-section-route-main"><span class="rank-section-route-no">${selected ? "☑" : "☐"} 経路${routeIndex + 1}</span>${opChips}${systemChips}` +
+        `<span class="rank-section-route-main"><span class="rank-section-route-no">${selected ? "☑" : "☐"} 経路${routeIndex + 1}</span>${opChips}${systemChips}${badgeChips}` +
         (stopLabel
           ? `<span class="rank-section-route-stop">${escapeHtml(stopLabel.text)}</span>`
           : "") +
@@ -4207,7 +4297,7 @@ if (typeof document !== "undefined") {
     }).join("");
     const selectedCount = sec.routes.filter(
       (r) => !state.excluded.has(r.id)).length;
-    return `<div class="rank-count">経路違いが${sec.routes.length}経路あります。表示する経路を選べます（複数選択可・初期状態は便数が一番多い経路のみ選択。現在${selectedCount}/${sec.routes.length}経路を選択中）。経路は始点→終点間の経由停留所の並びで区別し、選択肢にはその経路を通る系統番号と、経路が一意に定まるバス停一つ（その経路だけが通る停留所、またはその経路だけが通らない停留所）を表示します。全経由は選択肢にマウスを重ねると確認できます。</div>` +
+    return `<div class="rank-count">経路違いが${sec.routes.length}経路あります。表示する経路を選べます（複数選択可・初期状態は便数が一番多い経路のみ選択。現在${selectedCount}/${sec.routes.length}経路を選択中）。経路は始点→終点間の経由停留所の並びで区別し、選択肢にはその経路を通る系統番号と種別バッジ（空港リムジンの特快、ひのくに号のSNS／植木IC経由／各停）と、経路が一意に定まるバス停（その経路だけが通る停留所、またはその経路だけが通らない停留所。1停で定まらなければ一意に定まるまで増やします）を表示します。全経由は選択肢にマウスを重ねると確認できます。</div>` +
       `<div class="rank-hour-chips">` +
       (state.excluded.size
         ? `<button class="chip" data-rank-section-routes-all="1" type="button">全経路を選択</button>`
@@ -4594,11 +4684,13 @@ if (typeof document !== "undefined") {
           })
           .map((r, routeIndex) => {
             if (routeState.excluded.has(r.id)) return null;
-            // 凡例も系統番号＋一意に定まるバス停一つで示す
+            // 凡例も系統番号＋種別バッジ＋一意に定まるバス停で示す
             const systems = rankingSectionRouteSystemsText(r, 2);
+            const badges = rankingSectionRouteBadgesText(r);
             const stopLabel = stopLabelById.get(r.id);
             return { id: r.id, number: routeIndex + 1,
-              labelText: [systems, stopLabel ? stopLabel.text : ""]
+              labelText: [systems, badges,
+                stopLabel ? stopLabel.text : ""]
                 .filter(Boolean).join(" ") };
           })
           .filter(Boolean);
