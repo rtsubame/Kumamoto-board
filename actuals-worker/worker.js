@@ -4128,6 +4128,27 @@ function rankingSectionServiceBadge(routeLabel, rawCode, stopNames,
   }
   return null;
 }
+// 経路表記の主要バス停判定用に、経由停留所名ごとの「その日に
+// その停留所を通る便数」（全事業者・全便。同じ便で複数回現れても
+// 1便）を数える。tripStopNameLists は便ごとの停留所名列で、
+// 当日分は保持中メタ、過去日は読み込み済み detailDay から作る
+// ため追加の行読みは無い。wantedNames（経路の経由停留所の和集合）
+// にある停留所だけ返す。
+function rankingSectionStopImportance(tripStopNameLists, wantedNames) {
+  const wanted = new Set(wantedNames || []);
+  const counts = {};
+  if (!wanted.size) return counts;
+  for (const list of tripStopNameLists || []) {
+    if (!Array.isArray(list)) continue;
+    const seen = new Set();
+    for (const name of list) {
+      if (!name || seen.has(name) || !wanted.has(name)) continue;
+      seen.add(name);
+      counts[name] = (counts[name] || 0) + 1;
+    }
+  }
+  return counts;
+}
 // 便ごとの区間実績（metric.viaNames 付き）に経路IDを付け、経路一覧を
 // 集計する。items は [{id, metric, op, routeLabel, badge}]。trips は
 // 便ID→指標（viaNames を落とし routeId を付けたもの）、routes は
@@ -5341,8 +5362,13 @@ export class ActualsStore {
           }
         }
         const { trips, routes } = rankingSectionRoutes(items);
+        const stopImportance = rankingSectionStopImportance(
+          Object.values(meta.trips).map((mt) =>
+            (mt.s || []).map((st) => meta.names[st[1]])),
+          routes.flatMap((r) => r.via));
         return { section: { date: dateStr, from: fromName, to: toName,
-          finalized, generatedAt, trips, routes }, status: 200 };
+          finalized, generatedAt, trips, routes, stopImportance },
+          status: 200 };
       }
       // メタ・ブロブが無い当日分（デプロイ直後等）はアーカイブへ
       // フォールバックする
@@ -5355,11 +5381,16 @@ export class ActualsStore {
     const names = namesRow.names;
     const fromIdx = names.indexOf(fromName);
     const toIdx = names.indexOf(toName);
+    let importanceLists = [];
     if (fromIdx >= 0 && toIdx >= 0) {
       // detailDay を日付範囲で読む（索引範囲検索。全表走査ではない。
       // 同じ区間の再計算は Pages 側共有キャッシュで抑える）
       const detail = this.loadDetailRecords(dateStr);
       const records = detail ? detail.records : new Map();
+      // 主要バス停判定用に読み込み済み記録を再利用する（追加の
+      // 行読みをしない）
+      importanceLists = [...records.values()].map((record) =>
+        (record.n || []).map((nIdx) => names[nIdx]));
       // 1便ずれ修正: 区間指標も付け替え先定刻で計算する
       const tripShifts = this.tripShiftsForDate(
         dateStr, nowUnix, catSig, detail);
@@ -5393,9 +5424,11 @@ export class ActualsStore {
       }
     }
     const { trips, routes } = rankingSectionRoutes(items);
+    const stopImportance = rankingSectionStopImportance(
+      importanceLists, routes.flatMap((r) => r.via));
     return { section: { date: dateStr, from: fromName, to: toName,
       finalized: true, generatedAt: namesRow.archivedAt || nowUnix,
-      trips, routes }, status: 200 };
+      trips, routes, stopImportance }, status: 200 };
   }
   // 保持範囲外のアーカイブ削除と、旧スロット（rankingPrev/rankingFinal）
   // の移行。旧スロットは保持範囲内ならアーカイブへ移し、2026-12-12 等
@@ -6098,6 +6131,7 @@ export const __test = {
   rankingDetailRecordToApi, detailIncFromStops, rankingSectionMetric,
   detectTripShifts, applyTripShiftToEntry, applyTripShiftToDetail,
   rankingSectionReachable, rankingSectionRoutes, rankingSectionRouteId,
+  rankingSectionStopImportance,
   rankingSectionServiceBadge,
   rankingSectionRouteLabel,
   buildDebugDataIndex, updateDebugPredDeps, updateDebugVehHistory,
