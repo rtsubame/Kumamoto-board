@@ -1024,7 +1024,10 @@ def compute_loop_pairs(loop_trips, service_days, target_date=None):
     戻り値: (pairs {次便id: 前便id}, terminates [止便id])。
     判定停留所は便自身の停車順序の終点1つ前、照合時刻はその停留所の
     定刻発車。止=熊本駅止め確定、無印=同一系統の次の熊本駅前発車
-    （到着後60分以内、到着順にclaim）へペア。時刻表に一致しない便は
+    （到着後2分以上90分以内、到着順にclaim）へペア。折り返し1分は
+    のりば移動が間に合わず成立しない（例: 平日O1-0 16:44着は16:45発
+    ではなく16:59発へ連続する。車両番号実績でも確認済み。2分・3分の
+    折り返しは実績があるため下限は2分）。時刻表に一致しない便は
     判定なしで、ブラウザ側の観測判定に残る。日付別データ
     （entry["dates"]、年末年始特別ダイヤ等）がある運行日は、
     serviceの曜日区分より日付別データを優先する。"""
@@ -1085,7 +1088,7 @@ def compute_loop_pairs(loop_trips, service_days, target_date=None):
         for dep_sec, next_t in departures:
             if next_t["raw"] != prev_t["raw"] or next_t["id"] in claimed:
                 continue
-            if dep_sec > arr_sec and dep_sec - arr_sec <= 3600:
+            if 120 <= dep_sec - arr_sec <= 5400:
                 claimed.add(next_t["id"])
                 pairs[next_t["id"]] = prev_t["id"]
                 break
