@@ -1023,43 +1023,58 @@ def compute_loop_pairs(loop_trips, service_days, target_date=None):
     loop_trips: 当日運行の都市バスO系統便 [{id, raw, seq, service_id}]
     戻り値: (pairs {次便id: 前便id}, terminates [止便id])。
     判定停留所は便自身の停車順序の終点1つ前、照合時刻はその停留所の
-    定刻発車。止=熊本駅止め確定、無印=同一系統の次の熊本駅前発車
-    （到着後2分以上90分以内、到着順にclaim）へペア。折り返し1分は
-    のりば移動が間に合わず成立しない（例: 平日O1-0 16:44着は16:45発
-    ではなく16:59発へ連続する。車両番号実績でも確認済み。2分・3分の
-    折り返しは実績があるため下限は2分）。時刻表に一致しない便は
+    定刻発車。止=熊本駅止め確定、無印=到着順に同一系統の直近の
+    熊本駅前発車（到着時刻以降60分以内、同分折り返し含む）へペア。
+    直近発車が原則なのは公式HTML時刻表の便詳細240件（北岡神社前・
+    本山営業所・二本木口、平日/土曜/日曜+年末特別）と車両番号実績
+    （2026-12-15〜20）で確認済みで、0分・1分折り返しも実在する
+    （日曜O1-0 06:51着→06:51発等）。例外は平日の運用2件だけ
+    （workingPairOverrides: O1-0 16:44着→16:59発で16:45発は始発、
+    O2-0 17:24着→17:45発で17:30発は始発）。時刻表に一致しない便は
     判定なしで、ブラウザ側の観測判定に残る。日付別データ
     （entry["dates"]、年末年始特別ダイヤ等）がある運行日は、
-    serviceの曜日区分より日付別データを優先する。"""
+    serviceの曜日区分より日付別データを優先し、例外指定は適用しない。"""
     here = os.path.dirname(os.path.abspath(__file__))
     with open(os.path.join(here, "loop_timetable.json"), encoding="utf-8") as f:
-        table = json.load(f)["entries"]
+        table_data = json.load(f)
+    table = table_data["entries"]
+    overrides = table_data.get("workingPairOverrides") or []
     by_key = {(e["routeCode"], e["preStopId"]): e for e in table}
 
     def verdict(t):
+        """(判定, 例外指定の発車時刻 or None) を返す。"""
         seq = t["seq"]
         if len(seq) < 2 or seq[-1][0].split("_")[0] != "100339":
-            return None
+            return None, None
         prev = seq[-2]
         entry = by_key.get((t["raw"], prev[0]))
         if entry is None:
-            return None
+            return None, None
         day = None
+        is_special = False
         if target_date is not None:
             day = (entry.get("dates") or {}).get(target_date.isoformat())
+            is_special = day is not None
+        day_type = loop_day_type(service_days.get(t["service_id"]) or [])
         if day is None:
-            day_type = loop_day_type(service_days.get(t["service_id"]) or [])
             if day_type is None:
-                return None
+                return None, None
             day = entry["days"].get(day_type)
         if day is None or prev[2] is None:
-            return None
+            return None, None
         tm = f"{prev[2] // 3600:02d}:{(prev[2] % 3600) // 60:02d}"
         if tm in day["tome"]:
-            return "tome"
+            return "tome", None
         if tm in day["all"]:
-            return "continues"
-        return None
+            override = None
+            if not is_special:
+                for o in overrides:
+                    if (o["routeCode"] == t["raw"] and o["dayType"] == day_type
+                            and o["preStopTime"] == tm):
+                        override = o["departureTime"]
+                        break
+            return "continues", override
+        return None, None
 
     arrivals = []
     departures = []
@@ -1071,7 +1086,7 @@ def compute_loop_pairs(loop_trips, service_days, target_date=None):
         if seq[0][0].split("_")[0] == "100339" and seq[0][2] is not None:
             departures.append((seq[0][2], t))
         if seq[-1][0].split("_")[0] == "100339":
-            v = verdict(t)
+            v, override = verdict(t)
             if v == "tome":
                 terminates.append(t["id"])
             elif v == "continues":
@@ -1079,19 +1094,29 @@ def compute_loop_pairs(loop_trips, service_days, target_date=None):
                 if t.get("arr") and str(seq[-1][1]) in t["arr"]:
                     arr = t["arr"][str(seq[-1][1])]
                 if arr is not None:
-                    arrivals.append((arr, t))
+                    arrivals.append((arr, t, override))
     arrivals.sort(key=lambda x: x[0])
     departures.sort(key=lambda x: x[0])
     pairs = {}
     claimed = set()
-    for arr_sec, prev_t in arrivals:
-        for dep_sec, next_t in departures:
-            if next_t["raw"] != prev_t["raw"] or next_t["id"] in claimed:
-                continue
-            if 120 <= dep_sec - arr_sec <= 5400:
-                claimed.add(next_t["id"])
-                pairs[next_t["id"]] = prev_t["id"]
-                break
+    for arr_sec, prev_t, override in arrivals:
+        candidates = [
+            (dep_sec, next_t) for dep_sec, next_t in departures
+            if next_t["raw"] == prev_t["raw"]
+            and next_t["id"] not in claimed
+            and 0 <= dep_sec - arr_sec <= 3600
+        ]
+        chosen = None
+        if override:
+            for dep_sec, next_t in candidates:
+                if f"{dep_sec // 3600:02d}:{(dep_sec % 3600) // 60:02d}" == override:
+                    chosen = (dep_sec, next_t)
+                    break
+        if chosen is None and candidates:
+            chosen = candidates[0]
+        if chosen is not None:
+            claimed.add(chosen[1]["id"])
+            pairs[chosen[1]["id"]] = prev_t["id"]
     return pairs, sorted(terminates)
 
 
