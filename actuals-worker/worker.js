@@ -1419,6 +1419,12 @@ function anomalyInvalidatesTerminus(ranges, terminusSeq,
 // ひとつ前の実績が異常区間・巻き戻りで除外されている便には
 // 適用しない（呼び出し側で確認する）。当日蓄積分は修復で
 // 再判定し、過去日の確定分は変更前計算のまま遡及しない。
+// 2026-12-23 追記: ユーザーの指摘で、刻印時刻の車両位置による
+// 判定（terminusStampPositionVerdict）を主とし、この極端な形は
+// 位置記録で判定できない場合だけの判定として残す
+// （terminusStampSuspect 参照）。位置が終点近くにあった便は
+// 極端な形でも数え、位置が終点近くになかった便は定刻所要・
+// 距離によらず無効化する。
 function lateTerminusStampSuspect(prevSched, prevTime, termSched,
     termTime, distM = null) {
   if (![prevSched, prevTime, termSched, termTime]
@@ -1429,6 +1435,109 @@ function lateTerminusStampSuspect(prevSched, prevTime, termSched,
   const actualGap = termTime - prevTime;
   return actualGap - schedGap >= 900 &&
     actualGap >= 4 * Math.max(schedGap, 60);
+}
+// 終点刻印時刻の車両位置判定（2026-12-23 ユーザー質問への対応。
+// 極端な形だけの無効化ではなく、終点バス停の時刻刻印の時に
+// 位置情報を参照して、本当にバス停で刻印されたかどうかで判断
+// できないか、という指摘）。
+// 車両座標は当日ブロブに位置時刻が変わった分だけ便ごとに記録され
+// （recordVehiclePositions）、makePosContext が同じ車両番号の便
+// （終点到着後の回送・次便を含む）の軌跡も合流して引ける。その
+// ため、刻印時刻に車両が終点停留所近くにいたか／いなかったかを
+// 当日分については判定できる。確定アーカイブには座標が残らない
+// ため、過去日の確定分には適用できない（判定結果の tb フラグ
+// だけが残る。座標裏取りの異常区間検知と同じ制約）。
+// 判定は3値:
+// - "near": 刻印時刻±120秒以内に終点から500m以内の位置記録が
+//   ある、または前後120秒以内の位置記録を刻印時刻へ補間した
+//   位置が500m以内。バス停で刻印されたとみなし、最終区間が
+//   極端に長くても終点実績を数える（実際に最終区間で長時間
+//   止まっていた便の実際の到着時刻を異常扱いしない）
+// - "away": 近くにいた証拠が無く、位置記録が刻印時刻に終点近く
+//   にいなかったことを示す（coordContradiction と同条件。前後
+//   120秒以内の補間位置が500m超、または直近位置が1km以上
+//   離れていて両立に直線速度120km/h超が必要）。回送・入庫先等
+//   で刻印された形として、最終区間の定刻所要・距離によらず
+//   終点実績を無効化する
+// - "unknown": 刻印時刻の前後に使える位置記録が無い（欠測・
+//   電源断・車両番号不明・停留所座標なし等）。位置では判定
+//   できないため、従来の極端な形（lateTerminusStampSuspect）
+//   だけを残す。回送後に位置測定が再開せず刻印だけが届く便は
+//   この形になり、位置判定だけに置換すると無効化できなくなる
+// 位置時刻の鮮度は時刻窓で担保する（古い座標が残っていても、
+// 位置時刻が刻印時刻から離れていれば近傍証拠にはならない）。
+function terminusStampPositionVerdict(track, pt, t) {
+  if (!track || !track.length || !pt || !Number.isFinite(t)) {
+    return "unknown";
+  }
+  let lo = 0, hi = track.length;
+  while (lo < hi) {
+    const mid = (lo + hi) >> 1;
+    if (track[mid][0] < t - 600) lo = mid + 1;
+    else hi = mid;
+  }
+  let nearest = null, nearestDt = Infinity;
+  let prev = null, next = null;
+  for (let i = lo; i < track.length && track[i][0] <= t + 600; i++) {
+    const p = track[i];
+    const dt = Math.abs(p[0] - t);
+    if (dt <= 120 && haversineM(p[1], p[2], pt[0], pt[1]) <= 500) {
+      return "near";
+    }
+    if (dt < nearestDt) { nearestDt = dt; nearest = p; }
+    if (p[0] <= t) prev = p;
+    if (p[0] >= t && next === null) next = p;
+  }
+  if (prev && next && next[0] > prev[0] && next[0] - prev[0] <= 120) {
+    const ratio = (t - prev[0]) / (next[0] - prev[0]);
+    const lat = prev[1] + (next[1] - prev[1]) * ratio;
+    const lon = prev[2] + (next[2] - prev[2]) * ratio;
+    return haversineM(lat, lon, pt[0], pt[1]) <= 500
+      ? "near" : "away";
+  }
+  if (!nearest || nearestDt > 600) return "unknown";
+  const nearestDist = haversineM(nearest[1], nearest[2], pt[0], pt[1]);
+  return nearestDist >= 1000 &&
+    nearestDist / Math.max(nearestDt, 1) * 3.6 > 120
+    ? "away" : "unknown";
+}
+// 終点停留所の座標（ranking.json の pts）。無ければ null。
+function terminusStopPt(meta, mt, terminusSeq) {
+  if (!meta || !Array.isArray(meta.pts) || !mt) return null;
+  const termSt = metaStopOf(mt, terminusSeq);
+  if (!termSt) return null;
+  return (Number.isInteger(termSt[4]) && termSt[4] >= 0)
+    ? meta.pts[termSt[4]] : null;
+}
+// 終点実績を回送・入庫時の測定とみなして無効化するか。位置判定を
+// 主とし、判定不能（"unknown"）の場合だけ極端な形で判定する。
+// prevSched/prevTime/termSched/termTime は同じ基準（運行日00:00
+// からの秒、または unix 秒）で渡すこと。ひとつ前の実績が無い便は
+// prevSched/prevTime に null を渡し、位置判定 "away" の場合だけ
+// 無効化する（極端な形はひとつ前が無いと判定できない）。
+function terminusStampSuspect(prevSched, prevTime, termSched,
+    termTime, distM, verdict) {
+  if (verdict === "away") return true;
+  if (verdict === "near") return false;
+  return lateTerminusStampSuspect(prevSched, prevTime, termSched,
+    termTime, distM);
+}
+// 位置判定のために軌跡を復号する価値があるか（全便の終点実績に
+// ついて毎観測・毎修復で軌跡を復号しないためのゲート。追加の
+// 行読みは無いが、DO の CPU を無駄に使わない）。最終区間の
+// 所要が定刻より3分以上長い便（回送・入庫時の刻印なら遅れの
+// 跳ね上がりとして現れる。跳ね上がりが3分未満なら過大評価も
+// その範囲に収まる）、既に終点無効化されている便（位置証拠で
+// 回復できるか再判定する）、ひとつ前の実績が無く終点遅れが
+// 10分以上の便だけ位置判定する。
+function terminusPositionCheckWorth(prevSched, prevTime, termSched,
+    termTime, alreadyInvalid) {
+  if (!Number.isFinite(termTime)) return false;
+  if (alreadyInvalid) return true;
+  if (![prevSched, prevTime, termSched].every(Number.isFinite)) {
+    return Number.isFinite(termSched) && termTime - termSched >= 600;
+  }
+  return (termTime - prevTime) - (termSched - prevSched) >= 180;
 }
 // 最終区間の停留所間直線距離（m）。座標が無ければ null。
 function finalSegmentDistM(meta, mt, terminusSeq) {
@@ -2311,9 +2420,11 @@ function processRankingEvents(e, meta, mt, events, vehSeq, nowUnix,
       e.rb = [...rollbackSeqs].sort((a, b) => a - b);
     }
     // 終点到着実績の無効化（判定は anomalyInvalidatesTerminus と
-    // lateTerminusStampSuspect 参照）。一時無効化対象日は上で
+    // terminusStampSuspect 参照。刻印時刻の車両位置判定を主とし、
+    // 位置記録で判定できない場合だけ極端な形で判定する。
+    // 2026-12-23 ユーザー指摘）。一時無効化対象日は上で
     // 再計算済みだが、ここでも同じ判定を通して漏れを防ぐ。
-    // ひとつ前と終点の現在の実績が取れている場合は毎回再判定し、
+    // 終点の現在の実績が取れている場合は毎回再判定し、
     // フィードが終点実績を実際の到着時刻へ修正したら無効化を
     // 取り消して回復する（粘着ラベル回復と同方針）。実績が
     // フィードから落ちて再判定できない場合は粘着性を維持する
@@ -2321,31 +2432,43 @@ function processRankingEvents(e, meta, mt, events, vehSeq, nowUnix,
       const termRep = repTimeBySeq.get(terminusSeq);
       const prevRep = repTimeBySeq.get(terminusSeq - 1);
       let suspect = false;
-      if (termRep && prevRep &&
-          !rollbackSeqs.has(terminusSeq - 1) &&
-          !rollbackSeqs.has(terminusSeq) &&
-          !inAnomalyExclusion(terminusSeq - 1, e.ans, terminusSeq,
-            prevRep.time)) {
-        const prevSt = metaStopOf(mt, terminusSeq - 1);
+      let verdict = "unknown";
+      if (termRep && !rollbackSeqs.has(terminusSeq)) {
         const termSt = metaStopOf(mt, terminusSeq);
-        if (prevSt && termSt) {
-          const prevKind = noPickup.has(terminusSeq - 1)
-            ? "arr" : "dep";
-          const prevEv = ordered.find((ev) =>
-            ev.seq === terminusSeq - 1 && ev.kind === prevKind &&
-            Number.isFinite(ev.time));
-          suspect = lateTerminusStampSuspect(
-            prevKind === "arr" ? prevSt[2] : prevSt[3],
-            (prevEv ? prevEv.time : prevRep.time) -
-              dayStartUnix(meta.serviceDate),
-            termSt[2],
-            termRep.time - dayStartUnix(meta.serviceDate),
-            finalSegmentDistM(meta, mt, terminusSeq));
+        const dayStart = dayStartUnix(meta.serviceDate);
+        let prevSched = null, prevTime = null;
+        if (prevRep && !rollbackSeqs.has(terminusSeq - 1) &&
+            !inAnomalyExclusion(terminusSeq - 1, e.ans, terminusSeq,
+              prevRep.time)) {
+          const prevSt = metaStopOf(mt, terminusSeq - 1);
+          if (prevSt) {
+            const prevKind = noPickup.has(terminusSeq - 1)
+              ? "arr" : "dep";
+            const prevEv = ordered.find((ev) =>
+              ev.seq === terminusSeq - 1 && ev.kind === prevKind &&
+              Number.isFinite(ev.time));
+            prevSched = prevKind === "arr" ? prevSt[2] : prevSt[3];
+            prevTime = (prevEv ? prevEv.time : prevRep.time) - dayStart;
+          }
+        }
+        if (termSt) {
+          const termTime = termRep.time - dayStart;
+          if (opts && opts.posCtx &&
+              terminusPositionCheckWorth(prevSched, prevTime,
+                termSt[2], termTime, !!e.tb)) {
+            const track = opts.posCtx.getTrack(opts.id || null, e.op,
+              opts.label || e.veh || null);
+            verdict = terminusStampPositionVerdict(track,
+              terminusStopPt(meta, mt, terminusSeq), termRep.time);
+          }
+          suspect = terminusStampSuspect(prevSched, prevTime,
+            termSt[2], termTime,
+            finalSegmentDistM(meta, mt, terminusSeq), verdict);
         }
       }
       if (incident) {
         e.tb = !!e.tb || suspect;
-      } else if (termRep && prevRep) {
+      } else if (termRep && (prevRep || verdict !== "unknown")) {
         e.tb = anomalyInvalidatesTerminus(e.ans, terminusSeq,
           termRep.time) || suspect;
       } else if (!e.tb && e.ans.length) {
@@ -3097,7 +3220,27 @@ function repairRankingAnomalyWindow(state, meta, blob, nowUnix) {
       continue;
     }
     const hits = detectRankingAnomalies(reps, mt.s[0][0]);
-    const track = coordinateCandidates(reps, terminusSeq).length
+    // 軌跡の復号は座標裏取り候補がある便と、終点刻印の位置判定が
+    // 必要な便（terminusPositionCheckWorth 参照）だけに限る
+    const termRep0 = reps.find((r) => r.seq === terminusSeq);
+    const prevRep0 = reps.find((r) => r.seq === terminusSeq - 1);
+    const termSt0 = metaStopOf(mt, terminusSeq);
+    const prevSt0 = metaStopOf(mt, terminusSeq - 1);
+    const noPickup0 = new Set(Array.isArray(mt.np) ? mt.np : []);
+    const prevSched0 = prevRep0 && prevSt0
+      ? (noPickup0.has(terminusSeq - 1) ? prevSt0[2] : prevSt0[3])
+      : null;
+    const prevTime0 = prevRep0
+      ? ((noPickup0.has(terminusSeq - 1) && bt.arrivals &&
+          Number.isFinite(bt.arrivals[String(terminusSeq - 1)]))
+        ? bt.arrivals[String(terminusSeq - 1)] : prevRep0.time) -
+        dayStart
+      : null;
+    const needTerminusTrack = !!(termRep0 && termSt0 &&
+      terminusPositionCheckWorth(prevSched0, prevTime0, termSt0[2],
+        termRep0.time - dayStart, !!e.tb));
+    const track = (coordinateCandidates(reps, terminusSeq).length ||
+        needTerminusTrack)
       ? posCtx.getTrack(id, e.op, e.veh || bt.vehLabel || null) : [];
     for (const hit of detectCoordinateAnomalies(reps, meta, mt, track,
         terminusSeq)) {
@@ -3145,29 +3288,30 @@ function repairRankingAnomalyWindow(state, meta, blob, nowUnix) {
       oldAns.some((r) => r.how === undefined);
     const termRep = reps.find((r) => r.seq === terminusSeq);
     const prevRep = reps.find((r) => r.seq === terminusSeq - 1);
-    // 終点だけ極端に遅れて刻印された形（回送・入庫時の測定と
-    // みられる形）も終点無効化の根拠にする。ひとつ前が異常区間・
-    // 巻き戻りで除外されている場合は適用しない
+    // 終点刻印が回送・入庫時の測定とみられる形も終点無効化の
+    // 根拠にする。刻印時刻の車両位置判定を主とし、位置記録で
+    // 判定できない場合だけ極端な形で判定する（2026-12-23
+    // ユーザー指摘。terminusStampSuspect 参照）。ひとつ前が
+    // 異常区間・巻き戻りで除外されている場合は極端な形を
+    // 適用しないが、位置判定 "away" はひとつ前の状態によらず
+    // 根拠になる
     let lateTerminusSuspect = false;
-    if (termRep && prevRep &&
-        !(Array.isArray(e.rb) &&
-          (e.rb.includes(terminusSeq - 1) ||
-            e.rb.includes(terminusSeq))) &&
+    let termVerdict = "unknown";
+    if (termRep &&
+        !(Array.isArray(e.rb) && e.rb.includes(terminusSeq))) {
+      const verdict = termVerdict = needTerminusTrack
+        ? terminusStampPositionVerdict(track,
+            terminusStopPt(meta, mt, terminusSeq), termRep.time)
+        : "unknown";
+      const prevUsable = !!(prevRep &&
+        !(Array.isArray(e.rb) && e.rb.includes(terminusSeq - 1)) &&
         !inAnomalyExclusion(terminusSeq - 1, hits, terminusSeq,
-          prevRep.time)) {
-      const noPickup = new Set(Array.isArray(mt.np) ? mt.np : []);
-      const prevSt = metaStopOf(mt, terminusSeq - 1);
-      const termSt = metaStopOf(mt, terminusSeq);
-      if (prevSt && termSt) {
-        const prevArrT = noPickup.has(terminusSeq - 1) && bt.arrivals
-          ? bt.arrivals[String(terminusSeq - 1)] : null;
-        lateTerminusSuspect = lateTerminusStampSuspect(
-          noPickup.has(terminusSeq - 1) ? prevSt[2] : prevSt[3],
-          (Number.isFinite(prevArrT) ? prevArrT : prevRep.time) -
-            dayStart,
-          termSt[2], termRep.time - dayStart,
-          finalSegmentDistM(meta, mt, terminusSeq));
-      }
+          prevRep.time));
+      lateTerminusSuspect = terminusStampSuspect(
+        prevUsable ? prevSched0 : null,
+        prevUsable ? prevTime0 : null,
+        termSt0 ? termSt0[2] : null, termRep.time - dayStart,
+        finalSegmentDistM(meta, mt, terminusSeq), verdict);
     }
     const tbJustified = anomalyInvalidatesTerminus(hits, terminusSeq,
       termRep ? termRep.time : null) || lateTerminusSuspect;
@@ -3184,7 +3328,8 @@ function repairRankingAnomalyWindow(state, meta, blob, nowUnix) {
     // 場合に限り取り消して回復する（粘着ラベル回復と同方針）
     const hasTbMismatch =
       (tbJustified && (!e.tb || e.ms === terminusSeq)) ||
-      (!!e.tb && !!termRep && !!prevRep && !tbJustified &&
+      (!!e.tb && !!termRep && (!!prevRep || termVerdict === "near") &&
+        !tbJustified &&
         !(incidentExcluded && incidentExcluded.has(terminusSeq)));
     // av=6 より前の蓄積分で異常区間がある便は、刻印時刻までの
     // 無効化を当日ブロブから再判定して最大値・最大増加を作り直す
@@ -4136,7 +4281,11 @@ function markDetailIncStops(stops, segments, incMin) {
     }
   }
 }
-function rankingDetailCore(meta, mt, blobTrip, entry, finalized, dayStart) {
+// opts: { id, label, posCtx }（終点刻印の位置判定用。当日分だけ
+// 渡す。過去日の確定アーカイブ詳細は保存済みレコードを使うため
+// ここを通らず、座標も残っていない）
+function rankingDetailCore(meta, mt, blobTrip, entry, finalized, dayStart,
+    opts = null) {
   if (!meta || !mt || !mt.s || !mt.s.length || !Array.isArray(meta.names)) {
     return null;
   }
@@ -4255,31 +4404,49 @@ function rankingDetailCore(meta, mt, blobTrip, entry, finalized, dayStart) {
   for (const st of stops) {
     if (rollbackSeqs.has(st.seq)) st.rollback = true;
   }
-  // 終点だけ極端に遅れて刻印された形（回送・入庫時の測定と
-  // みられる形）は、蓄積側の修復がまだ走っていない場合でも
-  // 詳細・区間フィルターで終点実績を無効化する。ひとつ前と
-  // 終点の実績が取れている場合は再判定し、根拠が再現しない
-  // 無効化は回復させる（過去日の確定アーカイブ詳細は保存済み
-  // レコードを使うため、ここを通らず変更前計算のまま）
+  // 終点刻印が回送・入庫時の測定とみられる形は、蓄積側の修復が
+  // まだ走っていない場合でも詳細・区間フィルターで終点実績を
+  // 無効化する。刻印時刻の車両位置判定を主とし、位置記録で
+  // 判定できない場合だけ極端な形で判定する（2026-12-23
+  // ユーザー指摘）。再判定できる場合は根拠が再現しない無効化を
+  // 回復させる（過去日の確定アーカイブ詳細は保存済みレコードを
+  // 使うため、ここを通らず変更前計算のまま）
   {
     const termStop1 = stops[stops.length - 1];
     const prevStop1 = stops.length >= 2
       ? stops[stops.length - 2] : null;
-    if (termStop1 && prevStop1 &&
-        termStop1.seq === terminusSeq &&
+    if (termStop1 && termStop1.seq === terminusSeq &&
+        termStop1.actual !== null && !termStop1.rollback) {
+      const prevUsable = !!(prevStop1 &&
         prevStop1.seq === terminusSeq - 1 &&
-        termStop1.actual !== null && prevStop1.actual !== null) {
-      const suspect = !prevStop1.anomaly && !prevStop1.rollback &&
-        !termStop1.rollback &&
-        lateTerminusStampSuspect(prevStop1.sched, prevStop1.actual,
+        prevStop1.actual !== null && !prevStop1.anomaly &&
+        !prevStop1.rollback);
+      let verdict = "unknown";
+      if (opts && opts.posCtx &&
+          terminusPositionCheckWorth(
+            prevUsable ? prevStop1.sched : null,
+            prevUsable ? prevStop1.actual : null,
+            termStop1.sched, termStop1.actual, termStop1.invalid)) {
+        const track = opts.posCtx.getTrack(opts.id || null,
+          e ? e.op : (opts.id || "").split(":")[0],
+          opts.label || (e ? e.veh : null) || null);
+        verdict = terminusStampPositionVerdict(track,
+          terminusStopPt(meta, mt, terminusSeq),
+          termStop1.actual + dayStart);
+      }
+      if (prevUsable || verdict !== "unknown") {
+        const suspect = terminusStampSuspect(
+          prevUsable ? prevStop1.sched : null,
+          prevUsable ? prevStop1.actual : null,
           termStop1.sched, termStop1.actual,
-          finalSegmentDistM(meta, mt, terminusSeq));
-      const justified = incident
-        ? termStop1.invalid
-        : anomalyInvalidatesTerminus(ansRanges, terminusSeq,
-            termStop1.actual + dayStart);
-      termStop1.invalid = justified || suspect;
-      if (e) e.tb = termStop1.invalid;
+          finalSegmentDistM(meta, mt, terminusSeq), verdict);
+        const justified = incident
+          ? termStop1.invalid
+          : anomalyInvalidatesTerminus(ansRanges, terminusSeq,
+              termStop1.actual + dayStart);
+        termStop1.invalid = justified || suspect;
+        if (e) e.tb = termStop1.invalid;
+      }
     }
   }
   // みなし早着: entry の ep（位置時刻）を通過時刻として表示する。
@@ -5787,12 +5954,14 @@ export class ActualsStore {
       return 0;
     }
     const dayStart = dayStartUnix(dateStr);
+    const posCtx = makePosContext(blob);
     const rows = [];
     for (const [id, e] of Object.entries(archived.entries)) {
       const mt = meta.trips[id];
       if (!mt) continue;
       const core = rankingDetailCore(meta, mt, blob.trips[id] || null,
-        e, true, dayStart);
+        e, true, dayStart,
+        { id, label: e.veh || null, posCtx });
       const record = rankingDetailArchiveRecord(
         { ...e, bd: mt.bd ?? e.bd ?? null, vp: mt.vp ?? null }, core);
       if (record) rows.push([this.detailKey(dateStr, id), record]);
@@ -5904,7 +6073,9 @@ export class ActualsStore {
               meta, blob, nowUnix);
             const core = rankingDetailCore(meta, mt,
               blob.trips[id] || null, entry, !!state.finalized,
-              dayStart);
+              dayStart,
+              { id, label: entry.veh || null,
+                posCtx: makePosContext(blob) });
             return core ? core.stops : null;
           } };
       }
@@ -6041,7 +6212,9 @@ export class ActualsStore {
               cat: mt.cat ?? null };
         const core = rankingDetailCore(meta, mt,
           blob.trips ? blob.trips[id] || null : null,
-          entry, !!(work && work.finalized), dayStartUnix(sd));
+          entry, !!(work && work.finalized), dayStartUnix(sd),
+          { id, label: entry ? entry.veh || null : null,
+            posCtx: makePosContext(blob) });
         if (core) {
           core.running = !!(entry && !entry.fin && !entry.canc &&
             !(work && work.finalized));
@@ -6152,6 +6325,7 @@ export class ActualsStore {
           : { byId: new Map() };
         if (fromIdx >= 0 && toIdx >= 0) {
           const dayStart = dayStartUnix(sd);
+          const posCtx = makePosContext(blob);
           for (const [id, mt] of Object.entries(meta.trips)) {
             // 候補便だけ詳細を生成する（全便の詳細生成を避ける）
             let seenFrom = false, candidate = false;
@@ -6169,7 +6343,8 @@ export class ActualsStore {
             }
             const core = rankingDetailCore(meta, mt,
               blob.trips ? blob.trips[id] || null : null,
-              entry, finalized, dayStart);
+              entry, finalized, dayStart,
+              { id, label: entry ? entry.veh || null : null, posCtx });
             if (!core) continue;
             const shiftCorr = tripShifts.byId.get(id) || null;
             const stops = shiftCorr
@@ -6987,6 +7162,8 @@ export const __test = {
   decodePosTrack, haversineM, mergeIncCandidates, normalizeIncSegs,
   anomalyExclusionEnd, inAnomalyExclusion, anomalyLastCounted,
   anomalyInvalidatesTerminus, lateTerminusStampSuspect,
+  terminusStampPositionVerdict, terminusStampSuspect,
+  terminusPositionCheckWorth, terminusStopPt,
   finalSegmentDistM,
   anomalyStampUntil, anomalyInvalidUntil, applyAnomalyInvalidation,
   rankingIncidentFor, incidentExcludedSeqs,
