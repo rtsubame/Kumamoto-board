@@ -468,7 +468,7 @@ function recordVehiclePositions(blob, op, feed, nowUnix, windowLo, windowHi) {
 //   vs                    最後に観測した車両の current_stop_sequence
 //                         （メタ未取得時の始発発車判定用）
 //   ans                   実績異常区間の判定結果の配列
-//                         [{fs,ts,f,t,n,tm,te,sp,src}]（開始・終了
+//                         [{fs,ts,f,t,n,tm,te,sp,src,inv}]（開始・終了
 //                         seq、開始・終了停名、停留所数、区間実績の
 //                         最初・最後の unix 秒、定刻所要秒、検知
 //                         方式 src="stamp"（一括刻印の証拠）/"pos"
@@ -513,12 +513,15 @@ function recordVehiclePositions(blob, op, feed, nowUnix, windowLo, windowHi) {
 //                         終点無効化（tb）便・鮮度切れフィード由来は
 //                         対象外。lo はこの機能の追加前は保存されて
 //                         いないため、過去日への遡及はできない
-//   av                    異常区間除外ルールの版（2=区間のみ除外＋
+//   av                    異常区間除外ルールの版（6=一斉刻印の
+//                         時刻までの実績を無効化し、それより後だけ
+//                         数える。2026-12-23 ユーザー訂正、
+//                         2=区間のみ除外＋
 //                         終点無効化、3=区間の最後の停留所は正常に
 //                         戻った実績として数える。終点周りを除く、
 //                         4=時間窓＋座標裏取り検知、5=一括刻印の
-//                         証拠必須＋座標裏取り。実際の通過時刻が
-//                         刻印されている実績は異常扱いしない）。
+//                         証拠必須＋座標裏取り。検知は一括刻印の
+//                         証拠がある場合に限る）。
 //                         旧ルールで蓄積された便は、フィードに
 //                         残っていれば初回再評価で作り直し、当日分は
 //                         ブロブから再判定して誤って異常扱いになった
@@ -1156,14 +1159,13 @@ function applyRankingEvent(e, seq, kind, delaySec, schedSec, stopName) {
 // の通過時刻が始発にも刻印される便が多く、例: ひのくに号 熊本駅前
 // 07:19発で熊本駅前・桜町バスターミナルとも07:30:55。証拠の組
 // 自体が物理的にあり得ない形に限るため、定刻スパン条件は付けない。
-// 除外は始発だけで、次停留所は区間の最後として通常どおり数える）。
-// 除外するのは異常区間そのものだけとし、区間より前の実績は実際の
-// 遅延として最大遅れ・最大増加の計算対象に戻す。区間より後の実績も
-// 従来どおり対象。さらに区間の最後の停留所は、刻印が終わって正常に
-// 戻った実績とみなして計算対象に戻す（2026-12-16 ユーザー指示）。
-// ただし終点周り（区間が終点の直前停留所または終点まで及ぶ場合）は、
-// 終点実績まで汚染されている可能性があるため従来どおり最後まで
-// 除外し、終点到着実績の無効化も維持する。最大増加区間は異常区間を
+// 刻印時刻までの無効化により始発・次停留所とも除外される）。
+// 除外範囲は applyAnomalyInvalidation で一斉刻印の時刻までの
+// 実績全体へ広げる（2026-12-23 ユーザー訂正。区間の最後の停留所を
+// 正常に戻った実績として数える2026-12-16の扱いは廃止し、刻印時刻
+// より後の実績だけを数える）。終点周り（区間が終点の直前停留所
+// または終点まで及ぶ場合）の終点到着実績の無効化も維持する。
+// 最大増加区間は異常区間を
 // またぐ区間は判定しない（隣接 seq の代表遅れ差で作るため、除外された
 // 停留所を挟む区間は自動的に作られない）。始発発車時点の増加は、
 // 始発が異常区間より前（区間内ではない）なら候補にする。
@@ -1267,24 +1269,89 @@ function detectRankingAnomalies(reps, originSeq = null) {
   return hits;
 }
 
-// 異常区間の除外範囲の終端 seq。区間の最後の停留所は正常に戻った
-// 実績として数えるため除外は ts-1 まで。ただし区間が終点周り
-// （終点の直前停留所または終点）まで及ぶ場合は ts まで除外する。
+// 一斉刻印時刻までの無効化（2026-12-23 ユーザー訂正）。
+// 異常区間が検知された便は、区間の最後の停留所を正常に戻った
+// 実績として数える条件付けはせず、一斉刻印の時刻（区間実績の
+// 最後の時刻 te）までの実績を全て異常として無効化し、それより
+// 後の実績だけを数える。2026-12-23 朝は元データの異常が9時過ぎ
+// まで続き、やまびこ号 熊本駅前07:49発では熊本駅前・桜町
+// バスターミナル・通町筋が09:04:10に一斉刻印され、区間末の
+// 通町筋58分遅れが最大遅れとして残り、後続の味噌天神08:23〜
+// 阿蘇くまもと空港09:01の実績が巻き戻り除外になっていた。
+// 刻印時刻までの実績を無効化すれば、後続の正しい実績
+// （大津駅09:20以降）が巻き戻り判定の基準に刻印時刻を引きず
+// られず、最大遅れは笹倉21分になる。検知自体は従来どおり
+// 一括刻印の証拠（または座標裏取り）がある場合に限る。
+// ranges は無効化範囲へ拡張して1区間にまとめる（inv=刻印時刻）。
+// reps は代表実績 [{seq, time}]。刻印時刻以前の実績がある
+// seq の範囲まで fs/ts を広げる（時刻で判定する箇所は
+// inAnomalyExclusion の time 引数でも拾う）。
+function anomalyStampUntil(ranges) {
+  if (!ranges || !ranges.length) return null;
+  const times = ranges.map((r) => r.te ?? r.tm)
+    .filter((t) => Number.isFinite(t));
+  return times.length ? Math.max(...times) : null;
+}
+function anomalyInvalidUntil(ranges) {
+  if (!ranges || !ranges.length) return null;
+  const times = ranges.map((r) => r.inv)
+    .filter((t) => Number.isFinite(t));
+  return times.length ? Math.max(...times) : null;
+}
+function applyAnomalyInvalidation(ranges, reps, nameOfSeq = null,
+    repSchedOf = null) {
+  if (!ranges || !ranges.length) return ranges || [];
+  const invUntil = anomalyStampUntil(ranges);
+  if (invUntil === null) return ranges;
+  let fs = Math.min(...ranges.map((r) => r.fs));
+  let ts = Math.max(...ranges.map((r) => r.ts));
+  for (const rep of reps || []) {
+    if (!Number.isFinite(rep.time) || rep.time > invUntil) continue;
+    fs = Math.min(fs, rep.seq);
+    ts = Math.max(ts, rep.seq);
+  }
+  const spFrom = repSchedOf ? repSchedOf(fs) : null;
+  const spTo = repSchedOf ? repSchedOf(ts) : null;
+  return [{
+    fs, ts,
+    f: nameOfSeq ? nameOfSeq(fs) : ranges[0].f,
+    t: nameOfSeq ? nameOfSeq(ts) : ranges[ranges.length - 1].t,
+    n: ts - fs + 1,
+    tm: Math.min(...ranges.map((r) => r.tm)),
+    te: invUntil,
+    sp: (spFrom !== null && spTo !== null)
+      ? spTo - spFrom
+      : Math.max(...ranges.map((r) => r.sp || 0)),
+    src: ranges.some((r) => r.src === "stamp")
+      ? "stamp" : (ranges[0].src ?? null),
+    inv: invUntil,
+  }];
+}
+// 異常区間の除外範囲の終端 seq。刻印時刻までの無効化が適用された
+// 区間（inv あり）は ts まで除外する。inv が無い旧蓄積分・過去日
+// アーカイブは従来どおり、区間の最後の停留所を正常に戻った実績
+// として数えるため除外は ts-1 まで（終点周りは ts まで）。
 // terminusSeq が分からない場合は安全側で ts まで除外する。
 function anomalyExclusionEnd(range, terminusSeq) {
+  if (Number.isFinite(range.inv)) return range.ts;
   if (!Number.isFinite(terminusSeq)) return range.ts;
   return range.ts >= terminusSeq - 1 ? range.ts : range.ts - 1;
 }
-function inAnomalyExclusion(seq, ranges, terminusSeq) {
-  if (seq === null || seq === undefined || !ranges || !ranges.length) {
-    return false;
+function inAnomalyExclusion(seq, ranges, terminusSeq, time = null) {
+  if (!ranges || !ranges.length) return false;
+  const invUntil = anomalyInvalidUntil(ranges);
+  if (invUntil !== null && Number.isFinite(time) && time <= invUntil) {
+    return true;
   }
+  if (seq === null || seq === undefined) return false;
   return ranges.some((r) =>
     seq >= r.fs && seq <= anomalyExclusionEnd(r, terminusSeq));
 }
 // 区間の最後の停留所を正常な実績として数えるか（バッジ詳細・
-// 説明表示用）。終点周りまで及ぶ区間では数えない。
+// 説明表示用）。刻印時刻までの無効化が適用された区間と、終点
+// 周りまで及ぶ旧区間では数えない。
 function anomalyLastCounted(range, terminusSeq) {
+  if (Number.isFinite(range.inv)) return false;
   return Number.isFinite(terminusSeq) && range.ts < terminusSeq - 1;
 }
 
@@ -1611,6 +1678,10 @@ function determineEarlyPseudo(e, meta, mt, events, rollbackSeqs,
     }
     if (rollbackSeqs.has(seq)) continue;
     if (inAnomalyExclusion(seq, e.ans || [], terminusSeq)) continue;
+    const invUntil = anomalyInvalidUntil(e.ans || []);
+    if (invUntil !== null && e.ep &&
+        Number.isFinite(e.ep[String(seq)]) &&
+        e.ep[String(seq)] <= invUntil) continue;
     const st = metaStopOf(mt, seq);
     const nextSt = metaStopOf(mt, seq + 1);
     if (!st || !nextSt) continue;
@@ -1646,7 +1717,8 @@ function determineEarlyPseudo(e, meta, mt, events, rollbackSeqs,
       ? meta.pts[nextSt[4]] : null;
     const t = earlyPseudoTime(getTrack(), stopPt, nextPt,
       schedUnix, schedSec, dayStart);
-    if (t === null || contradicts(t)) continue;
+    if (t === null || contradicts(t) ||
+        (invUntil !== null && t <= invUntil)) continue;
     result[String(seq)] = t;
   }
   return result;
@@ -1709,13 +1781,14 @@ function processRankingEvents(e, meta, mt, events, vehSeq, nowUnix,
     delete e.an;
     delete e.ab;
   }
-  e.av = 5;
+  e.av = 6;
   // 通過時刻の巻き戻り検出と、予測固定の撤回（未来へ修正された
   // イベント）への追随。巻き戻った停留所の実績と、未来へ修正された
   // 実績で作られた蓄積済みの最大値・最大増加は無効化し、この観測の
   // 残りの実績から作り直す（自己修復）。代表実績は最大遅れと同基準
   // （原則発車、降車専用停留所と終点は到着）で時刻が取れたもの。
-  const rollbackSeqs = (() => {
+  let rollbackReps = [];
+  let rollbackSeqs = (() => {
     const repTime = new Map();
     for (const ev of ordered) {
       if (ev.seq < originSeq || ev.seq > terminusSeq) continue;
@@ -1730,10 +1803,10 @@ function processRankingEvents(e, meta, mt, events, vehSeq, nowUnix,
       }
       repTime.set(ev.seq, ev.time);
     }
-    const reps = [...repTime.entries()]
+    rollbackReps = [...repTime.entries()]
       .map(([seq, time]) => ({ seq, time }))
       .sort((a, b) => a.seq - b.seq);
-    return detectRollbackSeqs(reps, originSeq);
+    return detectRollbackSeqs(rollbackReps, originSeq);
   })();
   e.rb = [...rollbackSeqs].sort((a, b) => a - b);
   {
@@ -1840,6 +1913,20 @@ function processRankingEvents(e, meta, mt, events, vehSeq, nowUnix,
       }
     }
     e.ans.sort((a, b) => a.fs - b.fs || a.tm - b.tm);
+    // 一斉刻印の時刻までの実績を異常として無効化する
+    // （2026-12-23 ユーザー訂正）。刻印時刻以前の実績は巻き戻り
+    // 判定の基準からも外し、それより後の実績だけで巻き戻りを
+    // 判定し直す（後続の正しい実績が刻印時刻より早いために
+    // 巻き戻り除外になる形を解消する）。
+    if (e.ans.length) {
+      e.ans = applyAnomalyInvalidation(e.ans, reps, nameOfSeq,
+        repSchedOf);
+      rollbackSeqs = detectRollbackSeqs(
+        rollbackReps.filter((rep) =>
+          !inAnomalyExclusion(rep.seq, e.ans, terminusSeq, rep.time)),
+        originSeq);
+      e.rb = [...rollbackSeqs].sort((a, b) => a - b);
+    }
     // 終点到着実績の無効化（粘着性あり）:
     // - 異常区間が終点の一つ前（終点の直前停留所）まで及んだ場合
     // - 終点到着時刻が異常区間の実績時刻（tm〜te）から約3分以内の
@@ -1943,7 +2030,7 @@ function processRankingEvents(e, meta, mt, events, vehSeq, nowUnix,
     // 運行終了判定のため上記で拾う）。無効化した終点到着実績も除外。
     // 巻き戻った停留所の実績も計算から除外する。
     if (rollbackSeqs.has(ev.seq)) continue;
-    if (inAnomalyExclusion(ev.seq, e.ans, terminusSeq)) continue;
+    if (inAnomalyExclusion(ev.seq, e.ans, terminusSeq, ev.time)) continue;
     if (e.tb && ev.seq === terminusSeq && ev.kind === "arr") continue;
     const st = metaStopOf(mt, ev.seq);
     if (!st) continue; // 静的データに無い seq は名前・定刻が引けないため対象外
@@ -1976,7 +2063,10 @@ function processRankingEvents(e, meta, mt, events, vehSeq, nowUnix,
         min: prevRep.min, sched: prevRep.sched,
         time: prevRep.time ?? null };
     } else if (rollbackSeqs.has(terminusSeq - 1) ||
-        inAnomalyExclusion(terminusSeq - 1, e.ans, terminusSeq)) {
+        inAnomalyExclusion(terminusSeq - 1, e.ans, terminusSeq) ||
+        (e.pv && Number.isFinite(e.pv.time) &&
+          anomalyInvalidUntil(e.ans) !== null &&
+          e.pv.time <= anomalyInvalidUntil(e.ans))) {
       e.pv = null;
     }
   }
@@ -2037,6 +2127,8 @@ function updateRankingPosition(e, meta, mt, tu, veh, nowUnix, dayStart) {
   const plausible = (t) => t !== null && t !== undefined &&
     t >= dayStart - 3600 && t <= dayStart + 28 * 3600;
   let lastDelayMin = null; // 直近の通過済み停留所の実績 delay（分）
+  // 一斉刻印時刻までの実績は無効化対象のため現在遅れにも使わない
+  const stampUntil = anomalyStampUntil(e.ans || []);
   let terminusArrived = false;
   for (const st of mt.s) {
     const seq = st[0];
@@ -2060,10 +2152,12 @@ function updateRankingPosition(e, meta, mt, tu, veh, nowUnix, dayStart) {
       // 時刻が現在以前のものだけが実績（車両位置だけで通過と判定した
       // 停留所の未来時刻は予測なので使わない）。始発地の到着は実績に
       // しない（発車実績のみ）
-      if (departed && depDelay !== null && depDelay !== undefined && Math.abs(depDelay) <= 6 * 3600) {
+      if (departed && depDelay !== null && depDelay !== undefined && Math.abs(depDelay) <= 6 * 3600 &&
+          (stampUntil === null || dep > stampUntil)) {
         lastDelayMin = delayMinutes(st[3], depDelay);
       } else if (arrived && seq !== originSeq &&
-          arrDelay !== null && arrDelay !== undefined && Math.abs(arrDelay) <= 6 * 3600) {
+          arrDelay !== null && arrDelay !== undefined && Math.abs(arrDelay) <= 6 * 3600 &&
+          (stampUntil === null || arr > stampUntil)) {
         lastDelayMin = delayMinutes(st[2], arrDelay);
       }
       continue;
@@ -2392,7 +2486,12 @@ function repairRankingRollbacks(state, meta, blob, nowUnix) {
         if (kind === repKind) reps.push({ seq, time: t });
       }
     }
-    const rollbackSeqs = detectRollbackSeqs(reps, originSeq);
+    // 一斉刻印時刻までの実績は無効化対象で、巻き戻り判定の
+    // 基準にしない（2026-12-23 ユーザー訂正）
+    const stampUntil = anomalyStampUntil(e.ans || []);
+    const rollbackSeqs = detectRollbackSeqs(
+      stampUntil === null ? reps
+        : reps.filter((r) => r.time > stampUntil), originSeq);
     if (!rollbackSeqs.size) {
       if (e.rb && e.rb.length) e.rb = [];
       continue;
@@ -2522,7 +2621,8 @@ function repairRankingAnomalyLast(state, meta, blob, nowUnix) {
   return repaired;
 }
 
-// 一括刻印の証拠必須＋座標裏取り検知（av=5、2026-12-17 修正）の
+// 一括刻印の証拠必須＋座標裏取り検知（av=5、2026-12-17 修正）と
+// 一斉刻印時刻までの無効化（av=6、2026-12-23 ユーザー訂正）の
 // 蓄積済み当日分への再判定。フィードに残っている便は
 // processRankingEvents の再評価で再判定されるが、既にフィードから
 // 消えた便は通らないため、各停実績ブロブと座標記録から再判定する。
@@ -2566,7 +2666,10 @@ function repairRankingAnomalyWindow(state, meta, blob, nowUnix) {
         pt: (Array.isArray(meta.pts) && Number.isInteger(st[4]) &&
           st[4] >= 0) ? meta.pts[st[4]] : null });
     }
-    if (reps.length < 2) { e.av = 5; continue; }
+    if (reps.length < 2) {
+      if (!e.ans || !e.ans.length) e.av = 6;
+      continue;
+    }
     const hits = detectRankingAnomalies(reps, mt.s[0][0]);
     const track = coordinateCandidates(reps, terminusSeq).length
       ? posCtx.getTrack(id, e.op, e.veh || bt.vehLabel || null) : [];
@@ -2589,8 +2692,13 @@ function repairRankingAnomalyWindow(state, meta, blob, nowUnix) {
       (termRep && termRep.time >= r.tm - 240 &&
         termRep.time <= (r.te ?? r.tm) + 240));
     const tbStale = !(e.av >= 5) && !!e.tb && !tbJustified;
-    e.av = 5;
-    if (!hasNew && !hasStale && !tbStale) continue;
+    // av=6 より前の蓄積分で異常区間がある便は、刻印時刻までの
+    // 無効化を当日ブロブから再判定して最大値・最大増加を作り直す
+    // （フィードから消えた便もここで修復する。過去日の確定分は
+    // ブロブが残っていないため遡及できない）
+    const hasInv = !(e.av >= 6) && (hits.length > 0 || oldAns.length > 0);
+    e.av = 6;
+    if (!hasNew && !hasStale && !tbStale && !hasInv) continue;
     const events = [];
     for (const st of mt.s) {
       const seq = st[0];
@@ -2670,14 +2778,20 @@ function repairRankingIncTies(state, meta, blob, nowUnix) {
       repBySeq.set(seq, { seq, name: meta.names[st[1]] ?? "", sched,
         time: t, min: delayMinutes(sched, t - (dayStart + sched)) });
     }
+    const stampUntil = anomalyStampUntil(e.ans || []);
     const rollbackSeqs = detectRollbackSeqs(
-      [...repBySeq.values()].map((r) => ({ seq: r.seq, time: r.time })),
+      [...repBySeq.values()]
+        .filter((r) => stampUntil === null || r.time > stampUntil)
+        .map((r) => ({ seq: r.seq, time: r.time })),
       originSeq);
     for (const seq of Array.isArray(e.rb) ? e.rb : []) {
+      const rep = repBySeq.get(seq);
+      if (stampUntil !== null && rep && rep.time <= stampUntil) continue;
       rollbackSeqs.add(seq);
     }
     const usable = (rep) => rep && !rollbackSeqs.has(rep.seq) &&
-      !inAnomalyExclusion(rep.seq, e.ans || [], terminusSeq) &&
+      (stampUntil === null || rep.time > stampUntil) &&
+      !inAnomalyExclusion(rep.seq, e.ans || [], terminusSeq, rep.time) &&
       !(e.tb && rep.seq === terminusSeq);
     const candidates = [];
     const originRep = repBySeq.get(originSeq);
@@ -3314,7 +3428,7 @@ function rankingDayToApi(state, live, catSig = null, shiftCtx = null) {
       // 場合は重複させない
       const pr = e.pv;
       if (pr && pr.seq === e.tsq - 1 && Number.isFinite(pr.min) &&
-          !inAnomalyExclusion(pr.seq, ansRanges, e.tsq)) {
+          !inAnomalyExclusion(pr.seq, ansRanges, e.tsq, pr.time)) {
         const inc = pseudoMin - pr.min;
         const pseudoSeg = {
           from: pr.name, to: e.d, origin: false, order: e.tsq,
@@ -3393,18 +3507,23 @@ function rankingDayToApi(state, live, catSig = null, shiftCtx = null) {
         ? e.ans.map((r) => ({ from: r.f, to: r.t, count: r.n,
             time: r.tm, endTime: r.te ?? r.tm, spanSec: r.sp,
             source: r.src ?? null,
-            lastCounted: anomalyLastCounted(r, e.tsq) }))
+            invalidUntil: Number.isFinite(r.inv) ? r.inv : null,
+            lastCounted: (e.av >= 6 || Number.isFinite(r.inv))
+              ? false : anomalyLastCounted(r, e.tsq) }))
         : (e.an ? [{ from: e.an.f, to: e.an.t, count: e.an.n,
             time: e.an.tm, endTime: e.an.tm, spanSec: e.an.sp,
-            source: null, lastCounted: false }] : []),
+            source: null, invalidUntil: null, lastCounted: false }] : []),
       anomaly: (e.ans && e.ans.length)
         ? { from: e.ans[0].f, to: e.ans[0].t, count: e.ans[0].n,
             time: e.ans[0].tm, endTime: e.ans[0].te ?? e.ans[0].tm,
             spanSec: e.ans[0].sp, source: e.ans[0].src ?? null,
-            lastCounted: anomalyLastCounted(e.ans[0], e.tsq) }
+            invalidUntil: Number.isFinite(e.ans[0].inv)
+              ? e.ans[0].inv : null,
+            lastCounted: (e.av >= 6 || Number.isFinite(e.ans[0].inv))
+              ? false : anomalyLastCounted(e.ans[0], e.tsq) }
         : (e.an ? { from: e.an.f, to: e.an.t, count: e.an.n,
             time: e.an.tm, endTime: e.an.tm, spanSec: e.an.sp,
-            source: null, lastCounted: false } : null),
+            source: null, invalidUntil: null, lastCounted: false } : null),
       terminusInvalid: !!e.tb,
       // 1便ずれ修正（元データの便紐付け誤りを次便へ付け替えた便）
       shiftCorrected: !!shiftCorr,
@@ -3519,9 +3638,18 @@ function rankingDetailCore(meta, mt, blobTrip, entry, finalized, dayStart) {
   const terminusSeq = mt.s[mt.s.length - 1][0];
   const noPickup = new Set(Array.isArray(mt.np) ? mt.np : []);
   const ansRanges = e && Array.isArray(e.ans) ? e.ans : [];
-  // 区間の最後の停留所は正常に戻った実績として数えるため注記を
-  // 付けない（終点周りまで及ぶ区間は最後まで注記・除外）
-  const inAnomaly = (seq) => inAnomalyExclusion(seq, ansRanges, terminusSeq);
+  // 一斉刻印の時刻までの実績は異常として無効化する
+  // （2026-12-23 ユーザー訂正。当日分・確定アーカイブ生成時に
+  // 適用し、区間末の回復扱いはしない。過去日の確定アーカイブ
+  // 詳細は保存済みフラグのまま遡及しない）
+  const stampUntilUnix = anomalyStampUntil(ansRanges);
+  const stampUntilSec = stampUntilUnix === null
+    ? null : stampUntilUnix - dayStart;
+  const inAnomaly = (seq, actualSec = null) =>
+    inAnomalyExclusion(seq, ansRanges, terminusSeq,
+      actualSec === null ? null : actualSec + dayStart) ||
+    (stampUntilSec !== null && actualSec !== null &&
+      actualSec <= stampUntilSec);
   const stops = mt.s.map((st) => {
     const seq = st[0];
     const kind = (seq === terminusSeq || noPickup.has(seq)) ? "arr" : "dep";
@@ -3537,11 +3665,9 @@ function rankingDetailCore(meta, mt, blobTrip, entry, finalized, dayStart) {
     return {
       seq, nameIdx: st[1], name: meta.names[st[1]] ?? "",
       sched, kind, actual,
-      anomaly: inAnomaly(seq),
-      // 異常区間の最後の停留所（正常に戻った実績として集計対象。
-      // 終点周りまで及ぶ区間では付けない）
-      anomalyEnd: ansRanges.some((r) =>
-        r.ts === seq && anomalyLastCounted(r, terminusSeq)),
+      anomaly: inAnomaly(seq, actual),
+      // 刻印時刻までの無効化では区間末も集計対象にしない
+      anomalyEnd: false,
       invalid: !!(e && e.tb && seq === terminusSeq),
       pseudo: false,
       earlyPseudo: false,
@@ -3554,7 +3680,7 @@ function rankingDetailCore(meta, mt, blobTrip, entry, finalized, dayStart) {
   // 該当停留所に注記フラグを付ける。時刻自体は隠さず表示するが、
   // 最大遅れの強調・計算からは除外する（detectRollbackSeqs 参照）。
   const rollbackSeqs = detectRollbackSeqs(
-    stops.filter((st) => st.actual !== null)
+    stops.filter((st) => st.actual !== null && !st.anomaly)
       .map((st) => ({ seq: st.seq, time: st.actual })), originSeq);
   for (const st of stops) {
     if (rollbackSeqs.has(st.seq)) st.rollback = true;
@@ -3614,9 +3740,13 @@ function rankingDetailCore(meta, mt, blobTrip, entry, finalized, dayStart) {
     return !!(st && st.earlyPseudo && st.actual !== null &&
       delayMinutes(st.sched, st.actual - st.sched) < maxDelayMin);
   })();
+  const maxStopAnomaly = maxSeq !== null && (() => {
+    const st = stops.find((x) => x.seq === maxSeq);
+    return !!(st && st.anomaly);
+  })();
   if ((maxSeq !== null && rollbackSeqs.has(maxSeq) &&
       !(maxSeq === terminusSeq && terminusStop.pseudo)) ||
-      staleEarlyMax) {
+      maxStopAnomaly || staleEarlyMax) {
     maxSeq = null;
     maxDelayMin = null;
     for (const st of stops) {
@@ -3645,7 +3775,15 @@ function rankingDetailCore(meta, mt, blobTrip, entry, finalized, dayStart) {
   const computedInc = detailIncFromStops(stops);
   let incMin = computedInc.incMin;
   let incSegments = computedInc.segments;
-  if (e && Number.isFinite(e.iM) &&
+  const storedIncUsable = !(e && normalizeIncSegs(e).some((seg) => {
+    const fromSeq = seg[1] ? originSeq : seg[0] - 1;
+    const toSeq = seg[1] ? originSeq : seg[0];
+    const fromStop = stops.find((x) => x.seq === fromSeq);
+    const toStop = stops.find((x) => x.seq === toSeq);
+    const bad = (st) => !st || st.anomaly || st.rollback;
+    return bad(fromStop) || bad(toStop);
+  }));
+  if (e && Number.isFinite(e.iM) && storedIncUsable &&
       (incMin === null || incMin < e.iM)) {
     incMin = e.iM;
     incSegments = normalizeIncSegs(e).map((seg) => ({
@@ -3682,13 +3820,22 @@ function rankingDetailCore(meta, mt, blobTrip, entry, finalized, dayStart) {
   return {
     stops, maxSeq, maxDelayMin,
     incMin, incCount, incSegments,
-    anomalies: ansRanges.map((r) => ({
-      fs: r.fs, ts: r.ts, from: r.f, to: r.t, count: r.n,
-      time: Number.isFinite(r.tm) ? r.tm - dayStart : null,
-      endTime: Number.isFinite(r.te ?? r.tm) ? (r.te ?? r.tm) - dayStart : null,
-      source: r.src ?? null,
-      lastCounted: anomalyLastCounted(r, terminusSeq),
-    })),
+    anomalies: ansRanges.map((r) => {
+      const invStops = stops.filter((st) => st.anomaly);
+      return {
+        fs: invStops.length ? invStops[0].seq : r.fs,
+        ts: invStops.length ? invStops[invStops.length - 1].seq : r.ts,
+        from: invStops.length ? invStops[0].name : r.f,
+        to: invStops.length ? invStops[invStops.length - 1].name : r.t,
+        count: invStops.length || r.n,
+        time: Number.isFinite(r.tm) ? r.tm - dayStart : null,
+        endTime: Number.isFinite(r.te ?? r.tm)
+          ? (r.te ?? r.tm) - dayStart : null,
+        source: r.src ?? null,
+        invalidUntil: stampUntilSec,
+        lastCounted: false,
+      };
+    }),
     terminusPseudo: pseudoSec !== null,
     earlyPseudoCount: stops.filter((st) => st.earlyPseudo).length,
     vehicleLabel: (e && e.veh) ||
@@ -3779,7 +3926,8 @@ function rankingDetailArchiveRecord(header, core) {
     earlyPseudoCount: core.earlyPseudoCount ??
       core.stops.filter((st) => st.earlyPseudo).length,
     ans: (core.anomalies || []).map((a) => [a.fs, a.ts, a.from, a.to,
-      a.count, a.time, a.endTime, a.source, a.lastCounted ? 1 : 0]),
+      a.count, a.time, a.endTime, a.source, a.lastCounted ? 1 : 0,
+      a.invalidUntil ?? null]),
     xa: Object.fromEntries(core.stops
       .filter((st) => st.excludedActual !== null &&
         st.excludedActual !== undefined)
@@ -3869,7 +4017,7 @@ function rankingDetailRecordToApi(serviceDate, id, record, names) {
   core.anomalies = Array.isArray(record.ans)
     ? record.ans.map((a) => ({ fs: a[0], ts: a[1], from: a[2], to: a[3],
         count: a[4], time: a[5], endTime: a[6], source: a[7] ?? null,
-        lastCounted: !!a[8] }))
+        lastCounted: !!a[8], invalidUntil: a[9] ?? null }))
     : [];
   if (!Array.isArray(record.ans)) {
     const terminusSeq = core.stops.length
@@ -3937,9 +4085,18 @@ function rankingDetailRecordToApi(serviceDate, id, record, names) {
   }
   // 巻き戻り対策前に保存されたアーカイブ詳細（flags にビット8が無い）
   // でも、通過時刻から検出して注記し、最大遅れ強調から外す
+  // 一斉刻印時刻までの無効化が保存されたレコードでは、無効化した
+  // 実績を巻き戻り判定の基準にしない（2026-12-23 ユーザー訂正。
+  // invalidUntil が無い過去レコードは従来どおり）
+  const recordInvalidUntil = (core.anomalies || [])
+    .map((a) => a.invalidUntil)
+    .filter((t) => Number.isFinite(t));
+  const invalidUntilSec = recordInvalidUntil.length
+    ? Math.max(...recordInvalidUntil) : null;
   const rollbackSeqs = detectRollbackSeqs(
     core.stops.filter((st) => st.actual !== null && !st.pseudo &&
-        !st.earlyPseudo)
+        !st.earlyPseudo &&
+        (invalidUntilSec === null || st.actual > invalidUntilSec))
       .map((st) => ({ seq: st.seq, time: st.actual })),
     core.stops.length ? core.stops[0].seq : null);
   for (const st of core.stops) {
@@ -5117,9 +5274,11 @@ export class ActualsStore {
             const sched = kind === "arr" ? st[2] : st[3];
             const src = kind === "arr" ? bt.arrivals : bt.actuals;
             const t = src ? src[String(seq)] : undefined;
+            const stampUntil = anomalyStampUntil(ansRanges);
             const usable = Number.isFinite(t) &&
               t >= dayStart - 3600 && t <= dayStart + 28 * 3600 &&
-              !inAnomalyExclusion(seq, ansRanges, terminusSeq) &&
+              (stampUntil === null || t > stampUntil) &&
+              !inAnomalyExclusion(seq, ansRanges, terminusSeq, t) &&
               !rollbackSeqs.has(seq);
             return { actual: usable ? t - dayStart : null, sched };
           };
@@ -6225,6 +6384,7 @@ export const __test = {
   repairRankingEarlyPseudo,
   decodePosTrack, haversineM, mergeIncCandidates, normalizeIncSegs,
   anomalyExclusionEnd, inAnomalyExclusion, anomalyLastCounted,
+  anomalyStampUntil, anomalyInvalidUntil, applyAnomalyInvalidation,
   rankingDetailRecordToApi, detailIncFromStops, rankingSectionMetric,
   detectTripShifts, applyTripShiftToEntry, applyTripShiftToDetail,
   rankingSectionReachable, rankingSectionRoutes, rankingSectionRouteId,
