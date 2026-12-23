@@ -3925,6 +3925,8 @@ if (typeof document !== "undefined") {
         `除外した実績は計算対象外です。` +
         ((e.terminusInvalid || stops.some((st) => st.invalid))
           ? "終点到着実績も無効化しています。" : ""));
+    } else if (stops.some((st) => st.invalid)) {
+      explain.push("終点到着実績は、ひとつ前の停留所からの所要が定刻に対して極端に長く、終点到着後の回送・入庫時の測定とみられるため無効化しています。最大遅れ・最大増加はひとつ前までの実績で計算しています。");
     }
     const rows = stops.map((st, i) => {
       const kindLabel = st.kind === "arr" ? "着" : "発";
@@ -4102,7 +4104,7 @@ if (typeof document !== "undefined") {
           : `${a.from || ""}〜${a.to || ""}の${a.count}停留所は${how}（${when}）ため、その区間だけ除いて計算（前後の実績は通常どおり）`;
       }).join("。");
       const termNote = e.terminusInvalid
-        ? "。終点到着実績も異常区間の影響の可能性があるため除外"
+        ? "。終点到着実績も除外（異常区間の影響、またはひとつ前からの所要が定刻に対して極端に長く、回送・入庫時の測定とみられるため）"
         : "";
       anomalyHtml =
         `<div class="rank-sub">` +
@@ -4111,6 +4113,9 @@ if (typeof document !== "undefined") {
         (open
           ? `<div class="rank-sub"><span>${escapeHtml(details + termNote)}</span></div>`
           : "");
+    } else if (e.terminusInvalid) {
+      anomalyHtml =
+        `<div class="rank-sub">終点到着実績を除外（ひとつ前からの所要が定刻に対して極端に長く、回送・入庫時の測定とみられるため）</div>`;
     }
     if (e.running) headLine.push(`<span class="rank-running">運行中</span>`);
     if (e.running && e.nextStop) {

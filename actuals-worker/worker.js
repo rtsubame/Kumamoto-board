@@ -1396,6 +1396,54 @@ function anomalyInvalidatesTerminus(ranges, terminusSeq,
   });
 }
 
+// 終点到着実績だけが極端に遅れて刻印された便の無効化
+// （2026-12-23 ユーザー指摘）。例: 産交 松橋駅09:00発→
+// 八代市役所前09:45着は、ひとつ前の総合病院前（定刻09:44発）を
+// 09:49:01に通過して5分遅れだったのに、終点だけ10:32:23・
+// 47分遅れで記録されていた。最終区間は定刻1分・直線約200mで、
+// 同じ区間を通る他便の所要は3〜117秒（中央値60秒）だった。
+// 終点到着後に回送で営業所（八代営業所は終点から約1.1km）へ
+// 入り、構内で位置測定・運転終了処理が再開した時刻が終点到着
+// として刻印された形とみられる。同日朝の産交 松橋駅08:55発→
+// 八代産交10:05着も、ゆめタウン（八代）定刻10:02発・通過
+// 10:02:00の後、定刻3分・約420mの最終区間だけ18分15秒
+// かかったことになって終点15分遅れだった。
+// 一括刻印の証拠は無いため、実際の通過時刻を異常扱いしない
+// 原則との境界として、条件は極端な形だけに絞る:
+// - 最終区間の定刻所要が5分以内で、停留所間直線距離が
+//   分かる場合は1km以内
+// - ひとつ前の実績から終点実績までの間隔が、定刻所要より
+//   15分以上長く、かつ定刻所要（最低1分として扱う）の4倍以上
+// この形では終点実績を無効化し、みなし終点到着でも復活させない
+// （最大遅れ・最大増加はひとつ前までの実績で計算する）。
+// ひとつ前の実績が異常区間・巻き戻りで除外されている便には
+// 適用しない（呼び出し側で確認する）。当日蓄積分は修復で
+// 再判定し、過去日の確定分は変更前計算のまま遡及しない。
+function lateTerminusStampSuspect(prevSched, prevTime, termSched,
+    termTime, distM = null) {
+  if (![prevSched, prevTime, termSched, termTime]
+      .every(Number.isFinite)) return false;
+  const schedGap = termSched - prevSched;
+  if (schedGap < 0 || schedGap > 300) return false;
+  if (Number.isFinite(distM) && distM > 1000) return false;
+  const actualGap = termTime - prevTime;
+  return actualGap - schedGap >= 900 &&
+    actualGap >= 4 * Math.max(schedGap, 60);
+}
+// 最終区間の停留所間直線距離（m）。座標が無ければ null。
+function finalSegmentDistM(meta, mt, terminusSeq) {
+  if (!meta || !Array.isArray(meta.pts) || !mt) return null;
+  const prevSt = metaStopOf(mt, terminusSeq - 1);
+  const termSt = metaStopOf(mt, terminusSeq);
+  if (!prevSt || !termSt) return null;
+  const prevPt = (Number.isInteger(prevSt[4]) && prevSt[4] >= 0)
+    ? meta.pts[prevSt[4]] : null;
+  const termPt = (Number.isInteger(termSt[4]) && termSt[4] >= 0)
+    ? meta.pts[termSt[4]] : null;
+  if (!prevPt || !termPt) return null;
+  return haversineM(prevPt[0], prevPt[1], termPt[0], termPt[1]);
+}
+
 // ---------- 元データ異常の一時無効化（2026-12-23 ユーザー指示） ----------
 // 2026-12-23 朝は元データ（GTFS-RT）の異常が9時過ぎまで続き、
 // 一斉刻印の証拠がある区間だけでなく、刻印後の停留所まで大きな
@@ -2262,13 +2310,48 @@ function processRankingEvents(e, meta, mt, events, vehSeq, nowUnix,
         originSeq);
       e.rb = [...rollbackSeqs].sort((a, b) => a - b);
     }
-    // 終点到着実績の無効化（粘着性あり。判定は
-    // anomalyInvalidatesTerminus 参照）。一時無効化対象日は上で
-    // 再計算済みだが、ここでも同じ判定を通して漏れを防ぐ
-    if (!e.tb && e.ans.length) {
+    // 終点到着実績の無効化（判定は anomalyInvalidatesTerminus と
+    // lateTerminusStampSuspect 参照）。一時無効化対象日は上で
+    // 再計算済みだが、ここでも同じ判定を通して漏れを防ぐ。
+    // ひとつ前と終点の現在の実績が取れている場合は毎回再判定し、
+    // フィードが終点実績を実際の到着時刻へ修正したら無効化を
+    // 取り消して回復する（粘着ラベル回復と同方針）。実績が
+    // フィードから落ちて再判定できない場合は粘着性を維持する
+    {
       const termRep = repTimeBySeq.get(terminusSeq);
-      e.tb = anomalyInvalidatesTerminus(e.ans, terminusSeq,
-        termRep ? termRep.time : null);
+      const prevRep = repTimeBySeq.get(terminusSeq - 1);
+      let suspect = false;
+      if (termRep && prevRep &&
+          !rollbackSeqs.has(terminusSeq - 1) &&
+          !rollbackSeqs.has(terminusSeq) &&
+          !inAnomalyExclusion(terminusSeq - 1, e.ans, terminusSeq,
+            prevRep.time)) {
+        const prevSt = metaStopOf(mt, terminusSeq - 1);
+        const termSt = metaStopOf(mt, terminusSeq);
+        if (prevSt && termSt) {
+          const prevKind = noPickup.has(terminusSeq - 1)
+            ? "arr" : "dep";
+          const prevEv = ordered.find((ev) =>
+            ev.seq === terminusSeq - 1 && ev.kind === prevKind &&
+            Number.isFinite(ev.time));
+          suspect = lateTerminusStampSuspect(
+            prevKind === "arr" ? prevSt[2] : prevSt[3],
+            (prevEv ? prevEv.time : prevRep.time) -
+              dayStartUnix(meta.serviceDate),
+            termSt[2],
+            termRep.time - dayStartUnix(meta.serviceDate),
+            finalSegmentDistM(meta, mt, terminusSeq));
+        }
+      }
+      if (incident) {
+        e.tb = !!e.tb || suspect;
+      } else if (termRep && prevRep) {
+        e.tb = anomalyInvalidatesTerminus(e.ans, terminusSeq,
+          termRep.time) || suspect;
+      } else if (!e.tb && e.ans.length) {
+        e.tb = anomalyInvalidatesTerminus(e.ans, terminusSeq,
+          termRep ? termRep.time : null);
+      }
     }
     // 除外範囲内（または無効化した終点）の実績で作られた蓄積済みの
     // 最大値・最大増加は無効化し、この観測の除外範囲外の実績から
@@ -2281,7 +2364,7 @@ function processRankingEvents(e, meta, mt, events, vehSeq, nowUnix,
         (e.ms === null && e.ans.length))) {
       e.md = null; e.ms = null; e.mn = null; e.msc = null; e.mk = null;
     }
-    if (e.ans.length) {
+    if (e.ans.length || e.tb) {
       // 異常区間の除外範囲に触れた同点区間だけを取り除く
       // （区間を特定できない旧形式の区間は安全側で取り除く）
       pruneIncSegments(e, (seg) => {
@@ -3061,8 +3144,33 @@ function repairRankingAnomalyWindow(state, meta, blob, nowUnix) {
     const hasOldHow = !!incident &&
       oldAns.some((r) => r.how === undefined);
     const termRep = reps.find((r) => r.seq === terminusSeq);
+    const prevRep = reps.find((r) => r.seq === terminusSeq - 1);
+    // 終点だけ極端に遅れて刻印された形（回送・入庫時の測定と
+    // みられる形）も終点無効化の根拠にする。ひとつ前が異常区間・
+    // 巻き戻りで除外されている場合は適用しない
+    let lateTerminusSuspect = false;
+    if (termRep && prevRep &&
+        !(Array.isArray(e.rb) &&
+          (e.rb.includes(terminusSeq - 1) ||
+            e.rb.includes(terminusSeq))) &&
+        !inAnomalyExclusion(terminusSeq - 1, hits, terminusSeq,
+          prevRep.time)) {
+      const noPickup = new Set(Array.isArray(mt.np) ? mt.np : []);
+      const prevSt = metaStopOf(mt, terminusSeq - 1);
+      const termSt = metaStopOf(mt, terminusSeq);
+      if (prevSt && termSt) {
+        const prevArrT = noPickup.has(terminusSeq - 1) && bt.arrivals
+          ? bt.arrivals[String(terminusSeq - 1)] : null;
+        lateTerminusSuspect = lateTerminusStampSuspect(
+          noPickup.has(terminusSeq - 1) ? prevSt[2] : prevSt[3],
+          (Number.isFinite(prevArrT) ? prevArrT : prevRep.time) -
+            dayStart,
+          termSt[2], termRep.time - dayStart,
+          finalSegmentDistM(meta, mt, terminusSeq));
+      }
+    }
     const tbJustified = anomalyInvalidatesTerminus(hits, terminusSeq,
-      termRep ? termRep.time : null);
+      termRep ? termRep.time : null) || lateTerminusSuspect;
     const tbStale = !(e.av >= 5) && !!e.tb && !tbJustified;
     // 終点無効化の付け漏れ・付け過ぎの修復（2026-12-23 修正）。
     // 一時無効化対象日は終点自体が無効化された場合だけ tb を
@@ -3076,7 +3184,7 @@ function repairRankingAnomalyWindow(state, meta, blob, nowUnix) {
     // 場合に限り取り消して回復する（粘着ラベル回復と同方針）
     const hasTbMismatch =
       (tbJustified && (!e.tb || e.ms === terminusSeq)) ||
-      (!!incident && !!e.tb && !!termRep && !tbJustified &&
+      (!!e.tb && !!termRep && !!prevRep && !tbJustified &&
         !(incidentExcluded && incidentExcluded.has(terminusSeq)));
     // av=6 より前の蓄積分で異常区間がある便は、刻印時刻までの
     // 無効化を当日ブロブから再判定して最大値・最大増加を作り直す
@@ -4147,6 +4255,33 @@ function rankingDetailCore(meta, mt, blobTrip, entry, finalized, dayStart) {
   for (const st of stops) {
     if (rollbackSeqs.has(st.seq)) st.rollback = true;
   }
+  // 終点だけ極端に遅れて刻印された形（回送・入庫時の測定と
+  // みられる形）は、蓄積側の修復がまだ走っていない場合でも
+  // 詳細・区間フィルターで終点実績を無効化する。ひとつ前と
+  // 終点の実績が取れている場合は再判定し、根拠が再現しない
+  // 無効化は回復させる（過去日の確定アーカイブ詳細は保存済み
+  // レコードを使うため、ここを通らず変更前計算のまま）
+  {
+    const termStop1 = stops[stops.length - 1];
+    const prevStop1 = stops.length >= 2
+      ? stops[stops.length - 2] : null;
+    if (termStop1 && prevStop1 &&
+        termStop1.seq === terminusSeq &&
+        prevStop1.seq === terminusSeq - 1 &&
+        termStop1.actual !== null && prevStop1.actual !== null) {
+      const suspect = !prevStop1.anomaly && !prevStop1.rollback &&
+        !termStop1.rollback &&
+        lateTerminusStampSuspect(prevStop1.sched, prevStop1.actual,
+          termStop1.sched, termStop1.actual,
+          finalSegmentDistM(meta, mt, terminusSeq));
+      const justified = incident
+        ? termStop1.invalid
+        : anomalyInvalidatesTerminus(ansRanges, terminusSeq,
+            termStop1.actual + dayStart);
+      termStop1.invalid = justified || suspect;
+      if (e) e.tb = termStop1.invalid;
+    }
+  }
   // みなし早着: entry の ep（位置時刻）を通過時刻として表示する。
   // 巻き戻り検出は上の生実績で済ませており、みなし値は入れない。
   // 異常区間・巻き戻りの停留所には付けない（判定側でも除外済み）
@@ -4209,6 +4344,8 @@ function rankingDetailCore(meta, mt, blobTrip, entry, finalized, dayStart) {
   if (incident ||
       (maxSeq !== null && rollbackSeqs.has(maxSeq) &&
       !(maxSeq === terminusSeq && terminusStop.pseudo)) ||
+      (maxSeq === terminusSeq && terminusStop.invalid &&
+        !terminusStop.pseudo) ||
       maxStopAnomaly || staleEarlyMax) {
     maxSeq = null;
     maxDelayMin = null;
@@ -4243,7 +4380,8 @@ function rankingDetailCore(meta, mt, blobTrip, entry, finalized, dayStart) {
     const toSeq = seg[1] ? originSeq : seg[0];
     const fromStop = stops.find((x) => x.seq === fromSeq);
     const toStop = stops.find((x) => x.seq === toSeq);
-    const bad = (st) => !st || st.anomaly || st.rollback;
+    const bad = (st) => !st || st.anomaly || st.rollback ||
+      (st.invalid && !st.pseudo);
     return bad(fromStop) || bad(toStop);
   }));
   if (!incident && e && Number.isFinite(e.iM) && storedIncUsable &&
@@ -6848,7 +6986,8 @@ export const __test = {
   repairRankingEarlyPseudo,
   decodePosTrack, haversineM, mergeIncCandidates, normalizeIncSegs,
   anomalyExclusionEnd, inAnomalyExclusion, anomalyLastCounted,
-  anomalyInvalidatesTerminus,
+  anomalyInvalidatesTerminus, lateTerminusStampSuspect,
+  finalSegmentDistM,
   anomalyStampUntil, anomalyInvalidUntil, applyAnomalyInvalidation,
   rankingIncidentFor, incidentExcludedSeqs,
   incidentRangesFromExcluded, RANKING_INCIDENT_INVALIDATIONS,
