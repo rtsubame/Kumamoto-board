@@ -184,9 +184,10 @@ const ACTUALS_CACHE_KEY_URL = "https://rt-cache.local/api/actuals";
 // 経路選択肢の種別バッジ・主要バス停判定用 stopImportance 追加
 // （2026-12-19）、経由地表示停留所 viaPoints 追加（2026-12-20）、
 // viaPoints が空のまま長期キャッシュされた確定日区間応答の破棄
-// （2026-12-20）を確定日の長期キャッシュに残った旧応答へ
+// （2026-12-20）、実績異常区間ラベルの回復・由来表示の修正
+// （2026-12-23）を確定日の長期キャッシュに残った旧応答へ
 // 阻まれないよう、キャッシュキーを更新
-const RANKING_CACHE_KEY_URL = "https://rt-cache.local/api/ranking-v8";
+const RANKING_CACHE_KEY_URL = "https://rt-cache.local/api/ranking-v9";
 const ACTUALS_CACHE_TTL_SECONDS = 90;
 
 // GET /api/actuals: 実績蓄積 Durable Object（actuals-worker/）の
