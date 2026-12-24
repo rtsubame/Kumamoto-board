@@ -837,9 +837,8 @@ function normalizeRankingEntry(e) {
   if (!Number.isFinite(e.segMinSec) || e.segMinSec <= 0) {
     e.segMinSec = null;
   }
-  // みなし終点の距離補正用。lp=[位置時刻, 緯度*100000, 経度*100000]、
-  // fs=[最終区間距離m, 定刻所要秒, ひとつ前座標, 終点座標]。
-  // 旧蓄積分・過去日には無い（補正なしで lo のまま）
+  // lp / fs は旧距離補正用（2026-12-24 より前の運行日の
+  // 読み出し専用。新規には記録しない）
   if (!Array.isArray(e.lp) || e.lp.length < 3 ||
       !e.lp.slice(0, 3).every(Number.isFinite)) e.lp = null;
   if (!Array.isArray(e.fs) || e.fs.length < 6 ||
@@ -1019,43 +1018,30 @@ function pseudoTerminusPlausible(pseudoSec, destSchedSec) {
 //   15分以上早い極端な早着11便は全てこの319便に含まれ、
 //   ひとつ前の記録がある1,617便では最大でも12.0分早いまで。
 //   読み出し時判定のため過去日にも適用する
-// - ひとつ前の記録がある場合は距離補正を掛ける:
-//   みなし到着 = max(lo, 最後の位置記録の時刻 + 最後の観測点から
-//   終点バス停までの直線距離 / 係数速度)。係数速度は最終区間
-//   （ひとつ前→終点）距離1km以上 OR 定刻所要5分以上なら
-//   30km/h、それ以外は50km/h。終点到着を直接観測できた
-//   1,438便の模擬では実到着を超える割合1.67%（超過幅中央値
-//   4秒）で、補正量中央値は49秒（ひとつ前からの模擬。実際の
-//   適用時は最後の位置記録が終点寄りのためこれより小さい）
-// - 最後の観測点が終点を通り過ぎている場合（ひとつ前→終点
-//   方向への射影が終点以上、終点までの距離が最終区間距離より
-//   大きい等）は補正を適用しない（lo のまま）
-// - 15分条件は補正後の値で判定する
-// - 過去日は最後の観測点の座標（lp）が無いため補正なし
-//   （現行 lo）。ひとつ前必須だけは過去日にも適用するため、
-//   実装日を境にみなし終点の件数が減り、終点行の値の意味も
-//   少し変わる
+// - 距離補正は廃止（2026-12-24 ユーザー指示）。みなし到着 =
+//   max(最後の観測 lo, ひとつ前実績 + 同区間観測最小所要時間)。
+//   同区間観測値が無い場合は最後の観測のみ
 // - 同区間観測所要時間の下限（2026-12-24 ユーザー指示）:
-//   バス停間の距離が長い最終区間では、最後の観測＋距離補正でも
+//   バス停間の距離が長い最終区間では、最後の観測だけでは
 //   ひとつ前からの所要時間が実際より短くなりすぎる場合がある。
 //   その日の同区間（ひとつ前→終点、他路線含む。終点でない便の
 //   途中区間も含む）で実際に観測された所要時間と比較し、みなし
-//   値の所要時間がそれより短い場合は観測所要時間を採用する
-//   （みなし到着 = max(距離補正後の値, ひとつ前実績 +
-//   観測所要時間)）。代表値は観測値の最小値とする。中央値等を
-//   採用すると、その日速く走れた便の実到着より遅い値になり
-//   遅れを過大評価し得るためで、最小値が観測に基づく最も
-//   安全側の下限になる（それでも当該便がその日最速だった
-//   場合は実到着を超え得る点は、距離補正の超過と同じ性質）。
+//   値の所要時間がそれより短い場合は観測所要時間を採用する。
+//   代表値は観測値の最小値とする。中央値等を採用すると、その日
+//   速く走れた便の実到着より遅い値になり遅れを過大評価し得る
+//   ためで、最小値が観測に基づく最も安全側の下限になる
+//   （それでも当該便がその日最速だった場合は実到着を超え得る）。
 //   観測値は当日ブロブから集計し（buildSegmentTravelMin）、
 //   entry の segMinSec に保持してアーカイブにも残すため、
 //   確定後も同じ値になる。segMinSec が無い過去確定分には
 //   遡及しない
-// entry の lp = [位置時刻unix秒, 緯度*100000, 経度*100000]
-// （lo を更新した観測での車両位置）、fs = [最終区間直線距離m,
-// 最終区間定刻所要秒, ひとつ前緯度*100000, ひとつ前経度*100000,
-// 終点緯度*100000, 終点経度*100000]（メタ由来。読み出し時に
-// メタが無くても補正できるよう entry に保持しアーカイブにも残す）
+// - 15分条件は下限適用後の値で判定する
+// - 過去確定分（2026-12-24 より前の運行日）は遡及しないため、
+//   旧距離補正（最後の位置記録の時刻 + 終点までの直線距離 /
+//   係数速度30・50km/h）の読み出しだけを残す。当日以降の計算と
+//   新規記録（lp / fs）からは距離補正を削除した
+// entry の lp / fs は旧距離補正用（2026-12-24 より前の運行日の
+// 読み出し専用。新規には記録しない）
 // segMinOverride は当日集計マップから引いた値（undefined なら
 // entry の segMinSec を使う。マップに区間が無い場合は null を
 // 渡し、古い保持値で下限を掛けない）
@@ -1069,7 +1055,8 @@ function pseudoTerminusSec(e, dayStart, fsOverride = null,
   let pseudoSec = e.lo - dayStart;
   const fs = fsOverride || e.fs;
   const lp = e.lp;
-  if (Array.isArray(fs) && fs.length >= 6 && Array.isArray(lp) &&
+  // 旧距離補正は過去確定分（2026-12-24 より前）だけに残す
+  if (dayStart < dayStartUnix("2026-12-24") && Array.isArray(fs) && fs.length >= 6 && Array.isArray(lp) &&
       lp.length >= 3 && fs.every(Number.isFinite) &&
       lp.every(Number.isFinite) &&
       lp[0] >= dayStart - 3600 && lp[0] <= dayStart + 28 * 3600 &&
@@ -1109,7 +1096,7 @@ function pseudoTerminusSec(e, dayStart, fsOverride = null,
     const floorSec = e.pv.time - dayStart + segMinSec;
     if (floorSec > pseudoSec) pseudoSec = floorSec;
   }
-  // 15分条件は補正後の値で判定する
+  // 15分条件は下限適用後の値で判定する
   if (!pseudoTerminusPlausible(pseudoSec, e.dt)) return null;
   return pseudoSec;
 }
@@ -1210,8 +1197,8 @@ function repairRankingSegmentTravel(state, meta, blob, nowUnix) {
   }
   return changed;
 }
-// メタから最終区間情報 fs を作る。座標が引けない場合は null
-// （補正なしで lo のまま。ひとつ前必須は別途判定する）
+// メタから最終区間情報 fs を作る（旧距離補正の過去日読み出し
+// 専用）。座標が引けない場合は null
 function finalSegmentInfo(meta, mt, terminusSeq, noPickup) {
   if (!meta || !Array.isArray(meta.pts) || !mt) return null;
   const prevSt = metaStopOf(mt, terminusSeq - 1);
@@ -2627,8 +2614,9 @@ function processRankingEvents(e, meta, mt, events, vehSeq, nowUnix,
       // おらず、到着前・回送後の刻印と分かる）だけ、みなし終点
       // 到着での復活を許す（2026-12-24 修正。到着前の早刻印では
       // 実到着が刻印より後で、無効化したままだと最大遅れが
-      // 過小評価になる。みなし値は最後の観測＋距離補正で
-      // 安全側）。判定不能で粘着している分は由来を保持する
+      // 過小評価になる。みなし値は最後の観測と同区間観測最小
+      // 所要時間の下限の大きい方で安全側）。判定不能で粘着
+      // している分は由来を保持する
       if (!e.tb) e.tbHow = null;
       else if (verdict === "away") e.tbHow = "away";
       else if (verdict === "near") e.tbHow = null;
@@ -2747,9 +2735,6 @@ function processRankingEvents(e, meta, mt, events, vehSeq, nowUnix,
   // 異常区間内の代表は repBySeq に入らないため、区間が終点直前を
   // 含むようになったら保持分も消す）
   e.tsq = terminusSeq;
-  // みなし終点の距離補正用に最終区間情報を保持する（読み出し時に
-  // メタが無くても補正できるよう entry に持つ）
-  e.fs = finalSegmentInfo(meta, mt, terminusSeq, noPickup) || e.fs || null;
   {
     const prevRep = repBySeq.get(terminusSeq - 1);
     if (prevRep) {
@@ -3042,21 +3027,6 @@ function accumulateRanking(state, feeds, nowUnix, meta, blob = null) {
             Number.isFinite(feed.tuHeaderTs) ? feed.tuHeaderTs : nowUnix);
           if (e.lo === null || seenAt > e.lo) {
             e.lo = seenAt;
-            // みなし終点の距離補正用に、この観測での車両位置も
-            // 保持する。位置時刻が古すぎる（欠測車両の古い座標）
-            // 場合は使わない
-            if (veh && Number.isFinite(veh.positionTimestamp) &&
-                Number.isFinite(veh.latitude) &&
-                Number.isFinite(veh.longitude) &&
-                veh.positionTimestamp >= seenAt - 600 &&
-                veh.positionTimestamp <= seenAt + 120 &&
-                veh.latitude >= -90 && veh.latitude <= 90 &&
-                veh.longitude >= -180 && veh.longitude <= 180 &&
-                !(veh.latitude === 0 && veh.longitude === 0)) {
-              e.lp = [veh.positionTimestamp,
-                Math.round(veh.latitude * 100000),
-                Math.round(veh.longitude * 100000)];
-            }
           }
         }
         if (tu.canceled) {
@@ -4213,8 +4183,8 @@ function rankingDayToApi(state, live, catSig = null, shiftCtx = null) {
     // 終点直前の実績時刻より早い場合は到着とみなせないため使わない
     const terminusRollback = Array.isArray(e.rb) &&
       Number.isFinite(e.tsq) && e.rb.includes(e.tsq);
-    // ひとつ前通過が必須＋距離補正＋同区間観測所要時間の下限＋
-    // 15分条件（補正後で判定）は pseudoTerminusSec が判定する。
+    // ひとつ前通過が必須＋同区間観測所要時間の下限＋
+    // 15分条件（下限適用後で判定）は pseudoTerminusSec が判定する。
     // ひとつ前の記録が無ければデータ欠測扱いでみなし終点を
     // 付けない。当日分は集計マップ（shiftCtx.segmentTravelMin）を
     // 優先し、過去確定分は entry に保持した segMinSec を使う
@@ -4235,7 +4205,7 @@ function rankingDayToApi(state, live, catSig = null, shiftCtx = null) {
         !ansRanges.some((r) => r.ts >= e.tsq - 1)) {
       terminusPseudo = true;
       pseudoTerminusCount += 1;
-      const pseudoSec = pseudoSec0; // 00:00からの秒（補正後）
+      const pseudoSec = pseudoSec0; // 00:00からの秒（下限適用後）
       const pseudoMin = delayMinutes(e.dt, pseudoSec - e.dt);
       if (pseudoMin > maxDelayMin) {
         maxDelayMin = pseudoMin; maxStop = e.d; maxStopSched = e.dt;
@@ -4938,8 +4908,8 @@ function rankingDetailRecordToApi(serviceDate, id, record, names) {
   // 終点のひとつ前に通過記録（異常区間・巻き戻りを除く実績）が
   // 無いものはデータ欠測扱いで外し、終点行は未観測に戻す
   // （最大遅れ強調・最大増加はこの後の再計算で作り直される）。
-  // 距離補正は座標が残っていない過去日には適用できないため、
-  // 保存済みのみなし時刻（補正済みならその値）のまま判定する
+  // 保存済みのみなし時刻（旧距離補正済みならその値）のまま
+  // 判定する（過去確定分には遡及しない）
   {
     const termStop = core.stops[core.stops.length - 1];
     const prevStop = core.stops.length >= 2
