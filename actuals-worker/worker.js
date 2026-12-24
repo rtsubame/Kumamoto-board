@@ -594,7 +594,8 @@ function archiveRankingState(state, nowUnix) {
       lo: e.lo ?? null, tsq: e.tsq ?? null, pv: e.pv || null,
       lp: Array.isArray(e.lp) ? [...e.lp] : null,
       fs: Array.isArray(e.fs) ? [...e.fs] : null,
-      run: false, ans: e.ans || [], tb: !!e.tb, rb: e.rb || [],
+      run: false, ans: e.ans || [], tb: !!e.tb, tbHow: e.tbHow || null,
+      rb: e.rb || [],
       av: e.av ?? null,
       an: e.an || null, ab: e.ab ?? null, mv: e.mv ?? null,
     };
@@ -620,7 +621,8 @@ function emptyRankingEntry(op) {
     nx: null, cd: null,
     fin: false, canc: false, termObs: false, eta: null, veh: null,
     ep: null, lo: null, tsq: null, pv: null, lp: null, fs: null,
-    run: false, p: null, vs: null, ans: [], tb: false, rb: [],
+    run: false, p: null, vs: null, ans: [], tb: false, tbHow: null,
+    rb: [],
     av: 5, mv: 2 };
 }
 
@@ -811,6 +813,7 @@ function normalizeRankingEntry(e) {
   if (e.vs === undefined) e.vs = null;
   if (e.ans === undefined) e.ans = [];
   if (e.tb === undefined) e.tb = false;
+  if (e.tbHow === undefined) e.tbHow = null;
   if (!Array.isArray(e.rb)) e.rb = []; // 巻き戻り除外 seq（旧蓄積分には無い）
   if (e.veh === undefined) e.veh = null; // 車両番号。旧蓄積分には無い
   // みなし早着 {seq: 位置時刻}。旧蓄積分には無い。空・不正は null
@@ -1534,8 +1537,18 @@ function terminusPositionCheckWorth(prevSched, prevTime, termSched,
     termTime, alreadyInvalid) {
   if (!Number.isFinite(termTime)) return false;
   if (alreadyInvalid) return true;
+  // 終点遅れ10分以上でも位置判定する（2026-12-24 修正。
+  // ひのくに号桜町15:35発→福岡空港国際線17:52着は終点刻印
+  // 18:56:53時点で車両がまだ走行中だった。最終区間の所要は
+  // 定刻どおり10分で跳ね上がりが無く、刻印が早い段階で現れた
+  // ためだけに判定できていた。away は刻印時刻に終点近くに
+  // いなかった証拠がある場合だけなので、通常到着を誤って
+  // 無効化しない）
+  if (Number.isFinite(termSched) && termTime - termSched >= 600) {
+    return true;
+  }
   if (![prevSched, prevTime, termSched].every(Number.isFinite)) {
-    return Number.isFinite(termSched) && termTime - termSched >= 600;
+    return false;
   }
   return (termTime - prevTime) - (termSched - prevSched) >= 180;
 }
@@ -2475,6 +2488,15 @@ function processRankingEvents(e, meta, mt, events, vehSeq, nowUnix,
         e.tb = anomalyInvalidatesTerminus(e.ans, terminusSeq,
           termRep ? termRep.time : null);
       }
+      // 無効化の由来。位置判定 away（刻印時刻に車両が終点近くに
+      // おらず、到着前・回送後の刻印と分かる）だけ、みなし終点
+      // 到着での復活を許す（2026-12-24 修正。到着前の早刻印では
+      // 実到着が刻印より後で、無効化したままだと最大遅れが
+      // 過小評価になる。みなし値は最後の観測＋距離補正で
+      // 安全側）。判定不能で粘着している分は由来を保持する
+      if (!e.tb) e.tbHow = null;
+      else if (verdict === "away") e.tbHow = "away";
+      else if (verdict === "near") e.tbHow = null;
     }
     // 除外範囲内（または無効化した終点）の実績で作られた蓄積済みの
     // 最大値・最大増加は無効化し、この観測の除外範囲外の実績から
@@ -3327,7 +3349,8 @@ function repairRankingAnomalyWindow(state, meta, blob, nowUnix) {
     // 対象日で根拠が再現しない tb は、現在の実績で再判定できる
     // 場合に限り取り消して回復する（粘着ラベル回復と同方針）
     const hasTbMismatch =
-      (tbJustified && (!e.tb || e.ms === terminusSeq)) ||
+      (tbJustified && (!e.tb || e.ms === terminusSeq ||
+        (termVerdict === "away" && e.tbHow !== "away"))) ||
       (!!e.tb && !!termRep && (!!prevRep || termVerdict === "near") &&
         !tbJustified &&
         !(incidentExcluded && incidentExcluded.has(terminusSeq)));
@@ -4060,7 +4083,8 @@ function rankingDayToApi(state, live, catSig = null, shiftCtx = null) {
     // データ欠測扱いでみなし終点を付けない
     const pseudoSec0 = pseudoTerminusSec(e, dayStart);
     if ((e.fin || state.finalized) &&
-        (!e.termObs || terminusRollback) && !e.canc && !e.tb &&
+        (!e.termObs || terminusRollback || e.tbHow === "away") &&
+        !e.canc && (!e.tb || e.tbHow === "away") &&
         pseudoSec0 !== null && e.d &&
         e.lo >= dayStart - 3600 && e.lo <= dayStart + 28 * 3600 &&
         !(e.pv && Number.isFinite(e.pv.time) && pseudoSec0 < e.pv.time - dayStart) &&
@@ -4411,6 +4435,7 @@ function rankingDetailCore(meta, mt, blobTrip, entry, finalized, dayStart,
   // ユーザー指摘）。再判定できる場合は根拠が再現しない無効化を
   // 回復させる（過去日の確定アーカイブ詳細は保存済みレコードを
   // 使うため、ここを通らず変更前計算のまま）
+  let termVerdictDetail = "unknown";
   {
     const termStop1 = stops[stops.length - 1];
     const prevStop1 = stops.length >= 2
@@ -4433,6 +4458,7 @@ function rankingDetailCore(meta, mt, blobTrip, entry, finalized, dayStart,
         verdict = terminusStampPositionVerdict(track,
           terminusStopPt(meta, mt, terminusSeq),
           termStop1.actual + dayStart);
+        termVerdictDetail = verdict;
       }
       if (prevUsable || verdict !== "unknown") {
         const suspect = terminusStampSuspect(
@@ -4445,7 +4471,12 @@ function rankingDetailCore(meta, mt, blobTrip, entry, finalized, dayStart,
           : anomalyInvalidatesTerminus(ansRanges, terminusSeq,
               termStop1.actual + dayStart);
         termStop1.invalid = justified || suspect;
-        if (e) e.tb = termStop1.invalid;
+        if (e) {
+          e.tb = termStop1.invalid;
+          if (!e.tb) e.tbHow = null;
+          else if (verdict === "away") e.tbHow = "away";
+          else if (verdict === "near") e.tbHow = null;
+        }
       }
     }
   }
@@ -4478,16 +4509,24 @@ function rankingDetailCore(meta, mt, blobTrip, entry, finalized, dayStart,
         ? e.pv : { seq: terminusSeq - 1 } }, dayStart,
         finalSegmentInfo(meta, mt, terminusSeq, noPickup) || e.fs)
     : null;
+  // 位置判定 away で無効化した終点刻印（到着前の早刻印・回送後
+  // の刻印）は、みなし終点到着で復活させる（2026-12-24 修正。
+  // 蓄積側 rankingDayToApi と同条件）
+  const termAwayInvalid = !!(terminusStop.invalid &&
+    (termVerdictDetail === "away" || e.tbHow === "away"));
   if (e && (e.fin || finalized) &&
-      (!e.termObs || terminusStop.rollback) && !e.canc && !e.tb &&
+      (!e.termObs || terminusStop.rollback || termAwayInvalid) &&
+      !e.canc && (!e.tb || termAwayInvalid) &&
       pseudoSec0 !== null &&
       Number.isFinite(e.tsq) && e.tsq === terminusSeq &&
       e.lo >= dayStart - 3600 && e.lo <= dayStart + 28 * 3600 &&
       pseudoSec0 >= prevActualMax &&
       !ansRanges.some((r) => r.ts >= terminusSeq - 1) &&
-      (terminusStop.actual === null || terminusStop.rollback)) {
+      (terminusStop.actual === null || terminusStop.rollback ||
+        termAwayInvalid)) {
     pseudoSec = pseudoSec0;
-    if (terminusStop.rollback && terminusStop.actual !== null) {
+    if ((terminusStop.rollback || termAwayInvalid) &&
+        terminusStop.actual !== null) {
       terminusStop.excludedActual = terminusStop.actual;
     }
     terminusStop.actual = pseudoSec;

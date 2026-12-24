@@ -187,7 +187,7 @@ const ACTUALS_CACHE_KEY_URL = "https://rt-cache.local/api/actuals";
 // （2026-12-20）、実績異常区間ラベルの回復・由来表示の修正
 // （2026-12-23）を確定日の長期キャッシュに残った旧応答へ
 // 阻まれないよう、キャッシュキーを更新
-const RANKING_CACHE_KEY_URL = "https://rt-cache.local/api/ranking-v12";
+const RANKING_CACHE_KEY_URL = "https://rt-cache.local/api/ranking-v13";
 const ACTUALS_CACHE_TTL_SECONDS = 90;
 
 // GET /api/actuals: 実績蓄積 Durable Object（actuals-worker/）の
