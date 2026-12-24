@@ -592,6 +592,7 @@ function archiveRankingState(state, nowUnix) {
       veh: e.veh ?? null,
       ep: e.ep && Object.keys(e.ep).length ? { ...e.ep } : null,
       lo: e.lo ?? null, tsq: e.tsq ?? null, pv: e.pv || null,
+      segMinSec: Number.isFinite(e.segMinSec) ? e.segMinSec : null,
       lp: Array.isArray(e.lp) ? [...e.lp] : null,
       fs: Array.isArray(e.fs) ? [...e.fs] : null,
       run: false, ans: e.ans || [], tb: !!e.tb, tbHow: e.tbHow || null,
@@ -620,7 +621,8 @@ function emptyRankingEntry(op) {
     iST: null, iAT: null, iSegs: [], iv: 2,
     nx: null, cd: null,
     fin: false, canc: false, termObs: false, eta: null, veh: null,
-    ep: null, lo: null, tsq: null, pv: null, lp: null, fs: null,
+    ep: null, lo: null, tsq: null, pv: null, segMinSec: null,
+    lp: null, fs: null,
     run: false, p: null, vs: null, ans: [], tb: false, tbHow: null,
     rb: [],
     av: 5, mv: 2 };
@@ -829,6 +831,12 @@ function normalizeRankingEntry(e) {
   if (e.lo === undefined) e.lo = null; // 擬似終点用。旧蓄積分には無い
   if (e.tsq === undefined) e.tsq = null;
   if (e.pv === undefined) e.pv = null;
+  // その日の同区間（ひとつ前→終点、他路線含む）で実際に観測された
+  // 所要時間の最小値（秒。みなし終点到着の下限用）。旧蓄積分・
+  // 過去確定分には無い（遡及しない）
+  if (!Number.isFinite(e.segMinSec) || e.segMinSec <= 0) {
+    e.segMinSec = null;
+  }
   // みなし終点の距離補正用。lp=[位置時刻, 緯度*100000, 経度*100000]、
   // fs=[最終区間距離m, 定刻所要秒, ひとつ前座標, 終点座標]。
   // 旧蓄積分・過去日には無い（補正なしで lo のまま）
@@ -1027,12 +1035,32 @@ function pseudoTerminusPlausible(pseudoSec, destSchedSec) {
 //   （現行 lo）。ひとつ前必須だけは過去日にも適用するため、
 //   実装日を境にみなし終点の件数が減り、終点行の値の意味も
 //   少し変わる
+// - 同区間観測所要時間の下限（2026-12-24 ユーザー指示）:
+//   バス停間の距離が長い最終区間では、最後の観測＋距離補正でも
+//   ひとつ前からの所要時間が実際より短くなりすぎる場合がある。
+//   その日の同区間（ひとつ前→終点、他路線含む。終点でない便の
+//   途中区間も含む）で実際に観測された所要時間と比較し、みなし
+//   値の所要時間がそれより短い場合は観測所要時間を採用する
+//   （みなし到着 = max(距離補正後の値, ひとつ前実績 +
+//   観測所要時間)）。代表値は観測値の最小値とする。中央値等を
+//   採用すると、その日速く走れた便の実到着より遅い値になり
+//   遅れを過大評価し得るためで、最小値が観測に基づく最も
+//   安全側の下限になる（それでも当該便がその日最速だった
+//   場合は実到着を超え得る点は、距離補正の超過と同じ性質）。
+//   観測値は当日ブロブから集計し（buildSegmentTravelMin）、
+//   entry の segMinSec に保持してアーカイブにも残すため、
+//   確定後も同じ値になる。segMinSec が無い過去確定分には
+//   遡及しない
 // entry の lp = [位置時刻unix秒, 緯度*100000, 経度*100000]
 // （lo を更新した観測での車両位置）、fs = [最終区間直線距離m,
 // 最終区間定刻所要秒, ひとつ前緯度*100000, ひとつ前経度*100000,
 // 終点緯度*100000, 終点経度*100000]（メタ由来。読み出し時に
 // メタが無くても補正できるよう entry に保持しアーカイブにも残す）
-function pseudoTerminusSec(e, dayStart, fsOverride = null) {
+// segMinOverride は当日集計マップから引いた値（undefined なら
+// entry の segMinSec を使う。マップに区間が無い場合は null を
+// 渡し、古い保持値で下限を掛けない）
+function pseudoTerminusSec(e, dayStart, fsOverride = null,
+    segMinOverride = undefined) {
   if (!e || !Number.isFinite(e.lo) || !Number.isFinite(e.dt) ||
       !Number.isFinite(e.tsq) || dayStart === null ||
       dayStart === undefined) return null;
@@ -1071,9 +1099,116 @@ function pseudoTerminusSec(e, dayStart, fsOverride = null) {
       }
     }
   }
+  // 同区間観測所要時間の下限（2026-12-24 ユーザー指示）。
+  // ひとつ前実績からの所要時間が、その日の同区間観測最小値より
+  // 短い場合は観測最小値を採用する
+  const segMinSec = segMinOverride !== undefined
+    ? segMinOverride : e.segMinSec;
+  if (Number.isFinite(segMinSec) && segMinSec > 0 &&
+      e.pv && Number.isFinite(e.pv.time)) {
+    const floorSec = e.pv.time - dayStart + segMinSec;
+    if (floorSec > pseudoSec) pseudoSec = floorSec;
+  }
   // 15分条件は補正後の値で判定する
   if (!pseudoTerminusPlausible(pseudoSec, e.dt)) return null;
   return pseudoSec;
+}
+// 同区間のキー（停留所名の順序対。他路線・他事業者でも同名区間は
+// 同じ区間として扱う。区間フィルターの名前単位の扱いと同基準）
+function segmentTravelKey(fromName, toName) {
+  return `${fromName}\u0001${toName}`;
+}
+// その日の同区間観測所要時間の最小値を、当日メタ＋各停実績
+// ブロブから集計する（キー: segmentTravelKey、値: 最小所要秒）。
+// 代表実績は最大遅れと同基準（原則発車、降車専用・終点は到着）。
+// 異常区間・一斉刻印時刻まで・巻き戻り・みなし早着・無効化した
+// 終点の実績は観測値として使わない。所要時間が定刻所要より
+// 1時間以上長い観測は刻印汚染の疑いとして除く（最小値を取る
+// ため、短い側の汚染は下限を弱めるだけで過大評価にはならない）。
+// 読み込み済みメタ・ブロブのメモリ内処理のみで、追加の行読みは
+// 無い（rows_read 影響なし）
+function buildSegmentTravelMin(meta, blob, entries, dayStart) {
+  const map = new Map();
+  if (!meta || !Array.isArray(meta.names) || !meta.trips ||
+      !blob || !blob.trips || !Number.isFinite(dayStart)) return map;
+  for (const [id, mt] of Object.entries(meta.trips)) {
+    const bt = blob.trips[id];
+    if (!bt || !mt || !Array.isArray(mt.s) || mt.s.length < 2) continue;
+    const entry = entries ? entries[id] : null;
+    const ansRanges = entry && Array.isArray(entry.ans) ? entry.ans : [];
+    const stampUntil = anomalyStampUntil(ansRanges);
+    const rollbackSeqs = new Set(
+      entry && Array.isArray(entry.rb) ? entry.rb : []);
+    const terminusSeq = mt.s[mt.s.length - 1][0];
+    const noPickup = new Set(Array.isArray(mt.np) ? mt.np : []);
+    const reps = mt.s.map((st) => {
+      const seq = st[0];
+      const kind = (seq === terminusSeq || noPickup.has(seq))
+        ? "arr" : "dep";
+      const sched = kind === "arr" ? st[2] : st[3];
+      const src = kind === "arr" ? bt.arrivals : bt.actuals;
+      const t = src ? src[String(seq)] : undefined;
+      const usable = Number.isFinite(t) &&
+        t >= dayStart - 3600 && t <= dayStart + 28 * 3600 &&
+        (stampUntil === null || t > stampUntil) &&
+        !inAnomalyExclusion(seq, ansRanges, terminusSeq, t) &&
+        !rollbackSeqs.has(seq) &&
+        !(entry && entry.ep &&
+          Number.isFinite(entry.ep[String(seq)])) &&
+        !(seq === terminusSeq && entry && entry.tb);
+      return { seq, name: meta.names[st[1]] ?? "", sched,
+        actual: usable ? t : null };
+    });
+    for (let i = 1; i < reps.length; i++) {
+      const a = reps[i - 1], b = reps[i];
+      if (a.actual === null || b.actual === null ||
+          !a.name || !b.name || a.name === b.name) continue;
+      const travelSec = b.actual - a.actual;
+      const schedTravelSec = b.sched - a.sched;
+      if (!(travelSec > 0) || !(schedTravelSec >= 0) ||
+          travelSec > schedTravelSec + 3600) continue;
+      const key = segmentTravelKey(a.name, b.name);
+      const prev = map.get(key);
+      if (prev === undefined || travelSec < prev) {
+        map.set(key, travelSec);
+      }
+    }
+  }
+  return map;
+}
+// 当日集計マップから各 entry の segMinSec（ひとつ前→終点の
+// 同区間観測最小所要秒）を更新する。アーカイブ前に呼ぶことで
+// 確定後も同じ下限が効く。メタ・ブロブが当日分でない場合は
+// 保持値を消さない
+function repairRankingSegmentTravel(state, meta, blob, nowUnix) {
+  if (!state || !state.entries || !meta || !blob ||
+      meta.serviceDate !== state.serviceDate ||
+      blob.serviceDate !== state.serviceDate) return 0;
+  const dayStart = dayStartUnix(state.serviceDate);
+  const map = buildSegmentTravelMin(meta, blob, state.entries, dayStart);
+  let changed = 0;
+  for (const [id, e] of Object.entries(state.entries)) {
+    if (!e) continue;
+    const mt = meta.trips ? meta.trips[id] : null;
+    let segMinSec = null;
+    if (mt && Array.isArray(mt.s) && mt.s.length >= 2 &&
+        Array.isArray(meta.names)) {
+      const prevSt = mt.s[mt.s.length - 2];
+      const termSt = mt.s[mt.s.length - 1];
+      const fromName = meta.names[prevSt[1]];
+      const toName = meta.names[termSt[1]];
+      if (fromName && toName) {
+        segMinSec = map.get(segmentTravelKey(fromName, toName)) ?? null;
+      }
+    } else if (e.pv && e.pv.name && e.d) {
+      segMinSec = map.get(segmentTravelKey(e.pv.name, e.d)) ?? null;
+    }
+    if ((e.segMinSec ?? null) !== segMinSec) {
+      e.segMinSec = segMinSec;
+      changed += 1;
+    }
+  }
+  return changed;
 }
 // メタから最終区間情報 fs を作る。座標が引けない場合は null
 // （補正なしで lo のまま。ひとつ前必須は別途判定する）
@@ -4078,10 +4213,19 @@ function rankingDayToApi(state, live, catSig = null, shiftCtx = null) {
     // 終点直前の実績時刻より早い場合は到着とみなせないため使わない
     const terminusRollback = Array.isArray(e.rb) &&
       Number.isFinite(e.tsq) && e.rb.includes(e.tsq);
-    // ひとつ前通過が必須＋距離補正＋15分条件（補正後で判定）は
-    // pseudoTerminusSec が判定する。ひとつ前の記録が無ければ
-    // データ欠測扱いでみなし終点を付けない
-    const pseudoSec0 = pseudoTerminusSec(e, dayStart);
+    // ひとつ前通過が必須＋距離補正＋同区間観測所要時間の下限＋
+    // 15分条件（補正後で判定）は pseudoTerminusSec が判定する。
+    // ひとつ前の記録が無ければデータ欠測扱いでみなし終点を
+    // 付けない。当日分は集計マップ（shiftCtx.segmentTravelMin）を
+    // 優先し、過去確定分は entry に保持した segMinSec を使う
+    // （保持値が無い過去日には遡及しない）
+    const segTravelMap = shiftCtx && shiftCtx.segmentTravelMin;
+    const pseudoSec0 = pseudoTerminusSec(e, dayStart, null,
+      segTravelMap
+        ? (e.pv && e.pv.name && e.d
+            ? segTravelMap.get(segmentTravelKey(e.pv.name, e.d)) ?? null
+            : null)
+        : undefined);
     if ((e.fin || state.finalized) &&
         (!e.termObs || terminusRollback || e.tbHow === "away") &&
         !e.canc && (!e.tb || e.tbHow === "away") &&
@@ -4504,10 +4648,18 @@ function rankingDetailCore(meta, mt, blobTrip, entry, finalized, dayStart,
   const prevStop = stops.length >= 2 ? stops[stops.length - 2] : null;
   const prevPassed = !!(prevStop && prevStop.seq === terminusSeq - 1 &&
     prevStop.actual !== null && !prevStop.anomaly && !prevStop.rollback);
+  const segTravelMap = opts && opts.segmentTravelMin;
   const pseudoSec0 = e && prevPassed
-    ? pseudoTerminusSec({ ...e, pv: e.pv && e.pv.seq === terminusSeq - 1
-        ? e.pv : { seq: terminusSeq - 1 } }, dayStart,
-        finalSegmentInfo(meta, mt, terminusSeq, noPickup) || e.fs)
+    ? pseudoTerminusSec({ ...e, pv: e.pv && e.pv.seq === terminusSeq - 1 &&
+          Number.isFinite(e.pv.time)
+        ? e.pv
+        : { seq: terminusSeq - 1, name: prevStop.name,
+            time: prevStop.actual + dayStart } }, dayStart,
+        finalSegmentInfo(meta, mt, terminusSeq, noPickup) || e.fs,
+        segTravelMap
+          ? segTravelMap.get(segmentTravelKey(prevStop.name,
+              terminusStop.name)) ?? null
+          : undefined)
     : null;
   // 位置判定 away で無効化した終点刻印（到着前の早刻印・回送後
   // の刻印）は、みなし終点到着で復活させる（2026-12-24 修正。
@@ -5962,6 +6114,9 @@ export class ActualsStore {
         repairRankingAnomalyWindow(state, meta, blob, nowUnix);
         repairRankingIncTies(state, meta, blob, nowUnix);
         repairRankingEarlyPseudo(state, meta, blob, nowUnix);
+        // みなし終点の下限（同区間観測最小所要時間）を entry へ
+        // 保持してからアーカイブし、確定後も同じ値にする
+        repairRankingSegmentTravel(state, meta, blob, nowUnix);
       }
     }
     const archived = archiveRankingState(state, nowUnix);
@@ -5994,13 +6149,15 @@ export class ActualsStore {
     }
     const dayStart = dayStartUnix(dateStr);
     const posCtx = makePosContext(blob);
+    const segmentTravelMin = buildSegmentTravelMin(
+      meta, blob, archived.entries, dayStart);
     const rows = [];
     for (const [id, e] of Object.entries(archived.entries)) {
       const mt = meta.trips[id];
       if (!mt) continue;
       const core = rankingDetailCore(meta, mt, blob.trips[id] || null,
         e, true, dayStart,
-        { id, label: e.veh || null, posCtx });
+        { id, label: e.veh || null, posCtx, segmentTravelMin });
       const record = rankingDetailArchiveRecord(
         { ...e, bd: mt.bd ?? e.bd ?? null, vp: mt.vp ?? null }, core);
       if (record) rows.push([this.detailKey(dateStr, id), record]);
@@ -6100,8 +6257,14 @@ export class ActualsStore {
               pattern });
           }
         }
+        // みなし終点の下限用に、その日の同区間観測最小所要時間を
+        // 集計して一覧・詳細の両方へ渡す（読み込み済みメタ・
+        // ブロブのメモリ内処理のみ）
+        const segmentTravelMin = buildSegmentTravelMin(
+          meta, blob, state.entries, dayStart);
         return { finalized: !!state.finalized,
           nowSec: nowUnix - dayStart, schedule, actuals, catSig,
+          segmentTravelMin,
           detailStopsFor: (id) => {
             const mt = meta.trips[id];
             const rawEntry = state.entries ? state.entries[id] : null;
@@ -6114,7 +6277,7 @@ export class ActualsStore {
               blob.trips[id] || null, entry, !!state.finalized,
               dayStart,
               { id, label: entry.veh || null,
-                posCtx: makePosContext(blob) });
+                posCtx: makePosContext(blob), segmentTravelMin });
             return core ? core.stops : null;
           } };
       }
@@ -6253,7 +6416,10 @@ export class ActualsStore {
           blob.trips ? blob.trips[id] || null : null,
           entry, !!(work && work.finalized), dayStartUnix(sd),
           { id, label: entry ? entry.veh || null : null,
-            posCtx: makePosContext(blob) });
+            posCtx: makePosContext(blob),
+            segmentTravelMin: buildSegmentTravelMin(meta, blob,
+              work && work.serviceDate === sd ? work.entries : null,
+              dayStartUnix(sd)) });
         if (core) {
           core.running = !!(entry && !entry.fin && !entry.canc &&
             !(work && work.finalized));
@@ -6365,6 +6531,9 @@ export class ActualsStore {
         if (fromIdx >= 0 && toIdx >= 0) {
           const dayStart = dayStartUnix(sd);
           const posCtx = makePosContext(blob);
+          const segmentTravelMin = buildSegmentTravelMin(meta, blob,
+            work && work.serviceDate === sd ? work.entries : null,
+            dayStart);
           for (const [id, mt] of Object.entries(meta.trips)) {
             // 候補便だけ詳細を生成する（全便の詳細生成を避ける）
             let seenFrom = false, candidate = false;
@@ -6383,7 +6552,8 @@ export class ActualsStore {
             const core = rankingDetailCore(meta, mt,
               blob.trips ? blob.trips[id] || null : null,
               entry, finalized, dayStart,
-              { id, label: entry ? entry.veh || null : null, posCtx });
+              { id, label: entry ? entry.veh || null : null, posCtx,
+                segmentTravelMin });
             if (!core) continue;
             const shiftCorr = tripShifts.byId.get(id) || null;
             const stops = shiftCorr
@@ -7105,6 +7275,7 @@ export class ActualsStore {
         repairRankingAnomalyWindow(ranking, rankingMeta, blob, nowUnix);
         repairRankingIncTies(ranking, rankingMeta, blob, nowUnix);
         repairRankingEarlyPseudo(ranking, rankingMeta, blob, nowUnix);
+        repairRankingSegmentTravel(ranking, rankingMeta, blob, nowUnix);
       }
       this.putJsonChunked("ranking", ranking, { serviceDate: sd });
     }
@@ -7185,6 +7356,7 @@ export const __test = {
   rankingDayToApi, selectRankingDays, delayMinutes, prevDateStr,
   pseudoTerminusPlausible, PSEUDO_TERMINUS_MAX_EARLY_SEC,
   pseudoTerminusSec, finalSegmentInfo,
+  segmentTravelKey, buildSegmentTravelMin, repairRankingSegmentTravel,
   rankingCatSignature, rankingEntryCategory,
   feedHealthOf, normalizeRankingEntry, processRankingEvents,
   detectRankingAnomalies, stampEvidencePair, emptyRankingEntry,
