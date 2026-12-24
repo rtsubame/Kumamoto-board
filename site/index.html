@@ -308,6 +308,10 @@
   .dot.boarding { border-color: var(--accent); background: var(--accent); }
   .dot.current { border-color: var(--accent); background: var(--bg); }
   .rail-line { width: 2px; flex: 1 1 auto; background: var(--border); min-height: 0.75rem; }
+  /* バス停間走行中の現在位置: 停留所間の線の途中にマークとバッジ */
+  .dstop.current-between .rail-line { min-height: 0.375rem; }
+  .dot.current.between { margin-top: 0; }
+  .dstop.current-between .dstop-body { display: flex; align-items: center; }
   .dstop-body { flex: 1 1 auto; padding-bottom: 0.75rem; min-width: 0; }
   .dstop-name { font-size: 0.875rem; line-height: 1.25rem; font-weight: 700; display: flex; align-items: center; gap: 0.375rem; flex-wrap: wrap; }
   .dstop-name.strong { font-weight: 900; }
@@ -882,11 +886,12 @@
       <div class="legend-item wide">
         <div class="legend-sample">
           <div class="dstop"><div class="rail"><span class="dot boarding"></span><span class="rail-line"></span></div><div class="dstop-body"><div class="dstop-name strong">桜町バスターミナル <span class="d-badge accent">乗車</span></div><div class="dstop-times"><strong class="tnum">13:00</strong><span>予測 13:07（7分遅れ）</span></div></div></div>
-          <div class="dstop"><div class="rail"><span class="dot current"></span><span class="rail-line"></span></div><div class="dstop-body"><div class="dstop-name">通町筋 <span class="d-badge accent">現在位置</span> <span class="d-badge nodrop">降車不可</span></div><div class="dstop-times"><strong class="tnum">13:06</strong><span>予測 13:13（7分遅れ）</span><span class="fare">¥200</span></div></div></div>
+          <div class="dstop"><div class="rail"><span class="dot current"></span><span class="rail-line"></span></div><div class="dstop-body"><div class="dstop-name">通町筋 <span class="d-badge accent">現在位置・停車中</span> <span class="d-badge nodrop">降車不可</span></div><div class="dstop-times"><strong class="tnum">13:06</strong><span>予測 13:13（7分遅れ）</span><span class="fare">¥200</span></div></div></div>
           <div class="dstop"><div class="rail"><span class="dot"></span></div><div class="dstop-body"><div class="dstop-name">熊本駅前 <span class="d-badge">終点</span></div><div class="dstop-times"><strong class="tnum">13:20</strong><span>予測 13:27（7分遅れ）</span><span class="fare">¥260</span></div></div></div>
         </div>
         <div class="legend-desc">
           <p><strong>停車バス停詳細：</strong>タップで路線図表示。各停定刻、その停留所自身のRTがある場合のみ実績/予測、運賃（データ時）、現在位置。開いたまま15秒更新。</p>
+          <p><strong>現在位置：</strong>バス停停車中は停留所の丸に「現在位置・停車中」、バス停間走行中は停留所間の線の途中にマークと「現在位置・走行中」。車両位置ステータス・車両座標と停留所座標の距離・到着・発車実績で判定し、判定できない場合は停留所の丸に「現在位置」のみ。</p>
           <p><strong>降車不可：</strong>乗車バス停より後ろで降車できない停留所（乗車専用など、データ明記のみ）。</p>
           <p><strong>運賃：</strong>乗車バス停からの大人運賃。GTFS便はGTFS運賃、RTなしは事業者運賃表。確認できない区間は出しません。サンライズ号は期間制のためなし。</p>
         </div>

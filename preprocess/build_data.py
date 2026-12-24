@@ -36,6 +36,10 @@
     "100002": {"name": "桜町バスターミナル", "platforms": ["1","3",...]}
   },
   "stopNames": {"100339_1": "熊本駅前", ...},   # 登場する全停留所
+  "stopCoords": {"100339_1": [緯度*100000, 経度*100000], ...},
+      # 登場する停留所の座標（整数。便詳細の現在位置マークを
+      # バス停停車中／バス停間走行中で分ける車両座標との距離判定用。
+      # 座標が無い停留所は含めない）
   "operators": {"sankobus": {"name": "産交バス", "short": "産交", "hp": "..."} , ...},
   "fares": {"<op>:<route_id>|<乗車停留所stop_id>": {"<降車停留所stop_id>": 価格円, ...}},
   "referenceCaution": "注意文" | null（現在は常にnull）,
@@ -1137,6 +1141,7 @@ def main():
 
     all_trips = []
     stop_names = {}
+    stop_coords_used = {}
     platforms = {p: set() for p in TARGET_PARENTS}
     all_fares = {}
     stats = {}
@@ -1386,6 +1391,16 @@ def main():
             for ei, r in enumerate(entries):
                 sid = r["stop_id"]
                 stop_names[sid] = stops.get(sid, stop_names.get(sid, ""))
+                # 便詳細の現在位置（停車中／走行中）判定用に、登場する
+                # 停留所の座標だけを data.json へ同梱する
+                lat, lon = stop_coords.get(sid, (None, None))
+                try:
+                    key = (round(float(lat) * 100000),
+                           round(float(lon) * 100000))
+                except (TypeError, ValueError):
+                    key = (0, 0)
+                if key != (0, 0):
+                    stop_coords_used[sid] = [key[0], key[1]]
                 sq = int(r["stop_sequence"])
                 arr = parse_hms(r.get("arrival_time"))
                 dep = parse_hms(r.get("departure_time"))
@@ -1505,6 +1520,7 @@ def main():
             for p, name in TARGET_PARENTS.items()
         },
         "stopNames": stop_names,
+        "stopCoords": stop_coords_used,
         "operators": OPERATOR_INFO,
         "fares": all_fares,
         "referenceCaution": caution,

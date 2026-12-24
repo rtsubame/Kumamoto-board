@@ -29,6 +29,13 @@ const UNKNOWN_GRACE_SEC = 2 * 60;
 const DEBUG_REPLAY_SEC = 12 * 60 * 60; // デバッグモードは12時間前の記録を再現
 const TARGET_STOP_IDS = new Set(["100002", "100339"]);
 const ABS_TIME_TOLERANCE_SEC = 6 * 60 * 60;
+// 便詳細の現在位置: 車両座標が停留所からこの距離以内なら停車中とみなす。
+// 2026-12-24 実測（鮮度120秒以内の車両161台）では最寄り停留所までの
+// 距離が30m以内に120台集中し、30m超は疎だったため、GPS誤差と
+// 車両長を見込んで40mとした。
+const CURRENT_STOP_RADIUS_M = 40;
+// 車両座標の鮮度上限。これより古い座標は停車／走行判定に使わない。
+const CURRENT_POSITION_MAX_AGE_SEC = 120;
 
 const FEATURED_DESTINATIONS = {
   "100002": [
@@ -137,7 +144,9 @@ function vehicleFor(rt, rawId, trip) {
   const status = vp.currentStatus === 1 ? "STOPPED_AT"
     : vp.currentStatus === 0 ? "INCOMING_AT"
     : vp.currentStatus === 2 ? "IN_TRANSIT_TO" : null;
-  return { index, status, label: vp.vehicleLabel || null };
+  return { index, status, label: vp.vehicleLabel || null,
+    latitude: vp.latitude ?? null, longitude: vp.longitude ?? null,
+    positionTimestamp: vp.positionTimestamp ?? null };
 }
 
 // 表示 "HH:MM" 同士の差（分）。±12hでラップ補正。
@@ -199,23 +208,25 @@ function furthestProgress(trip, rt, rawId, dayStart, nowUnix, vehicle, obs, opts
   const options = opts || {};
   const lastIdx = trip.seq.length - 1;
   let best = null;
-  const consider = (index, state, source, priority) => {
+  const consider = (index, state, source, priority, status) => {
     if (index === null || index === undefined || index < 0 || index > lastIdx) return;
     const score = state === "terminus" ? 2 * lastIdx + 2
       : 2 * index + (state === "departed" ? 1 : 0);
     if (!best || score > best.score ||
         (score === best.score && priority < best.priority)) {
-      best = { index, state, source, score, priority };
+      best = { index, state, source, score, priority, status: status || null };
     }
   };
   if (vehicle && vehicle.index !== null && vehicle.index !== undefined) {
     consider(vehicle.index,
-      vehicle.status === "STOPPED_AT" ? "stopped" : "departed", "vehicle", 0);
+      vehicle.status === "STOPPED_AT" ? "stopped" : "departed", "vehicle", 0,
+      vehicle.status);
   }
   if (obs) {
     if (obs.vehIndex !== null && obs.vehIndex !== undefined) {
       consider(obs.vehIndex,
-        obs.vehStatus === "STOPPED_AT" ? "stopped" : "departed", "obsVehicle", 1);
+        obs.vehStatus === "STOPPED_AT" ? "stopped" : "departed", "obsVehicle", 1,
+        obs.vehStatus);
     }
     if (obs.terminus) consider(lastIdx, "terminus", "terminus", 2);
     const idxBySeq = new Map(trip.seq.map((e, i) => [String(e[1]), i]));
@@ -1309,9 +1320,17 @@ function buildTransfers(data, rtByOp, dayStart, nowUnix, opts) {
 }
 
 // --- 路線図詳細 ---
+function haversineMeters(lat1, lon1, lat2, lon2) {
+  const p = Math.PI / 180;
+  const dLat = (lat2 - lat1) * p;
+  const dLon = (lon2 - lon1) * p;
+  const a = Math.sin(dLat / 2) ** 2 +
+    Math.cos(lat1 * p) * Math.cos(lat2 * p) * Math.sin(dLon / 2) ** 2;
+  return 2 * 6371000 * Math.asin(Math.sqrt(a));
+}
 function detailStopRows(trip, rt, dayStart, nowUnix, opts) {
   // opts: {boardingIdx, withFares, fareMap, suppressNoDropoff,
-  //        dep, inheritedDelayMin, suppressInheritedBeyondOrigin}
+  //        dep, inheritedDelayMin, suppressInheritedBeyondOrigin, stopCoords}
   const rawId = rawTripId(trip);
   const vehicle = vehicleFor(rt, rawId, trip);
   const nd = new Set(trip.nd || []);
@@ -1387,6 +1406,11 @@ function detailStopRows(trip, rt, dayStart, nowUnix, opts) {
       noDropoff: !opts.suppressNoDropoff && nd.has(e[1]) && i > opts.boardingIdx,
       section: "current",
       vehicleAtStop: !!(vehicle && vehicle.status === "STOPPED_AT"),
+      // 現在位置マークの置き場所（下の統一判定で確定する）:
+      // currentBetween=true はこの停留所と次の停留所の間の線の途中
+      // （走行中）、false はこの停留所の丸（停車中、または判定不能）。
+      currentBetween: false,
+      currentState: null, // "stopped" | "running" | "unknown" | null
     };
   });
   {
@@ -1424,15 +1448,137 @@ function detailStopRows(trip, rt, dayStart, nowUnix, opts) {
             (f.source === "actual" || f.source === "rtActual")) row.passed = true;
         row.isCurrent = false;
         row.vehicleAtStop = false;
+        row.currentBetween = false;
+        row.currentState = null;
       });
       if (f.state !== "terminus") {
-        const isActualDep = f.state === "departed" &&
-          (f.source === "actual" || f.source === "rtActual");
-        const curIdx = isActualDep ? Math.min(f.index + 1, lastIdx) : f.index;
-        if (rows[curIdx]) {
-          rows[curIdx].isCurrent = true;
-          rows[curIdx].vehicleAtStop = f.state === "stopped";
-          if (isActualDep && curIdx === f.index) rows[curIdx].passed = true;
+        // 現在位置マークを、バス停停車中なら停留所の丸に、バス停間
+        // 走行中なら停留所間の線の途中に置く（2026-12-24 ユーザー指示）。
+        // 判定は公式データのみ、優先順は次のとおり:
+        // 1. 車両位置の current_status（STOPPED_AT / IN_TRANSIT_TO /
+        //    INCOMING_AT）。ただしこのフィードは4事業者とも
+        //    current_status を出していない（2026-12-24 実測）。
+        // 2. 車両座標と停留所座標（data.json の stopCoords）の距離。
+        //    到着・発車実績は同一時刻で刻印されるため、実績だけでは
+        //    停車中（到着済み・発車前）を判定できない。座標が停留所から
+        //    CURRENT_STOP_RADIUS_M 以内なら停車中、どの停留所からも
+        //    離れていれば停留所間を走行中とする。古い座標は使わない。
+        // 3. 到着・発車実績（発車実績があれば走行中、到着実績のみで
+        //    発車前なら停車中）。デバッグ再現など座標が無い場合の判定。
+        // どれでも判定できなければ推測せず停留所の丸に「現在位置」
+        // だけを出す（unknown）。
+        const eventUnixAt = (i, kind) => {
+          const e = trip.seq[i];
+          const upd = updFor(rt, rawId, e[1], dayStart + e[2]);
+          if (!upd || !upd.hasStu || upd.tripCancelled || upd.stopSkipped) return null;
+          if (kind === "dep") {
+            return upd.depTime !== null && upd.depTime !== undefined ? upd.depTime
+              : upd.depDelay !== null && upd.depDelay !== undefined
+                ? dayStart + e[2] + upd.depDelay : null;
+          }
+          const arrSec = arrivalSecAt(trip, e);
+          return upd.arrTime !== null && upd.arrTime !== undefined ? upd.arrTime
+            : upd.arrDelay !== null && upd.arrDelay !== undefined &&
+                arrSec !== null && arrSec !== undefined
+              ? dayStart + arrSec + upd.arrDelay : null;
+        };
+        const recordedAt = (i, kind) => {
+          const seq = String(trip.seq[i][1]);
+          const rec = kind === "dep" ? obsLike.actuals[seq] : obsLike.arrivals[seq];
+          if (rec !== null && rec !== undefined && rec <= nowUnix) return rec;
+          const ev = eventUnixAt(i, kind);
+          return ev !== null && ev <= nowUnix ? ev : null;
+        };
+        const depActual = recordedAt(f.index, "dep");
+        const arrActual = f.index > 0 ? recordedAt(f.index, "arr") : null;
+        // 車両座標による判定（鮮度切れ・停留所座標なしは null で実績判定へ）
+        const coordVerdict = () => {
+          if (!vehicle || vehicle.latitude === null ||
+              vehicle.latitude === undefined ||
+              vehicle.longitude === null || vehicle.longitude === undefined ||
+              vehicle.positionTimestamp === null ||
+              vehicle.positionTimestamp === undefined ||
+              !opts.stopCoords) return null;
+          const age = nowUnix - vehicle.positionTimestamp;
+          if (age < -60 || age > CURRENT_POSITION_MAX_AGE_SEC) return null;
+          const distAt = (i) => {
+            if (i < 0 || i > lastIdx) return null;
+            const c = opts.stopCoords[trip.seq[i][0]];
+            if (!c) return null;
+            return haversineMeters(vehicle.latitude, vehicle.longitude,
+              c[0] / 100000, c[1] / 100000);
+          };
+          const dPrev = distAt(f.index - 1);
+          const dCur = distAt(f.index);
+          const dNext = distAt(f.index + 1);
+          if (dCur === null) return null;
+          // 発車実績がある停留所より手前で停車中にはならない
+          // （古い座標が手前停留所付近に残っている場合の誤判定防止）
+          const cands = [[f.index - 1, dPrev], [f.index, dCur],
+            [f.index + 1, dNext]].filter(([i, d]) =>
+              d !== null && !(depActual !== null && i < f.index));
+          const nearest = cands.reduce((a, b) => (b[1] < a[1] ? b : a));
+          if (nearest[1] <= CURRENT_STOP_RADIUS_M) {
+            return { mode: "stopped", anchor: nearest[0] };
+          }
+          if (depActual !== null) {
+            return f.index < lastIdx
+              ? { mode: "running", anchor: f.index }
+              : { mode: "unknown", anchor: lastIdx };
+          }
+          if (f.index === 0) {
+            // 始発前（回送で接近中など）は走行区間を推測しない。
+            // 次停留所の方が近ければ既に始発を出たものとして扱う。
+            return dNext !== null && dNext < dCur
+              ? { mode: "running", anchor: 0 }
+              : { mode: "unknown", anchor: 0 };
+          }
+          if (f.index >= lastIdx) return { mode: "unknown", anchor: lastIdx };
+          // どの停留所からも離れている: 手前区間か先区間かは
+          // 前後の停留所までの距離の小さい方で分ける
+          const ahead = dNext === null || dPrev === null || dNext < dPrev;
+          return { mode: "running", anchor: ahead ? f.index : f.index - 1 };
+        };
+        let mode = "unknown";
+        let anchor = f.index;
+        const liveStatus = f.source === "vehicle" ? f.status : null;
+        const coord = coordVerdict();
+        if (liveStatus === "STOPPED_AT") {
+          mode = "stopped";
+        } else if (liveStatus === "INCOMING_AT" && f.index > 0 &&
+            depActual === null && arrActual === null) {
+          // 次停留所へ接近中: 手前停留所と当停留所の間を走行中
+          mode = "running";
+          anchor = f.index - 1;
+        } else if (liveStatus === "IN_TRANSIT_TO" &&
+            depActual === null && arrActual === null) {
+          mode = "running";
+        } else if (coord) {
+          mode = coord.mode;
+          anchor = coord.anchor;
+        } else if (depActual !== null ||
+            f.source === "actual" || f.source === "rtActual") {
+          mode = "running";
+        } else if (arrActual !== null || f.state === "stopped") {
+          mode = "stopped";
+        } else if (liveStatus === "INCOMING_AT" && f.index > 0) {
+          mode = "running";
+          anchor = f.index - 1;
+        } else if (liveStatus === "IN_TRANSIT_TO") {
+          mode = "running";
+        }
+        // 終点の先の線は無いので、終点アンカーの走行中は丸表示に戻す
+        if (mode === "running" && anchor >= lastIdx) {
+          mode = "unknown";
+          anchor = lastIdx;
+        }
+        if (rows[anchor]) {
+          rows[anchor].isCurrent = true;
+          rows[anchor].vehicleAtStop = mode === "stopped";
+          rows[anchor].currentBetween = mode === "running";
+          rows[anchor].currentState = mode;
+          if (mode === "running") rows[anchor].passed = true;
+          else rows[anchor].passed = false;
         }
       }
     }
@@ -1477,6 +1623,8 @@ function buildDetail(data, dep, rtByOp, dayStart, nowUnix, opts) {
       noDropoff: i > bi && (s.mark === "no_dropoff" || s.b === "pickup"),
       section: "current",
       vehicleAtStop: false,
+      currentBetween: false,
+      currentState: null,
       passStop: !!s.pass,
     }));
     base.hasFares = base.stops.some((s) => s.fare !== null && s.fare !== undefined);
@@ -1511,6 +1659,7 @@ function buildDetail(data, dep, rtByOp, dayStart, nowUnix, opts) {
     dep, inheritedDelayMin, suppressInheritedBeyondOrigin: suppressBeyondOrigin,
     serverTrip: serverTrips ? serverTrips[trip.id] || null : null,
     obsTrip: obsTrips ? obsTrips[trip.id] || null : null,
+    stopCoords: data.stopCoords || null,
   });
   if (connectPrev) {
     const prevRows = detailStopRows(prevTrip, rt, dayStart, nowUnix, {
@@ -1518,6 +1667,7 @@ function buildDetail(data, dep, rtByOp, dayStart, nowUnix, opts) {
       dep: null, inheritedDelayMin: null, suppressInheritedBeyondOrigin: false,
       serverTrip: serverTrips ? serverTrips[prevTrip.id] || null : null,
       obsTrip: obsTrips ? obsTrips[prevTrip.id] || null : null,
+      stopCoords: data.stopCoords || null,
     });
     const vehOnCurrent = vehicleFor(rt, rawTripId(trip), trip);
     const prevLast = prevRows[prevRows.length - 1];
@@ -5545,17 +5695,21 @@ if (typeof document !== "undefined") {
       html += `<div class="detail-note">連続運行のため、前の周回の停留所から続けて表示しています（境目の熊本駅前は、前の周回の到着とこの便の発車を1行にまとめています）。</div>`;
     }
     let prevLabelShown = false;
-    for (const row of det.stops) {
+    for (let ri = 0; ri < det.stops.length; ri++) {
+      const row = det.stops[ri];
       if (row.section === "prev" && !prevLabelShown) {
         html += `<div class="section-label">前の周回</div>`;
         prevLabelShown = true;
       }
-      const dotCls = row.isBoarding ? "dot boarding" : row.isCurrent ? "dot current" : "dot";
+      // 走行中（currentBetween）は停留所の丸ではなく、次の停留所との
+      // 間の線の途中にマークとバッジを置く（下の挿入行）。
+      const dotCls = row.isBoarding ? "dot boarding"
+        : row.isCurrent && !row.currentBetween ? "dot current" : "dot";
       const badges = [];
       if (row.isBoarding) badges.push(`<span class="d-badge accent">乗車</span>`);
       if (row.isTerminus) badges.push(`<span class="d-badge">終点</span>`);
       if (row.noDropoff) badges.push(`<span class="d-badge nodrop">降車不可</span>`);
-      if (row.isCurrent) badges.push(`<span class="d-badge accent">${row.vehicleAtStop ? "現在位置・停車中" : "現在位置"}</span>`);
+      if (row.isCurrent && !row.currentBetween) badges.push(`<span class="d-badge accent">${row.vehicleAtStop ? "現在位置・停車中" : "現在位置"}</span>`);
       if (row.skipped && !row.passStop) badges.push(`<span class="d-badge skip">通過</span>`);
       let times = "";
       if (row.arrivalSchedSec !== undefined && row.arrivalSchedSec !== null) {
@@ -5573,6 +5727,10 @@ if (typeof document !== "undefined") {
         `</div>`;
       html += `<div class="dstop${row.passed && !row.isBoarding ? " passed" : ""}"><div class="rail"><span class="${dotCls}"></span><span class="rail-line"></span></div>` +
         `<div class="dstop-body"><div class="dstop-name${row.isBoarding || row.isTerminus ? " strong" : ""}">${escapeHtml(row.name)}${badges.join("")}</div>${times}</div></div>`;
+      if (row.currentBetween && ri < det.stops.length - 1) {
+        html += `<div class="dstop current-between"><div class="rail"><span class="rail-line"></span><span class="dot current between"></span><span class="rail-line"></span></div>` +
+          `<div class="dstop-body"><span class="d-badge accent">現在位置・走行中</span></div></div>`;
+      }
     }
     panel.innerHTML = html;
     bindDetailClose();
