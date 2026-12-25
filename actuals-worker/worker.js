@@ -2562,7 +2562,16 @@ function processRankingEvents(e, meta, mt, events, vehSeq, nowUnix,
     // 終点の現在の実績が取れている場合は毎回再判定し、
     // フィードが終点実績を実際の到着時刻へ修正したら無効化を
     // 取り消して回復する（粘着ラベル回復と同方針）。実績が
-    // フィードから落ちて再判定できない場合は粘着性を維持する
+    // フィードから落ちて再判定できない場合は粘着性を維持する。
+    // ただし終点到着時刻が未来へ修正されて実績自体が撤回された
+    // 場合と、車両がまだ終点手前にいる場合は、無効化すべき終点
+    // 実績が存在しないため無効化も取り消す（2026-12-25 修正。
+    // 到着予測時刻が過ぎて早刻印になり位置判定 away で無効化
+    // された後、フィードが到着予測を未来へ修正して運行中に
+    // 戻っても、終点実績無効化バッジだけが粘着していた事例への
+    // 対応。異常区間が終点直前まで及んで根拠が残る場合は、
+    // 終点実績が現れた時点で無効化できるよう保持し、表示側で
+    // 運行中・実績なしの間はバッジを出さない）
     {
       const termRep = repTimeBySeq.get(terminusSeq);
       const prevRep = repTimeBySeq.get(terminusSeq - 1);
@@ -2601,7 +2610,17 @@ function processRankingEvents(e, meta, mt, events, vehSeq, nowUnix,
             finalSegmentDistM(meta, mt, terminusSeq), verdict);
         }
       }
-      if (incident) {
+      const termWithdrawn = !!(revisedKeys &&
+        revisedKeys.has(`${terminusSeq}:arr`));
+      const termNotYet = !termRep &&
+        ((Number.isFinite(vehSeq) && vehSeq < terminusSeq) ||
+          // ブロブの各停実績から作り直す修復経路では、ブロブに
+          // 終点実績が無ければ撤回済み・未到着として扱う
+          !!(opts && opts.blobActuals));
+      if ((termWithdrawn || termNotYet) &&
+          !anomalyInvalidatesTerminus(e.ans, terminusSeq, null)) {
+        e.tb = false;
+      } else if (incident) {
         e.tb = !!e.tb || suspect;
       } else if (termRep && (prevRep || verdict !== "unknown")) {
         e.tb = anomalyInvalidatesTerminus(e.ans, terminusSeq,
@@ -3179,7 +3198,7 @@ function repairRankingRollbacks(state, meta, blob, nowUnix) {
       if (processRankingEvents(e, meta, mt, events,
           bt.vehSeq ?? null, nowUnix, null,
           { id, label: e.veh || bt.vehLabel || null,
-            posCtx: makePosContext(blob) })) {
+            posCtx: makePosContext(blob), blobActuals: true })) {
         e.termObs = true;
       }
       // 終了判定は修復で戻さない（消失推定で終了した便はみなし
@@ -3458,6 +3477,13 @@ function repairRankingAnomalyWindow(state, meta, blob, nowUnix) {
         (termVerdict === "away" && e.tbHow !== "away"))) ||
       (!!e.tb && !!termRep && (!!prevRep || termVerdict === "near") &&
         !tbJustified &&
+        !(incidentExcluded && incidentExcluded.has(terminusSeq))) ||
+      // 終点実績がブロブに無い（未来へ修正されて撤回された／
+      // まだ到着していない）のに無効化だけ残っている分も直す
+      // （2026-12-25 修正。運行中なのに終点実績無効化バッジが
+      // 付く事例。異常区間が終点直前まで及んで根拠が残る場合は
+      // tbJustified 側で保持する）
+      (!!e.tb && !termRep && !tbJustified &&
         !(incidentExcluded && incidentExcluded.has(terminusSeq)));
     // av=6 より前の蓄積分で異常区間がある便は、刻印時刻までの
     // 無効化を当日ブロブから再判定して最大値・最大増加を作り直す
@@ -3503,7 +3529,8 @@ function repairRankingAnomalyWindow(state, meta, blob, nowUnix) {
     }
     if (processRankingEvents(e, meta, mt, events, bt.vehSeq ?? null,
         nowUnix, null,
-        { id, label: e.veh || bt.vehLabel || null, posCtx })) {
+        { id, label: e.veh || bt.vehLabel || null, posCtx,
+          blobActuals: true })) {
       e.termObs = true;
     }
     // 終了判定は修復で戻さない（消失推定で終了した便はみなし
@@ -3659,7 +3686,7 @@ function repairRankingEarlyPseudo(state, meta, blob, nowUnix) {
     const before = JSON.stringify(e.ep || null);
     const wasFin = e.fin;
     if (processRankingEvents(e, meta, mt, events, bt.vehSeq ?? null,
-        nowUnix, null, { id, posCtx })) {
+        nowUnix, null, { id, posCtx, blobActuals: true })) {
       e.termObs = true;
     }
     // 終了判定は修復で戻さない（消失推定で終了した便はみなし
@@ -4314,7 +4341,12 @@ function rankingDayToApi(state, live, catSig = null, shiftCtx = null) {
         : (e.an ? { from: e.an.f, to: e.an.t, count: e.an.n,
             time: e.an.tm, endTime: e.an.tm, spanSec: e.an.sp,
             source: null, invalidUntil: null, lastCounted: false } : null),
-      terminusInvalid: !!e.tb,
+      // 運行中（終点未到着）の間は終点実績無効化を出さない
+      // （2026-12-25 修正。早刻印が未来へ修正されて撤回された
+      // 後もバッジだけ粘着していた事例。蓄積側でも取り消すが、
+      // 異常区間が終点直前まで及んで根拠を保持している便でも
+      // 実績が現れるまでは表示しない）
+      terminusInvalid: !!e.tb && !(isLive && !e.fin && !e.canc),
       // 1便ずれ修正（元データの便紐付け誤りを次便へ付け替えた便）
       shiftCorrected: !!shiftCorr,
       shiftFromOriginTime: shiftCorr ? shiftCorr.fromOriginTime : null,
@@ -4746,6 +4778,14 @@ function rankingDetailCore(meta, mt, blobTrip, entry, finalized, dayStart,
   }
   const incCount = incSegments.length;
   markDetailIncStops(stops, incSegments, incMin);
+  // 終点実績が無い（未到着・未来へ修正されて撤回済み）間は
+  // 無効化バッジを出さない（2026-12-25 修正。運行中なのに
+  // 終点実績無効化・除外が付く事例。最大値・最大増加の再計算は
+  // 上で済んでいるため、ここで表示用フラグだけ落とす。確定
+  // アーカイブにも実績なしの無効化フラグは残さない）
+  if (terminusStop.actual === null && !terminusStop.pseudo) {
+    terminusStop.invalid = false;
+  }
   return {
     stops, maxSeq, maxDelayMin,
     incMin, incCount, incSegments,

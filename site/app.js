@@ -4073,9 +4073,12 @@ if (typeof document !== "undefined") {
       explain.push(
         `実績異常区間 ${notes.join("、")} の停留所にチップ表示。` +
         `除外した実績は計算対象外です。` +
-        ((e.terminusInvalid || stops.some((st) => st.invalid))
+        (((e.terminusInvalid && !e.running) ||
+            stops.some((st) => st.invalid &&
+              Number.isFinite(st.actual)))
           ? "終点到着実績も無効化しています。" : ""));
-    } else if (stops.some((st) => st.invalid)) {
+    } else if (stops.some((st) => st.invalid &&
+        Number.isFinite(st.actual))) {
       explain.push("終点到着実績は、刻印時刻の車両位置が終点バス停近くになく、終点到着後の到着前・回送後の測定とみられるため無効化しています（位置記録で判定できない場合は、ひとつ前からの所要が定刻に対して極端に長い場合のみ無効化します）。最大遅れ・最大増加はひとつ前までの実績で計算しています。");
     }
     const rows = stops.map((st, i) => {
@@ -4116,7 +4119,7 @@ if (typeof document !== "undefined") {
         chips.push(chip("rank-detail-chip-rt", "異常区間末・集計対象",
           "実績異常区間の最後の停留所（正常に戻った実績として最大遅れ／最大増加の計算対象）"));
       }
-      if (st.invalid) {
+      if (st.invalid && Number.isFinite(st.actual)) {
         chips.push(chip("rank-detail-chip-rt", "終点実績無効化・除外",
           "終点到着実績は無効化（最大遅れ／最大増加の計算対象外）"));
       }
@@ -4254,7 +4257,7 @@ if (typeof document !== "undefined") {
           ? `${a.from || ""}〜${a.to || ""}の${a.count}停留所は${how}（${when}）ため、最後の${a.to || ""}だけ正常な実績として数え、それより前を除いて計算（前後の実績は通常どおり）`
           : `${a.from || ""}〜${a.to || ""}の${a.count}停留所は${how}（${when}）ため、その区間だけ除いて計算（前後の実績は通常どおり）`;
       }).join("。");
-      const termNote = e.terminusInvalid
+      const termNote = e.terminusInvalid && !e.running
         ? "。終点到着実績も除外（異常区間の影響、または刻印時刻の車両位置が終点バス停近くになく到着前・回送後の測定とみられるため。位置記録で判定できない場合はひとつ前からの所要が極端に長い場合のみ）"
         : "";
       anomalyHtml =
@@ -4264,7 +4267,7 @@ if (typeof document !== "undefined") {
         (open
           ? `<div class="rank-sub"><span>${escapeHtml(details + termNote)}</span></div>`
           : "");
-    } else if (e.terminusInvalid) {
+    } else if (e.terminusInvalid && !e.running) {
       anomalyHtml =
         `<div class="rank-sub">終点到着実績を除外（刻印時刻の車両位置が終点バス停近くになく、到着前・回送後の測定とみられるため。位置記録で判定できない場合はひとつ前からの所要が極端に長い場合のみ）</div>`;
     }
