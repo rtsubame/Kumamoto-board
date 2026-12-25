@@ -186,9 +186,11 @@ const ACTUALS_CACHE_KEY_URL = "https://rt-cache.local/api/actuals";
 // viaPoints が空のまま長期キャッシュされた確定日区間応答の破棄
 // （2026-12-20）、実績異常区間ラベルの回復・由来表示の修正
 // （2026-12-23）、みなし終点到着への同区間観測所要時間の下限
-// 追加と距離補正廃止（2026-12-24）を確定日の長期キャッシュに残った旧応答へ
+// 追加と距離補正廃止（2026-12-24）、通常日の異常区間は区間末を
+// 数える従来仕様への復帰と確定済み当日分の読み出し時修復
+// （2026-12-26）を確定日の長期キャッシュに残った旧応答へ
 // 阻まれないよう、キャッシュキーを更新
-const RANKING_CACHE_KEY_URL = "https://rt-cache.local/api/ranking-v18";
+const RANKING_CACHE_KEY_URL = "https://rt-cache.local/api/ranking-v19";
 const ACTUALS_CACHE_TTL_SECONDS = 90;
 
 // GET /api/actuals: 実績蓄積 Durable Object（actuals-worker/）の

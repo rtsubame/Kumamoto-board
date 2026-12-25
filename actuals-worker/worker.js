@@ -6290,9 +6290,13 @@ export class ActualsStore {
   archiveRankingDetails(state, archived, meta, blob, nowUnix) {
     const dateStr = state.serviceDate;
     const existing = this.getJson(this.detailNamesKey(dateStr), null);
-    // epv はみなし早着フラグ（ビット32）入りの版。旧版の詳細は
-    // 同じブロブ分でも書き直してフラグを付ける
-    if (existing && existing.epv === 1 &&
+    // epv はみなし早着フラグ（ビット32）入りの版、av は異常区間
+    // 除外ルールの版。旧版の詳細は同じブロブ分でも書き直す
+    // （運行終了確認時のアーカイブ後にルール修正をデプロイし、
+    // 運行日切替時の再アーカイブで詳細だけ旧計算のまま残るのを
+    // 防ぐ。2026-12-26 修正）
+    const targetAv = rankingIncidentFor(dateStr) ? 7 : 8;
+    if (existing && existing.epv === 1 && existing.av === targetAv &&
         Number.isFinite(existing.blobGeneratedAt) &&
         existing.blobGeneratedAt >= (blob.generatedAt || 0)) {
       return 0;
@@ -6315,7 +6319,7 @@ export class ActualsStore {
     const write = () => {
       this.putJson(this.detailNamesKey(dateStr), {
         names: meta.names, blobGeneratedAt: blob.generatedAt || 0,
-        archivedAt: nowUnix, count: rows.length, epv: 1,
+        archivedAt: nowUnix, count: rows.length, epv: 1, av: targetAv,
       });
       for (const [key, record] of rows) this.putJson(key, record);
     };
@@ -6521,23 +6525,60 @@ export class ActualsStore {
     }
     return result;
   }
+  // 運行終了確認で確定アーカイブ済みの当日分が、旧ルール版
+  // （av）のまま残っている場合に読み出し時に一度だけ修復して
+  // 再アーカイブする。確定は運行日切替（04:00）ではなく運行
+  // 終了確認時点で走り、その後は観測停止で重いティックの修復が
+  // 翌運行日04:25まで走らないため、アーカイブ後にルール修正を
+  // デプロイしても当日分の表示が旧計算のままになっていた
+  // （2026-12-25 辻久保17:34発の事例。2026-12-26 修正）。
+  // 判定は詳細名前辞書1行の av で行い、現行版なら追加の行読みは
+  // その1行だけ。修復は当日ブロブが残っている間だけ可能で、
+  // 過去日の確定分には触れない。
+  repairStaleFinalizedRanking(nowUnix) {
+    const sd = serviceDateOf(nowUnix);
+    const targetAv = rankingIncidentFor(sd) ? 7 : 8;
+    const namesRow = this.getJson(this.detailNamesKey(sd), null);
+    if (namesRow && namesRow.av === targetAv) return false;
+    // 観測中（確定アーカイブ前）は重いティックの修復に任せる。
+    // 詳細アーカイブが既にある場合だけ、停止状態でなくても直す
+    if (!namesRow && this.loadState().mode !== "stopped") return false;
+    const work = this.getJsonChunked("ranking", null);
+    if (!work || work.serviceDate !== sd || !work.finalized) return false;
+    const staleEntries = Object.values(work.entries || {}).some((e) =>
+      e && (e.av ?? 0) < targetAv &&
+      ((e.ans && e.ans.length) || e.an));
+    if (!staleEntries && !namesRow) return false;
+    const blob = this.getJson("blob", null);
+    const meta = this.loadStoredRankingMeta(sd);
+    if (!blob || blob.serviceDate !== sd || !blob.trips || !meta) {
+      return false;
+    }
+    this.archiveRanking(work, nowUnix, sd, blob);
+    work.finalized = true;
+    work.finalizedAt = nowUnix;
+    this.putJsonChunked("ranking", work, { serviceDate: sd });
+    return true;
+  }
   rankingDetailInner(dateStr, id, nowUnix) {
     const sd = serviceDateOf(nowUnix);
     if (!/^\d{4}-\d{2}-\d{2}$/.test(dateStr || "") ||
         !rankingDateRetained(dateStr, sd) || !id) {
       return { detail: null, error: "date out of range", status: 400 };
     }
-    // 確定アーカイブ済みの詳細があればそれを使う。当日分で
-    // みなし早着フラグ導入前（epv 無し）の詳細は、ブロブが残って
-    // いる間に生成し直してフラグを付ける（生成できなければ旧詳細）
+    // 過去日の確定アーカイブ済み詳細はそのまま使う。当日分は
+    // 運行終了確認時点で確定アーカイブ済みでも、ブロブが残って
+    // いる間は現在の判定で生成し直す（アーカイブ後にルール修正を
+    // デプロイした場合に、詳細だけ旧計算のまま残るのを防ぐ。
+    // 生成できなければアーカイブ詳細へフォールバックする。
+    // 2026-12-26 修正）
     const record = this.getJson(this.detailKey(dateStr, id), null);
     let recordDetail = null;
     if (record) {
       const namesRow = this.getJson(this.detailNamesKey(dateStr), null);
       recordDetail = rankingDetailRecordToApi(dateStr, id, record,
         namesRow ? namesRow.names : null);
-      if (recordDetail && (dateStr !== sd ||
-          (namesRow && namesRow.epv === 1))) {
+      if (recordDetail && dateStr !== sd) {
         return { detail: recordDetail, status: 200 };
       }
     }
@@ -7174,6 +7215,7 @@ export class ActualsStore {
       const nowUnix = Math.floor(Date.now() / 1000);
       const sd = serviceDateOf(nowUnix);
       this.purgeAndMigrateRanking(nowUnix, sd);
+      this.repairStaleFinalizedRanking(nowUnix);
       const result = this.rankingDetail(
         url.searchParams.get("date"), url.searchParams.get("id"), nowUnix,
         await this.catSigForRead());
@@ -7190,6 +7232,7 @@ export class ActualsStore {
       const nowUnix = Math.floor(Date.now() / 1000);
       const sd = serviceDateOf(nowUnix);
       this.purgeAndMigrateRanking(nowUnix, sd);
+      this.repairStaleFinalizedRanking(nowUnix);
       // 区間APIは経路表記の重み付けに vp 入りメタが要る。保持分に
       // vp が無ければ（デプロイ直後・観測停止中）先に再取得する
       if (url.pathname === "/ranking/section") {
@@ -7216,6 +7259,7 @@ export class ActualsStore {
       const nowUnix = Math.floor(Date.now() / 1000);
       const sd = serviceDateOf(nowUnix);
       this.purgeAndMigrateRanking(nowUnix, sd);
+      this.repairStaleFinalizedRanking(nowUnix);
       const work = this.getJsonChunked("ranking", null);
       const dateParam = url.searchParams.get("date");
       if (dateParam !== null) {
