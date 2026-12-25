@@ -513,10 +513,17 @@ function recordVehiclePositions(blob, op, feed, nowUnix, windowLo, windowHi) {
 //                         終点無効化（tb）便・鮮度切れフィード由来は
 //                         対象外。lo はこの機能の追加前は保存されて
 //                         いないため、過去日への遡及はできない
-//   av                    異常区間除外ルールの版（6=一斉刻印の
-//                         時刻までの実績を無効化し、それより後だけ
-//                         数える。2026-12-23 ユーザー訂正、
-//                         2=区間のみ除外＋
+//   av                    異常区間除外ルールの版（8=通常日は
+//                         異常区間だけを除外し、区間の最後の停留所は
+//                         正常に戻った実績として数える。終点周りを
+//                         除く。2026-12-26 ユーザー訂正で通常日を
+//                         従来仕様へ戻した。7=2026-12-23 の
+//                         バスロケサーバー不調への特別処理
+//                         （09:10までの一時無効化＋同日の一括刻印
+//                         区間は区間末も除外）、6=一斉刻印の時刻
+//                         までの実績を無効化する旧通常日仕様
+//                         （2026-12-23〜25 蓄積分。当日分は av=8
+//                         へ再判定して修復する）、2=区間のみ除外＋
 //                         終点無効化、3=区間の最後の停留所は正常に
 //                         戻った実績として数える。終点周りを除く、
 //                         4=時間窓＋座標裏取り検知、5=一括刻印の
@@ -625,7 +632,7 @@ function emptyRankingEntry(op) {
     lp: null, fs: null,
     run: false, p: null, vs: null, ans: [], tb: false, tbHow: null,
     rb: [],
-    av: 5, mv: 2 };
+    av: 8, mv: 2 };
 }
 
 // ---------- 最大増加区間（同点区間を全て保持） ----------
@@ -1108,7 +1115,7 @@ function segmentTravelKey(fromName, toName) {
 // その日の同区間観測所要時間の最小値を、当日メタ＋各停実績
 // ブロブから集計する（キー: segmentTravelKey、値: 最小所要秒）。
 // 代表実績は最大遅れと同基準（原則発車、降車専用・終点は到着）。
-// 異常区間・一斉刻印時刻まで・巻き戻り・みなし早着・無効化した
+// 異常区間（区間末は通常日は集計対象）・巻き戻り・みなし早着・無効化した
 // 終点の実績は観測値として使わない。所要時間が定刻所要より
 // 1時間以上長い観測は刻印汚染の疑いとして除く（最小値を取る
 // ため、短い側の汚染は下限を弱めるだけで過大評価にはならない）。
@@ -1283,13 +1290,16 @@ function applyRankingEvent(e, seq, kind, delaySec, schedSec, stopName) {
 // の通過時刻が始発にも刻印される便が多く、例: ひのくに号 熊本駅前
 // 07:19発で熊本駅前・桜町バスターミナルとも07:30:55。証拠の組
 // 自体が物理的にあり得ない形に限るため、定刻スパン条件は付けない。
-// 刻印時刻までの無効化により始発・次停留所とも除外される）。
-// 除外範囲は applyAnomalyInvalidation で異常区間開始以降の
-// 一斉刻印の時刻までの実績へ広げる（区間より前へは広げない。
-// 2026-12-23 ユーザー訂正・2026-12-26 修正。区間の最後の停留所を
-// 正常に戻った実績として数える2026-12-16の扱いは廃止し、刻印時刻
-// より後の実績だけを数える）。終点周り（区間が終点の直前停留所
-// または終点まで及ぶ場合）の終点到着実績の無効化も維持する。
+// 通常日は始発だけを除外し、次停留所は区間の最後として数える）。
+// 除外範囲は通常日は異常区間そのものだけとし、区間の最後の
+// 停留所は正常に戻った実績として数える（2026-12-16 の扱い。
+// 2026-12-23 に通常日へ広げた「一斉刻印の時刻までの実績を
+// 無効化する」扱いは、同日のバスロケサーバー不調への特別処理
+// として 2026-12-23 分だけに限り、2026-12-26 ユーザー訂正で
+// 通常日は従来仕様へ戻した。同日は一時無効化の仕組み
+// （incidentExcludedSeqs）で一括刻印区間の区間末も含めて除外する）。
+// 終点周り（区間が終点の直前停留所または終点まで及ぶ場合）は
+// 区間の最後まで除外し、終点到着実績の無効化も維持する。
 // 最大増加区間は異常区間を
 // またぐ区間は判定しない（隣接 seq の代表遅れ差で作るため、除外された
 // 停留所を挟む区間は自動的に作られない）。始発発車時点の増加は、
@@ -1397,23 +1407,15 @@ function detectRankingAnomalies(reps, originSeq = null) {
   return hits;
 }
 
-// 一斉刻印時刻までの無効化（2026-12-23 ユーザー訂正）。
-// 異常区間が検知された便は、区間の最後の停留所を正常に戻った
-// 実績として数える条件付けはせず、一斉刻印の時刻（区間実績の
-// 最後の時刻 te）までの実績を全て異常として無効化し、それより
-// 後の実績だけを数える。2026-12-23 朝は元データの異常が9時過ぎ
-// まで続き、やまびこ号 熊本駅前07:49発では熊本駅前・桜町
-// バスターミナル・通町筋が09:04:10に一斉刻印され、区間末の
-// 通町筋58分遅れが最大遅れとして残り、後続の味噌天神08:23〜
-// 阿蘇くまもと空港09:01の実績が巻き戻り除外になっていた。
-// 刻印時刻までの実績を無効化すれば、後続の正しい実績
-// （大津駅09:20以降）が巻き戻り判定の基準に刻印時刻を引きず
-// られず、最大遅れは笹倉21分になる。検知自体は従来どおり
-// 一括刻印の証拠（または座標裏取り）がある場合に限る。
-// ranges は区間ごとに無効化範囲へ拡張する（inv=刻印時刻）。
-// reps は代表実績 [{seq, time}]。区間開始以降で刻印時刻以前の
-// 実績がある seq まで ts を広げる（区間より前へは広げない。
-// 時刻で判定する箇所は inAnomalyExclusion の time 引数でも拾う）。
+// 異常区間の実績時刻の上限（区間実績の最後の時刻 te の最大）。
+// 2026-12-23 の一斉刻印（バスロケサーバー不調）では、区間末の
+// 通町筋58分遅れが最大遅れとして残り、後続の正しい実績が
+// 巻き戻り除外になっていたため、同日分だけ一時無効化の仕組み
+// （incidentExcludedSeqs）で区間末まで除外する特別処理にした。
+// 通常日は異常区間そのものだけを除外し、区間の最後の停留所は
+// 正常に戻った実績として数える（2026-12-26 ユーザー訂正で
+// 従来仕様へ戻した。2026-12-23〜25 蓄積分の inv 付き区間は
+// anomalyStampExcludes で旧計算のまま読む）。
 function anomalyStampUntil(ranges) {
   if (!ranges || !ranges.length) return null;
   // 元データ異常の一時無効化（src="incident"）は停留所単位で
@@ -1429,77 +1431,25 @@ function anomalyInvalidUntil(ranges) {
     .filter((t) => Number.isFinite(t));
   return times.length ? Math.max(...times) : null;
 }
-// 刻印時刻までの無効化に該当するか。無効化は異常区間の開始
-// 停留所以降に限る（2026-12-26 修正）。区間より前の実績は、
-// 刻印時刻より前にあるというだけでは異常とは言えず、通常どおり
-// 数える（事例: 2026-12-25 熊本電鉄バス北ルート 辻久保17:34発は
-// 鹿水〜原口の圧縮実績が核なのに、始発辻久保17:34:43・栄温泉団地
-// 17:39:17・ひのくにふれあいセンター入口17:40:14という連続した
-// 正常な実績まで「刻印時刻以前」として除外されていた）。
-// 区間開始以降で刻印時刻以前の実績（区間末と、刻印に巻き込まれた
-// 後続停留所）は従来どおり全て無効化する。
+// 旧仕様（av=6、2026-12-23〜25 蓄積分）の「一斉刻印の時刻までの
+// 実績を無効化する」区間（inv あり）に該当するか。通常日は
+// 2026-12-26 ユーザー訂正で従来仕様へ戻し、異常区間そのもの
+// だけを除外して区間の最後の停留所を数えるため、新規区間には
+// inv を付けない。inv 付き区間は、修復前の当日蓄積分と確定済み
+// 過去日（変更前計算のまま）を読むためだけに残す。無効化は
+// 異常区間の開始停留所以降に限る（区間より前の実績は刻印時刻
+// より前にあるというだけでは異常とは言えない。2026-12-26 修正）。
 function anomalyStampExcludes(seq, time, ranges) {
   if (!Number.isFinite(seq) || !Number.isFinite(time) ||
       !ranges || !ranges.length) return false;
   return ranges.some((r) => r.src !== "incident" &&
-    seq >= r.fs && time <= (r.inv ?? r.te ?? r.tm));
+    Number.isFinite(r.inv) && seq >= r.fs && time <= r.inv);
 }
-function applyAnomalyInvalidation(ranges, reps, nameOfSeq = null,
-    repSchedOf = null) {
-  if (!ranges || !ranges.length) return ranges || [];
-  const out = [];
-  for (const range of ranges) {
-    if (range.src === "incident") { out.push(range); continue; }
-    const invUntil = range.te ?? range.tm;
-    if (!Number.isFinite(invUntil)) { out.push(range); continue; }
-    let ts = range.ts;
-    for (const rep of reps || []) {
-      if (!Number.isFinite(rep.time) || rep.time > invUntil) continue;
-      // 区間より前の停留所へは広げない。区間開始以降で刻印時刻
-      // 以前の実績がある seq までだけ ts を広げる
-      if (rep.seq >= range.fs) ts = Math.max(ts, rep.seq);
-    }
-    const spFrom = repSchedOf ? repSchedOf(range.fs) : null;
-    const spTo = repSchedOf ? repSchedOf(ts) : null;
-    out.push({
-      ...range,
-      ts,
-      t: nameOfSeq ? nameOfSeq(ts) : range.t,
-      n: ts - range.fs + 1,
-      te: invUntil,
-      sp: (spFrom !== null && spTo !== null)
-        ? spTo - spFrom : (range.sp || 0),
-      inv: invUntil,
-    });
-  }
-  out.sort((a, b) => a.fs - b.fs || a.ts - b.ts);
-  const merged = [];
-  for (const range of out) {
-    const prev = merged[merged.length - 1];
-    if (prev && prev.src !== "incident" && range.src !== "incident" &&
-        range.fs <= prev.ts) {
-      if (range.ts > prev.ts) {
-        prev.ts = range.ts;
-        prev.t = range.t;
-        prev.n = prev.ts - prev.fs + 1;
-        const spFrom = repSchedOf ? repSchedOf(prev.fs) : null;
-        const spTo = repSchedOf ? repSchedOf(prev.ts) : null;
-        if (spFrom !== null && spTo !== null) prev.sp = spTo - spFrom;
-      }
-      prev.tm = Math.min(prev.tm, range.tm);
-      prev.te = Math.max(prev.te, range.te);
-      prev.inv = Math.max(prev.inv ?? prev.te, range.inv ?? range.te);
-      if (range.src === "stamp") prev.src = "stamp";
-      continue;
-    }
-    merged.push({ ...range });
-  }
-  return merged;
-}
-// 異常区間の除外範囲の終端 seq。刻印時刻までの無効化が適用された
-// 区間（inv あり）は ts まで除外する。inv が無い旧蓄積分・過去日
-// アーカイブは従来どおり、区間の最後の停留所を正常に戻った実績
-// として数えるため除外は ts-1 まで（終点周りは ts まで）。
+// 異常区間の除外範囲の終端 seq。通常日は異常区間そのものだけを
+// 除外し、区間の最後の停留所を正常に戻った実績として数えるため
+// 除外は ts-1 まで（終点周りは ts まで）。旧仕様の刻印時刻まで
+// の無効化が適用された区間（inv あり、av=6 蓄積分）と、
+// 2026-12-23 特別処理の区間（src="incident"）は ts まで除外する。
 // terminusSeq が分からない場合は安全側で ts まで除外する。
 function anomalyExclusionEnd(range, terminusSeq) {
   if (Number.isFinite(range.inv) || range.src === "incident") {
@@ -1519,11 +1469,38 @@ function inAnomalyExclusion(seq, ranges, terminusSeq, time = null) {
     seq >= r.fs && seq <= anomalyExclusionEnd(r, terminusSeq));
 }
 // 区間の最後の停留所を正常な実績として数えるか（バッジ詳細・
-// 説明表示用）。刻印時刻までの無効化が適用された区間と、終点
-// 周りまで及ぶ旧区間では数えない。
+// 説明表示用）。旧仕様の刻印時刻までの無効化区間（inv あり）と
+// 2026-12-23 特別処理の区間、終点周りまで及ぶ区間では数えない。
 function anomalyLastCounted(range, terminusSeq) {
   if (Number.isFinite(range.inv) || range.src === "incident") return false;
   return Number.isFinite(terminusSeq) && range.ts < terminusSeq - 1;
+}
+// 重なる検知区間を1区間にまとめる（蓄積側のマージと揃える。
+// 修復・詳細の再判定結果を記録済み区間と比較・置換するために使う）
+function mergeAnomalyRanges(ranges, nameOfSeq = null, repSchedOf = null) {
+  const sorted = [...(ranges || [])]
+    .sort((a, b) => a.fs - b.fs || a.ts - b.ts);
+  const merged = [];
+  for (const range of sorted) {
+    const prev = merged[merged.length - 1];
+    if (prev && range.fs <= prev.ts) {
+      if (range.ts > prev.ts) {
+        prev.ts = range.ts;
+        prev.t = nameOfSeq ? nameOfSeq(prev.ts) : range.t;
+        prev.n = prev.ts - prev.fs + 1;
+        const spFrom = repSchedOf ? repSchedOf(prev.fs) : null;
+        const spTo = repSchedOf ? repSchedOf(prev.ts) : null;
+        if (spFrom !== null && spTo !== null) prev.sp = spTo - spFrom;
+      }
+      prev.tm = Math.min(prev.tm, range.tm);
+      prev.te = Math.max(prev.te ?? prev.tm, range.te ?? range.tm);
+      if (range.src === "stamp") prev.src = "stamp";
+      else if (!prev.src) prev.src = range.src;
+      continue;
+    }
+    merged.push({ ...range });
+  }
+  return merged;
 }
 // 終点到着実績を無効化するか。異常区間が終点の一つ前（終点の
 // 直前停留所）まで及んだ場合と、終点到着時刻が異常区間の実績
@@ -2313,7 +2290,7 @@ function determineEarlyPseudo(e, meta, mt, events, rollbackSeqs,
     const t = earlyPseudoTime(getTrack(), stopPt, nextPt,
       schedUnix, schedSec, dayStart);
     if (t === null || contradicts(t) ||
-        (invUntil !== null && t <= invUntil)) continue;
+        anomalyStampExcludes(seq, t, e.ans || [])) continue;
     result[String(seq)] = t;
   }
   return result;
@@ -2376,11 +2353,15 @@ function processRankingEvents(e, meta, mt, events, vehSeq, nowUnix,
     delete e.an;
     delete e.ab;
   }
-  // 元データ異常の一時無効化対象日は av=7（2026-12-23 09:10まで。
-  // incidentExcludedSeqs 参照）。それ以外は av=6
+  // 元データ異常の一時無効化対象日は av=7（2026-12-23 の
+  // バスロケサーバー不調への特別処理。09:10までの一時無効化＋
+  // 同日の一括刻印区間は区間末も除外。incidentExcludedSeqs
+  // 参照）。通常日は av=8（異常区間だけを除外し、区間の最後の
+  // 停留所は正常に戻った実績として数える。終点周りを除く。
+  // 2026-12-26 ユーザー訂正で従来仕様へ戻した）
   const incident = rankingIncidentFor(meta && meta.serviceDate);
   const prevAv = e.av;
-  e.av = incident ? 7 : 6;
+  e.av = incident ? 7 : 8;
   // 通過時刻の巻き戻り検出と、予測固定の撤回（未来へ修正された
   // イベント）への追随。巻き戻った停留所の実績と、未来へ修正された
   // 実績で作られた蓄積済みの最大値・最大増加は無効化し、この観測の
@@ -2492,10 +2473,9 @@ function processRankingEvents(e, meta, mt, events, vehSeq, nowUnix,
           hit.fs >= w.fs && hit.ts <= w.ts));
     }
     if (incident) {
-      // 一時無効化対象日は、明らかに正常な実績だけを残して
-      // それ以外を停留所単位で無効化する。av=6 の一斉刻印時刻
-      // までの一律無効化で正常な実績まで落としていた分は、ここで
-      // 再判定して回復する。av=7 で記録済みの無効化範囲は、現在の
+      // 一時無効化対象日（2026-12-23 特別処理）は、明らかに
+      // 正常な実績だけを残してそれ以外を停留所単位で無効化する。
+      // av=7 で記録済みの無効化範囲は、現在の
       // 実績で再判定できない停留所（フィードから落ちた手前停留所）
       // だけ引き継ぐ。現在の実績が取れていて、現在の検知
       // （一括刻印・座標裏取り・一時無効化）で除外されない停留所は
@@ -2587,16 +2567,15 @@ function processRankingEvents(e, meta, mt, events, vehSeq, nowUnix,
       }
     }
     e.ans.sort((a, b) => a.fs - b.fs || (a.tm || 0) - (b.tm || 0));
-    // 異常区間開始以降で一斉刻印の時刻までの実績を異常として
-    // 無効化する（2026-12-23 ユーザー訂正・2026-12-26 修正）。
-    // その実績は巻き戻り判定の基準からも外し、区間より前と
-    // それより後の実績で巻き戻りを
-    // 判定し直す（後続の正しい実績が刻印時刻より早いために
-    // 巻き戻り除外になる形を解消する）。一時無効化対象日は
-    // 上で停留所単位に判定済みのため、時刻での一律無効化はしない
+    // 通常日は異常区間そのものだけを除外し、区間の最後の停留所は
+    // 正常に戻った実績として数える（終点周りを除く。2026-12-26
+    // ユーザー訂正で従来仕様へ戻した。2026-12-23 の一斉刻印は
+    // バスロケサーバー不調による特別な事象で、同日分だけ一時
+    // 無効化の仕組みで区間末まで除外する）。除外された実績は
+    // 巻き戻り判定の基準からも外し、区間末を含む残りの実績で
+    // 巻き戻りを判定し直す。一時無効化対象日は上で停留所単位に
+    // 判定済み
     if (!incident && e.ans.length) {
-      e.ans = applyAnomalyInvalidation(e.ans, reps, nameOfSeq,
-        repSchedOf);
       rollbackSeqs = detectRollbackSeqs(
         rollbackReps.filter((rep) =>
           !inAnomalyExclusion(rep.seq, e.ans, terminusSeq, rep.time)),
@@ -3217,11 +3196,14 @@ function repairRankingRollbacks(state, meta, blob, nowUnix) {
         if (kind === repKind) reps.push({ seq, time: t });
       }
     }
-    // 異常区間開始以降で一斉刻印時刻までの実績は無効化対象で、
-    // 巻き戻り判定の基準にしない（2026-12-23 ユーザー訂正。
-    // 区間より前の実績は基準に使う。2026-12-26 修正）
+    // 異常区間で除外された実績は巻き戻り判定の基準にしない
+    // （通常日は区間の最後の停留所は集計対象なので基準に使う。
+    // 旧仕様 inv 区間・2026-12-23 特別処理の区間は区間末も
+    // 除外されるため基準にしない。inAnomalyExclusion が両方を
+    // 判定する）
     const rollbackSeqs = detectRollbackSeqs(
-      reps.filter((r) => !anomalyStampExcludes(r.seq, r.time, e.ans)),
+      reps.filter((r) =>
+        !inAnomalyExclusion(r.seq, e.ans, terminusSeq, r.time)),
       originSeq);
     if (!rollbackSeqs.size) {
       if (e.rb && e.rb.length) e.rb = [];
@@ -3352,9 +3334,11 @@ function repairRankingAnomalyLast(state, meta, blob, nowUnix) {
   return repaired;
 }
 
-// 一括刻印の証拠必須＋座標裏取り検知（av=5、2026-12-17 修正）と
-// 一斉刻印時刻までの無効化（av=6、2026-12-23 ユーザー訂正）の
-// 蓄積済み当日分への再判定。フィードに残っている便は
+// 一括刻印の証拠必須＋座標裏取り検知（av=5、2026-12-17 修正）と、
+// 通常日は異常区間だけを除外して区間末を数える従来仕様への
+// 復帰（av=8、2026-12-26 ユーザー訂正。av=6 の一斉刻印時刻
+// までの無効化は 2026-12-23 のバスロケサーバー不調への特別
+// 処理として同日分だけに限る）の、蓄積済み当日分への再判定。フィードに残っている便は
 // processRankingEvents の再評価で再判定されるが、既にフィードから
 // 消えた便は通らないため、各停実績ブロブと座標記録から再判定する。
 // - 新たな異常区間が見つかった便は、ブロブの実績で作り直す
@@ -3408,7 +3392,7 @@ function repairRankingAnomalyWindow(state, meta, blob, nowUnix) {
     }
     const incidentRepair = !!incident && !(e.av >= 7);
     if (reps.length < 2 && !incidentRepair) {
-      if (!e.ans || !e.ans.length) e.av = incident ? 7 : 6;
+      if (!e.ans || !e.ans.length) e.av = incident ? 7 : 8;
       continue;
     }
     const hits = detectRankingAnomalies(reps, mt.s[0][0]);
@@ -3455,12 +3439,14 @@ function repairRankingAnomalyWindow(state, meta, blob, nowUnix) {
     // 追加の行読みは無く、読み込み済みブロブ・メタのメモリ内処理
     // のみ（rows_read 影響なし）
     const repSeqs = new Set(reps.map((r) => r.seq));
-    // 現在の実績で再判定できる記録済み区間が、現在の検知＋
-    // 無効化範囲と一致しない場合は粘着ラベルとして作り直す
-    // （2026-12-26 修正。旧仕様で区間より前まで広げた範囲と、
-    // 暫定実績で付いた区間末が実績修正後も残る形への対応）
+    // 現在の実績で再判定できる記録済み区間が、現在の検知区間と
+    // 一致しない場合は粘着ラベルとして作り直す（2026-12-26
+    // 修正。旧仕様で区間より前まで広げた範囲と、暫定実績で付いた
+    // 区間末が実績修正後も残る形への対応。av=6 の inv 付き区間も
+    // 現在の検知区間と一致しないため、通常日の従来仕様
+    // （区間末を数える）へここで作り直される）
     const expectedAns = incident ? null
-      : applyAnomalyInvalidation(hits, reps,
+      : mergeAnomalyRanges(hits,
         (seq) => {
           const st = metaStopOf(mt, seq);
           return st ? (meta.names[st[1]] ?? "") : "";
@@ -3557,12 +3543,14 @@ function repairRankingAnomalyWindow(state, meta, blob, nowUnix) {
       // tbJustified 側で保持する）
       (!!e.tb && !termRep && !tbJustified &&
         !(incidentExcluded && incidentExcluded.has(terminusSeq)));
-    // av=6 より前の蓄積分で異常区間がある便は、刻印時刻までの
-    // 無効化を当日ブロブから再判定して最大値・最大増加を作り直す
-    // （フィードから消えた便もここで修復する。過去日の確定分は
-    // ブロブが残っていないため遡及できない）
-    const hasInv = !(e.av >= 6) && (hits.length > 0 || oldAns.length > 0);
-    e.av = incident ? 7 : 6;
+    // av=8 より前の通常日蓄積分で異常区間がある便は、当日ブロブ
+    // から再判定して最大値・最大増加を作り直す（av=6 の一斉刻印
+    // 時刻までの無効化で除外されていた区間末・後続実績を回復
+    // させる。フィードから消えた便もここで修復する。過去日の
+    // 確定分はブロブが残っていないため遡及できない）
+    const hasInv = !incident && !(e.av >= 8) &&
+      (hits.length > 0 || oldAns.length > 0);
+    e.av = incident ? 7 : 8;
     if (!hasNew && !hasStale && !tbStale && !hasInv &&
         !incidentRepair && !hasOldHow && !hasTbMismatch) continue;
     const events = [];
@@ -3659,12 +3647,14 @@ function repairRankingIncTies(state, meta, blob, nowUnix) {
     }
     const rollbackSeqs = detectRollbackSeqs(
       [...repBySeq.values()]
-        .filter((r) => !anomalyStampExcludes(r.seq, r.time, e.ans))
+        .filter((r) =>
+          !inAnomalyExclusion(r.seq, e.ans, terminusSeq, r.time))
         .map((r) => ({ seq: r.seq, time: r.time })),
       originSeq);
     for (const seq of Array.isArray(e.rb) ? e.rb : []) {
       const rep = repBySeq.get(seq);
-      if (rep && anomalyStampExcludes(rep.seq, rep.time, e.ans)) continue;
+      if (rep && inAnomalyExclusion(rep.seq, e.ans, terminusSeq,
+          rep.time)) continue;
       rollbackSeqs.add(seq);
     }
     const usable = (rep) => rep && !rollbackSeqs.has(rep.seq) &&
@@ -4396,8 +4386,7 @@ function rankingDayToApi(state, live, catSig = null, shiftCtx = null) {
             time: r.tm, endTime: r.te ?? r.tm, spanSec: r.sp,
             source: r.how ?? r.src ?? null,
             invalidUntil: Number.isFinite(r.inv) ? r.inv : null,
-            lastCounted: (e.av >= 6 || Number.isFinite(r.inv))
-              ? false : anomalyLastCounted(r, e.tsq) }))
+            lastCounted: anomalyLastCounted(r, e.tsq) }))
         : (e.an ? [{ from: e.an.f, to: e.an.t, count: e.an.n,
             time: e.an.tm, endTime: e.an.tm, spanSec: e.an.sp,
             source: null, invalidUntil: null, lastCounted: false }] : []),
@@ -4407,8 +4396,7 @@ function rankingDayToApi(state, live, catSig = null, shiftCtx = null) {
             spanSec: e.ans[0].sp, source: e.ans[0].how ?? e.ans[0].src ?? null,
             invalidUntil: Number.isFinite(e.ans[0].inv)
               ? e.ans[0].inv : null,
-            lastCounted: (e.av >= 6 || Number.isFinite(e.ans[0].inv))
-              ? false : anomalyLastCounted(e.ans[0], e.tsq) }
+            lastCounted: anomalyLastCounted(e.ans[0], e.tsq) }
         : (e.an ? { from: e.an.f, to: e.an.t, count: e.an.n,
             time: e.an.tm, endTime: e.an.tm, spanSec: e.an.sp,
             source: null, invalidUntil: null, lastCounted: false } : null),
@@ -4535,10 +4523,12 @@ function rankingDetailCore(meta, mt, blobTrip, entry, finalized, dayStart,
   const terminusSeq = mt.s[mt.s.length - 1][0];
   const noPickup = new Set(Array.isArray(mt.np) ? mt.np : []);
   let ansRanges = e && Array.isArray(e.ans) ? e.ans : [];
-  // 異常区間開始以降で一斉刻印の時刻までの実績は異常として
-  // 無効化する（2026-12-23 ユーザー訂正、区間より前へは広げない
-  // 2026-12-26 修正。当日分・確定アーカイブ生成時に適用し、
-  // 区間末の回復扱いはしない。過去日の確定アーカイブ詳細は
+  // 通常日は異常区間そのものだけを除外し、区間の最後の停留所は
+  // 正常に戻った実績として数える（終点周りを除く。2026-12-26
+  // ユーザー訂正で従来仕様へ戻した。2026-12-23 の一斉刻印は
+  // バスロケサーバー不調による特別な事象で、同日分だけ下の
+  // 一時無効化の仕組みで区間末まで除外する。当日分・確定
+  // アーカイブ生成時に適用。過去日の確定アーカイブ詳細は
   // 保存済みフラグのまま遡及しない）
   // 記録済み区間の全停留所の現在の実績が取れている場合は、
   // 蓄積側の修復がまだ走っていなくても現在の検知で置き換える
@@ -4584,7 +4574,7 @@ function rankingDetailCore(meta, mt, blobTrip, entry, finalized, dayStart,
           }
         }
       }
-      ansRanges = applyAnomalyInvalidation(hits, reps,
+      ansRanges = mergeAnomalyRanges(hits,
         (seq) => {
           const st = metaStopOf(mt, seq);
           return st ? (meta.names[st[1]] ?? "") : "";
@@ -4614,8 +4604,10 @@ function rankingDetailCore(meta, mt, blobTrip, entry, finalized, dayStart,
       seq, nameIdx: st[1], name: meta.names[st[1]] ?? "",
       sched, kind, actual,
       anomaly: inAnomaly(seq, actual),
-      // 刻印時刻までの無効化では区間末も集計対象にしない
-      anomalyEnd: false,
+      // 区間の最後の停留所は正常に戻った実績として集計対象
+      // （終点周り・旧仕様 inv 区間・2026-12-23 特別処理を除く）
+      anomalyEnd: ansRanges.some((r) => seq === r.ts &&
+        anomalyLastCounted(r, terminusSeq)),
       invalid: !!(e && e.tb && seq === terminusSeq),
       pseudo: false,
       earlyPseudo: false,
@@ -4683,6 +4675,7 @@ function rankingDetailCore(meta, mt, blobTrip, entry, finalized, dayStart,
           ? termStop0.actual + dayStart : null);
     for (const st of stops) {
       st.anomaly = excluded.has(st.seq);
+      st.anomalyEnd = false;
       st.invalid = st.seq === terminusSeq && termInvalid;
     }
     if (e) e.tb = termInvalid;
@@ -4694,7 +4687,10 @@ function rankingDetailCore(meta, mt, blobTrip, entry, finalized, dayStart,
     stops.filter((st) => st.actual !== null && !st.anomaly)
       .map((st) => ({ seq: st.seq, time: st.actual })), originSeq);
   for (const st of stops) {
-    if (rollbackSeqs.has(st.seq)) st.rollback = true;
+    if (rollbackSeqs.has(st.seq)) {
+      st.rollback = true;
+      st.anomalyEnd = false;
+    }
   }
   // 終点刻印が回送・入庫時の測定とみられる形は、蓄積側の修復が
   // まだ走っていない場合でも詳細・区間フィルターで終点実績を
@@ -4841,6 +4837,27 @@ function rankingDetailCore(meta, mt, blobTrip, entry, finalized, dayStart,
       }
     }
   }
+  // 蓄積済み最大値より大きい使用可能な実績がある場合はそちらを
+  // 最大遅れにする（通常日の従来仕様復帰で区間末が集計対象に
+  // 戻った当日分など、蓄積側の修復がまだ走っていない場合の
+  // 詳細・区間フィルターの整合。始発は発車確定が確認できる
+  // 場合だけ候補にする）
+  {
+    const originProven = !!(e && (e.fin || finalized ||
+      maxSeq === originSeq ||
+      (blobTrip && Number.isFinite(blobTrip.vehSeq) &&
+        blobTrip.vehSeq > originSeq)));
+    for (const st of stops) {
+      if (st.actual === null || st.rollback || st.anomaly ||
+          (st.invalid && !st.pseudo)) continue;
+      if (st.seq === originSeq && !originProven) continue;
+      const min = delayMinutes(st.sched, st.actual - st.sched);
+      if (maxDelayMin === null || min > maxDelayMin) {
+        maxDelayMin = min;
+        maxSeq = st.seq;
+      }
+    }
+  }
   if (pseudoSec !== null && Number.isFinite(e.dt)) {
     const pseudoMin = delayMinutes(e.dt, pseudoSec - e.dt);
     if (maxDelayMin === null || pseudoMin > maxDelayMin) {
@@ -4912,20 +4929,20 @@ function rankingDetailCore(meta, mt, blobTrip, entry, finalized, dayStart,
     stops, maxSeq, maxDelayMin,
     incMin, incCount, incSegments,
     anomalies: ansRanges.map((r) => {
-      const invStops = stops.filter((st) => st.anomaly &&
-        st.seq >= r.fs && st.seq <= r.ts);
       return {
-        fs: invStops.length ? invStops[0].seq : r.fs,
-        ts: invStops.length ? invStops[invStops.length - 1].seq : r.ts,
-        from: invStops.length ? invStops[0].name : r.f,
-        to: invStops.length ? invStops[invStops.length - 1].name : r.t,
-        count: invStops.length || r.n,
+        fs: r.fs,
+        ts: r.ts,
+        from: r.f,
+        to: r.t,
+        count: r.n,
         time: Number.isFinite(r.tm) ? r.tm - dayStart : null,
         endTime: Number.isFinite(r.te ?? r.tm)
           ? (r.te ?? r.tm) - dayStart : null,
         source: r.how ?? r.src ?? null,
         invalidUntil: Number.isFinite(r.inv) ? r.inv - dayStart : null,
-        lastCounted: false,
+        lastCounted: anomalyLastCounted(r, terminusSeq) &&
+          stops.some((st) => st.seq === r.ts && !st.anomaly &&
+            !st.rollback),
       };
     }),
     terminusPseudo: pseudoSec !== null,
@@ -5177,9 +5194,10 @@ function rankingDetailRecordToApi(serviceDate, id, record, names) {
   }
   // 巻き戻り対策前に保存されたアーカイブ詳細（flags にビット8が無い）
   // でも、通過時刻から検出して注記し、最大遅れ強調から外す
-  // 一斉刻印時刻までの無効化が保存されたレコードでは、無効化した
-  // 実績を巻き戻り判定の基準にしない（2026-12-23 ユーザー訂正。
-  // invalidUntil が無い過去レコードは従来どおり）
+  // 旧仕様の一斉刻印時刻までの無効化（invalidUntil あり）が
+  // 保存されたレコードでは、無効化した実績を巻き戻り判定の
+  // 基準にしない（invalidUntil が無いレコードは従来どおり、
+  // 異常区間の除外停留所だけを基準から外し区間末は使う）
   const recordInvalidUntil = (core.anomalies || [])
     .map((a) => a.invalidUntil)
     .filter((t) => Number.isFinite(t));
@@ -7508,7 +7526,7 @@ export const __test = {
   terminusPositionCheckWorth, terminusStopPt,
   finalSegmentDistM,
   anomalyStampUntil, anomalyInvalidUntil, anomalyStampExcludes,
-  applyAnomalyInvalidation,
+  mergeAnomalyRanges,
   rankingIncidentFor, incidentExcludedSeqs,
   incidentRangesFromExcluded, RANKING_INCIDENT_INVALIDATIONS,
   rankingDetailRecordToApi, detailIncFromStops, rankingSectionMetric,
