@@ -1732,25 +1732,48 @@ function normalizeSearchText(s) {
 }
 // 停留所検索: 漢字部分一致＋かな読み。前方一致優先、その中では
 // 当日便数の多い順。当日便が無い停留所も候補に含める。
+// 検索キーの事前計算（索引読み込み時に1回だけ）。入力のたびに
+// 全停留所の名前・読み・別名を正規化し直すと、候補表示まで
+// 体感で重くなるため、正規化済みキーと並び順をキャッシュする。
+function prepareStopSearch(stops) {
+  const list = stops || [];
+  for (const stop of list) {
+    // 統合停留所の元の名前・別名（例: 楠団地（楡木経由）、
+    // 人吉ＩＣ乗降口、植木インターチェンジ前）でも検索できる
+    stop._searchKeys = [
+      normalizeSearchText(stop.name),
+      normalizeSearchText(stop.kana),
+      ...(stop.aliases || []).flatMap((a) => [
+        normalizeSearchText(a && a.name), normalizeSearchText(a && a.kana),
+      ]),
+    ].filter(Boolean);
+  }
+  // 候補の並び（当日便数の多い順、同数は名前順）を先に決めておき、
+  // 検索時は前方一致かどうかだけで安定ソートする
+  const collator = new Intl.Collator("ja");
+  list.sort((a, b) => (b.count || 0) - (a.count || 0) ||
+    collator.compare(a.name || "", b.name || ""));
+  list.forEach((stop, i) => { stop._searchRank = i; });
+  return list;
+}
 function searchStops(stops, query, limit) {
   const q = normalizeSearchText(query);
   if (!q) return [];
   const hits = [];
   for (const stop of stops || []) {
-    const name = normalizeSearchText(stop.name);
-    const kana = normalizeSearchText(stop.kana);
-    // 統合停留所の元の名前・別名（例: 楠団地（楡木経由）、
-    // 人吉ＩＣ乗降口、植木インターチェンジ前）でも検索できる
-    const aliases = (stop.aliases || []).flatMap((a) => [
-      normalizeSearchText(a && a.name), normalizeSearchText(a && a.kana),
-    ]).filter(Boolean);
-    const prefix = name.startsWith(q) || (kana && kana.startsWith(q)) ||
-      aliases.some((a) => a.startsWith(q));
-    if (!prefix && !name.includes(q) && !(kana && kana.includes(q)) &&
-        !aliases.some((a) => a.includes(q))) continue;
+    const keys = stop._searchKeys || prepareStopSearch([stop])[0]._searchKeys;
+    let prefix = false;
+    let hit = false;
+    for (const key of keys) {
+      if (key.startsWith(q)) { prefix = true; hit = true; break; }
+      if (key.includes(q)) hit = true;
+    }
+    if (!hit) continue;
     hits.push({ stop, tier: prefix ? 0 : 1 });
   }
   hits.sort((a, b) => a.tier - b.tier ||
+    (a.stop._searchRank ?? Number.MAX_SAFE_INTEGER) -
+      (b.stop._searchRank ?? Number.MAX_SAFE_INTEGER) ||
     (b.stop.count || 0) - (a.stop.count || 0) ||
     String(a.stop.name || "").localeCompare(String(b.stop.name || ""), "ja"));
   const max = limit === null || limit === undefined ? 100 : limit;
@@ -3102,7 +3125,7 @@ if (typeof module !== "undefined" && module.exports) {
     rankingSectionEffectiveRouteExcluded,
     dayStartUnix, operatingDayStartUnix, isBeforeOperatingDay,
     fmtTime, fmtDayTime, FEATURED_DESTINATIONS,
-    normalizeSearchText, searchStops, poleSymbol, sortedPoles,
+    normalizeSearchText, searchStops, prepareStopSearch, poleSymbol, sortedPoles,
     poleSymbolsById, poleFullLabel, poleTabLabels,
     summaryLimitForPoleCount, pickStopSummary,
     directionDests, directionLabel, toggleFavoriteList, pushRecentList,
@@ -3247,6 +3270,14 @@ if (typeof document !== "undefined") {
     stopsIndexState = { status: "loading", data: stopsIndexState.data };
     fetchStaticJson(staticBase + "stops-index.json").then((json) => {
       if (!json || !Array.isArray(json.stops)) throw new Error("stops-index format");
+      prepareStopSearch(json.stops);
+      json._byId = new Map();
+      for (const stop of json.stops) {
+        json._byId.set(stop.id, stop);
+        for (const memberId of stop.memberIds || []) {
+          if (!json._byId.has(memberId)) json._byId.set(memberId, stop);
+        }
+      }
       stopsIndexState = { status: "ok", data: json };
     }).catch(() => {
       stopsIndexState = { status: "error", data: stopsIndexState.data };
@@ -6189,6 +6220,7 @@ if (typeof document !== "undefined") {
   function indexStopById(id) {
     const idx = stopsIndexState.data;
     if (!idx) return null;
+    if (idx._byId) return idx._byId.get(id) || null;
     return idx.stops.find((s) => s.id === id) ||
       idx.stops.find((s) => (s.memberIds || []).includes(id)) || null;
   }
