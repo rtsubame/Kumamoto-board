@@ -365,7 +365,11 @@
   .theme-swatch.light { background: #ffffff; color: #191b1d; }
   #debug-btn.on { background: var(--accent-solid); color: var(--on-accent); font-weight: 700; }
   .mq { overflow: hidden; white-space: nowrap; }
-  .mq-inner { display: inline-block; white-space: nowrap; will-change: transform; }
+  /* will-change はアニメーション中のものだけに付ける。全マーキーに
+     付けると、すべてタブ（約2,800件）でコンポジタレイヤーが
+     数千枚になりスクロール描画が遅れる */
+  .mq-inner { display: inline-block; white-space: nowrap; }
+  .mq-inner.mq-anim { will-change: transform; }
 
   /* ===== 時刻2行スタック ===== */
   .time-stack { flex: 0 0 auto; display: flex; flex-direction: column; gap: 0.125rem; }

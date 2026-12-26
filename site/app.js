@@ -3547,7 +3547,12 @@ if (typeof document !== "undefined") {
     const phase = Math.floor(Date.now() / ROTATE_MS) % 2;
     if (phase === lastPhase) return;
     lastPhase = phase;
-    for (const el of document.querySelectorAll("[data-rot]")) {
+    const rots = document.querySelectorAll("[data-rot]");
+    // ローテーション表示が無い画面（すべて／のりばタブ等）では
+    // マーキーを再設定しない。アニメーションは壁時計同期のまま
+    // 継続するので、3.5秒ごとの全件再計測は不要。
+    if (!rots.length) return;
+    for (const el of rots) {
       const dep = depCache.get(el.getAttribute("data-rot"));
       if (dep) el.innerHTML = rotContent(dep);
     }
@@ -3610,14 +3615,43 @@ if (typeof document !== "undefined") {
   function marquee(text, cls) {
     return `<span class="mq ${cls || ""}"><span class="mq-inner">${escapeHtml(text)}</span></span>`;
   }
-  function setupMarquees() {
-    if (reducedMotion) return;
-    for (const el of document.querySelectorAll(".mq")) {
+  // マーキーは画面近傍のものだけ計測・アニメーションする。
+  // すべてタブは全日分（桜町BTで約1,900行、行先＋経由で
+  // マーキー約2,800件）を一度に描画するため、全件に
+  // will-change付きアニメーションを付けるとコンポジタレイヤーが
+  // 数千枚になり、スクロール時に行先だけ描画がワンテンポ遅れる
+  // （2026-12-26 ユーザー指摘。スクショでも行先だけ空白）。
+  // IntersectionObserver で近傍（上下800px）に入ったものだけ
+  // 開始し、外れたものは止める。
+  let marqueeObserver = null;
+  function stopMarquee(el) {
+    if (!el.dataset.mqOn) return;
+    delete el.dataset.mqOn;
+    const inner = el.firstElementChild;
+    if (!inner) return;
+    inner.getAnimations().forEach((a) => a.cancel());
+    inner.style.transform = "";
+    inner.classList.remove("mq-anim");
+  }
+  function startMarquees(els) {
+    // 計測（読み取り）とアニメーション開始（書き込み）を分けて
+    // 強制同期レイアウトの繰り返しを避ける
+    const jobs = [];
+    for (const el of els) {
       const inner = el.firstElementChild;
       if (!inner) continue;
-      const overflow = inner.scrollWidth - el.clientWidth;
+      jobs.push({ el, inner, overflow: inner.scrollWidth - el.clientWidth });
+    }
+    for (const { el, inner, overflow } of jobs) {
       inner.getAnimations().forEach((a) => a.cancel());
-      if (overflow <= 2) { inner.style.transform = ""; continue; }
+      if (overflow <= 2) {
+        inner.style.transform = "";
+        inner.classList.remove("mq-anim");
+        delete el.dataset.mqOn;
+        continue;
+      }
+      el.dataset.mqOn = "1";
+      inner.classList.add("mq-anim");
       const total = ROTATE_MS;
       const anim = inner.animate([
         { transform: "translateX(0px)", offset: 0 },
@@ -3627,6 +3661,29 @@ if (typeof document !== "undefined") {
       ], { duration: total, iterations: Infinity, delay: -(Date.now() % total) });
       anim.startTime = performance.now() - (Date.now() % total);
     }
+  }
+  function setupMarquees() {
+    if (reducedMotion) return;
+    const els = document.querySelectorAll(".mq");
+    if (!("IntersectionObserver" in window)) {
+      startMarquees(els);
+      return;
+    }
+    if (!marqueeObserver) {
+      marqueeObserver = new IntersectionObserver((entries) => {
+        const entering = [];
+        for (const entry of entries) {
+          if (entry.isIntersecting) entering.push(entry.target);
+          else stopMarquee(entry.target);
+        }
+        if (entering.length) startMarquees(entering);
+      }, { rootMargin: "800px 0px" });
+    }
+    // 再描画でDOMが差し替わるため毎回登録し直す。近傍のものは
+    // 初回コールバックで再計測される（ローテーションで幅が
+    // 変わった場合の追随もこれで済む）。
+    marqueeObserver.disconnect();
+    for (const el of els) marqueeObserver.observe(el);
   }
 
   function compactBadge(badge) {
