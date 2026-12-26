@@ -6174,6 +6174,14 @@ if (typeof document !== "undefined") {
     })).join("");
     return { html, anchorDep, rowCount: rows.length };
   }
+  // 04:00前に翌運行日分が先行デプロイされている間、終了画面は
+  // まとめタブのみ（README仕様）。すべて／乗り場別／のりば別は
+  // 翌運行日分の時刻表として表示し、タブを機能させる。
+  function nextDayNoticeHtml(serviceDate) {
+    const m = /^(\d{4})-(\d{2})-(\d{2})$/.exec(serviceDate || "");
+    const label = m ? `${Number(m[2])}/${Number(m[3])}` : serviceDate;
+    return `<div class="empty">翌運行日（${escapeHtml(label)}）分の時刻表です。発車案内は午前4時に切り替わります（前日発車済みの便は表示できません）。</div>`;
+  }
   function renderOther(nowUnix) {
     renderNowUnix = nowUnix;
     $("clock").textContent = new Date(nowUnix * 1000).toLocaleTimeString("ja-JP",
@@ -6305,8 +6313,11 @@ if (typeof document !== "undefined") {
     if (detailKey && prevDetailDep && !depCache.has(detailKey)) {
       depCache.set(detailKey, prevDetailDep);
     }
-    const noteHtml = arrivalNoteHtml(arrivalInputs.length);
-    if (isBeforeOperatingDay(tripsAll.serviceDate, nowUnix)) {
+    const beforeOperatingDay = isBeforeOperatingDay(tripsAll.serviceDate, nowUnix);
+    const noteHtml = arrivalNoteHtml(arrivalInputs.length) +
+      (beforeOperatingDay && otherTab !== "summary"
+        ? nextDayNoticeHtml(tripsAll.serviceDate) : "");
+    if (beforeOperatingDay && otherTab === "summary") {
       bodyHtml = noteHtml +
         `<div class="ended"><h2>本日の運行は終了しました</h2><p>本日の最終便は発車しました。発車案内は午前4時に翌日分へ切り替わります。</p></div>`;
     } else if (!deps.length && !arrivalInputs.length) {
@@ -6520,9 +6531,11 @@ if (typeof document !== "undefined") {
     const content = $("content");
     if (ranking) {
       if (!rankingInputFocused()) replaceRankingContent(renderRanking());
-    } else if (isBeforeOperatingDay(DATA.serviceDate, nowUnix)) {
-      // 翌運行日分が04:00前に先行デプロイされている間は終了画面を維持。
-      // 分境界の再描画で04:00に自動で通常表示へ切り替わる。
+    } else if (isBeforeOperatingDay(DATA.serviceDate, nowUnix) &&
+        currentTab === "summary") {
+      // 翌運行日分が04:00前に先行デプロイされている間、終了画面は
+      // まとめタブのみ維持する（すべて／のりば別は翌運行日分の
+      // 時刻表を表示）。分境界の再描画で04:00に自動で切り替わる。
       content.innerHTML = arrivalNoteHtml(arrivalInputs.length) +
         `<div class="ended"><h2>本日の運行は終了しました</h2><p>本日の最終便は発車しました。発車案内は午前4時に翌日分へ切り替わります。</p></div>`;
     } else if (currentTab === "summary") {
@@ -6565,7 +6578,9 @@ if (typeof document !== "undefined") {
           (pfMapUrl
             ? `<a class="pole-map" href="${escapeHtml(pfMapUrl)}" target="_blank" rel="noopener">地図</a>` : "") +
           `</div>`;
-      content.innerHTML = arrivalNoteHtml(arrivalInputs.length) + pfHead +
+      content.innerHTML = arrivalNoteHtml(arrivalInputs.length) +
+        (isBeforeOperatingDay(DATA.serviceDate, nowUnix)
+          ? nextDayNoticeHtml(DATA.serviceDate) : "") + pfHead +
         (html || `<div class="empty">現在、表示できる発車情報はありません。</div>`);
     }
     if (pendingAnchor) {
