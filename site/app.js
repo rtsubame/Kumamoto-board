@@ -1780,7 +1780,7 @@ function sortedPoles(poles) {
   });
 }
 // まとめ／すべての乗場記号。通常停留所は A・B・C…、ポール2つで
-// 上り／下りが判定できた停留所は原則1文字の「上」「下」（乗り場別
+// 上り／下りが判定できた停留所は原則1文字の「上」「下」（ポールごとのタブ
 // では「上り」「下り」そのまま。判定できない停留所は A・B のまま）。
 // 統合停留所は
 // 「どのバス停かを示す頭1文字＋その停留所内のポール記号」の2文字
@@ -1789,8 +1789,10 @@ function sortedPoles(poles) {
 // 統合元（重富など）は「－」、手動統合（人吉IC・八代IC・
 // 宇土市役所前・新八代駅・駅の7グループ）は前処理が付けた sym
 // （高・乗・入・行・東・西・前・北・南・入・終・駅）を使う。
-// ポール記号は統合元の基礎IDごとに枝番順で A・B… と振る。
-// 乗り場別タブは従来通り括弧内・区別をそのまま表示する。
+// ポール記号は統合元の基礎IDごとに枝番順で A・B… と振るが、
+// 上り／下りが判定できた統合ポールは2文字目が「上」「下」
+// （例: 二上・楡下・前上・北下。判定できないポールは A・B）。
+// ポールごとのタブは括弧内・区別をそのまま表示する（poleTabLabels）。
 function poleSymbolsById(poles) {
   const out = {};
   const merged = (poles || []).some((p) => p && p.variant !== undefined);
@@ -1805,8 +1807,63 @@ function poleSymbolsById(poles) {
     const base = (p && p.base) || parentOf(String((p && p.id) || ""));
     const n = countByBase[base] || 0;
     countByBase[base] = n + 1;
-    out[p.id] = head + poleSymbol(n);
+    // 統合停留所も上り／下りが判定できたポールは2文字目を
+    // 「上」「下」にする（例: 二上・楡下・前上・北下）。
+    // 判定できないポールは従来通り A・B のまま。
+    out[p.id] = head + (p && p.dir ? [...String(p.dir)][0] : poleSymbol(n));
   });
+  return out;
+}
+// ポールごとのタブ（桜町BT・熊本駅前ののりば別タブと同じ形で、
+// ポール1つにつきタブ1つ。スペース版の stopView="pole:<stop_id>" と
+// 同じ仕様）のラベル。統合停留所は括弧内・区別をそのまま
+// （例: 二里木経由、旧道。括弧書きの無い統合元は「無印」）、
+// ポール2つで上り／下りが判定できた停留所は「上り」「下り」
+// そのまま（まとめ／すべてでは「上」「下」の1文字）、それ以外の
+// 通常停留所は「Aポール」「Bポール」…。同じラベルのポールが
+// 複数ある場合（旧道が2ポール等）は方向ラベルで区別し、方向が
+// 分からなければまとめ／すべての2文字記号で区別する。
+function poleFullLabel(pole, symbol) {
+  if (pole && pole.variant !== undefined) {
+    const variant = String(pole.variant || "無印");
+    // 統合停留所のポールごとのタブは括弧内・区別＋上り／下りが
+    // 分かる形（例: 二里木経由（上り）、駅前（下り））
+    return pole.dir ? `${variant}（${pole.dir}）` : variant;
+  }
+  if (pole && pole.dir) return String(pole.dir);
+  return `${symbol || "A"}ポール`;
+}
+function poleTabLabels(poles, directionByPoleId) {
+  const sorted = sortedPoles(poles);
+  const symbols = poleSymbolsById(sorted);
+  const base = {};
+  const counts = {};
+  sorted.forEach((p, i) => {
+    const label = poleFullLabel(p, poleSymbol(i));
+    base[p.id] = label;
+    counts[label] = (counts[label] || 0) + 1;
+  });
+  const out = {};
+  for (const p of sorted) {
+    const label = base[p.id];
+    if (counts[label] > 1) {
+      const dir = directionByPoleId && directionByPoleId[p.id];
+      if (dir) {
+        out[p.id] = `${label}（${dir}）`;
+      } else {
+        // 記号まで同じ場合（駅前（上り）が2ポール等）は枝番も付ける
+        const symbol = symbols[p.id] || "";
+        const symbolDup = sorted.some((q) => q.id !== p.id &&
+          base[q.id] === label && symbols[q.id] === symbol);
+        const suffix = String(p.id || "").split("_").pop();
+        out[p.id] = symbolDup
+          ? `${label}（${symbol}・${suffix}）`
+          : `${label}（${symbol}）`;
+      }
+    } else {
+      out[p.id] = label;
+    }
+  }
   return out;
 }
 // まとめ表示便数（ポール数別）。予測5分以内の便は枠を超えて全部出す。
@@ -3040,7 +3097,8 @@ if (typeof module !== "undefined" && module.exports) {
     dayStartUnix, operatingDayStartUnix, isBeforeOperatingDay,
     fmtTime, fmtDayTime, FEATURED_DESTINATIONS,
     normalizeSearchText, searchStops, poleSymbol, sortedPoles,
-    poleSymbolsById, summaryLimitForPoleCount, pickStopSummary,
+    poleSymbolsById, poleFullLabel, poleTabLabels,
+    summaryLimitForPoleCount, pickStopSummary,
     directionDests, directionLabel, toggleFavoriteList, pushRecentList,
     splitParenName, googleMapsUrl, buildArrivals, buildShardDepartures,
     enrichArrival,
@@ -3086,7 +3144,7 @@ if (typeof document !== "undefined") {
   let otherStopId = localStorage.getItem("board-other-stop") || null;
   let otherScreen = otherStopId &&
       localStorage.getItem("board-other-screen") === "page" ? "page" : "search";
-  let otherTab = "summary"; // summary | all | poles（乗り場別）
+  let otherTab = "summary"; // summary | all | pole:<ポールID>（ポールごとのタブ）
   let favoriteStops = loadIdList("board-favorite-stops", 10);
   let recentStops = loadIdList("board-recent-stops", 5);
   let stopQuery = "";
@@ -4355,26 +4413,63 @@ if (typeof document !== "undefined") {
     }
   }
   let suppressTabClickUntil = 0;
-  function otherPoleCount() {
+  function otherPoles() {
     const shard = otherStopId ? shardStates.get(otherStopId) : null;
     if (shard && shard.data && shard.data.stop &&
-        Array.isArray(shard.data.stop.poles)) {
-      return shard.data.stop.poles.length;
+        Array.isArray(shard.data.stop.poles) &&
+        shard.data.stop.poles.length) {
+      return sortedPoles(shard.data.stop.poles);
     }
-    const idx = stopsIndexState.data;
-    const stop = idx && otherStopId
-      ? idx.stops.find((s) => s.id === otherStopId) : null;
-    return stop && Array.isArray(stop.poles) ? stop.poles.length : 0;
+    const stop = otherStopId ? indexStopById(otherStopId) : null;
+    return stop && Array.isArray(stop.poles) ? sortedPoles(stop.poles) : [];
+  }
+  // 同じタブラベルのポールが複数ある場合だけ、シャードの当日便の
+  // 行先から方向ラベルを作って区別する（スペース版と同じ区別）。
+  function otherPoleDirections(poles) {
+    const shardState = otherStopId ? shardStates.get(otherStopId) : null;
+    const shard = shardState ? shardState.data : null;
+    const tripsAll = tripsAllState.data;
+    if (!shard || !tripsAll) return {};
+    const { departures } = buildShardDepartures(shard, tripsAll);
+    const out = {};
+    for (const pole of poles) {
+      const group = departures
+        .filter((d) => d.stopId === pole.id)
+        .map((d) => ({ dest: d.trip.dest || d.trip.headsign || "" }));
+      const label = directionLabel(group) || pole.direction || "";
+      if (label) out[pole.id] = label;
+    }
+    return out;
   }
   function renderTabs() {
     const el = $("tabs");
     if (viewMode === "other") {
       if (otherScreen !== "page") { el.innerHTML = ""; updateTabScrollButtons(); return; }
       const mkOther = (key, label) =>
-        `<button class="chip${key === otherTab ? " active" : ""}" data-other-tab="${key}">${label}</button>`;
+        `<button class="chip${key === otherTab ? " active" : ""}" data-other-tab="${escapeHtml(key)}" aria-label="${escapeHtml(label)}を表示">${escapeHtml(label)}</button>`;
       let html = mkOther("summary", "まとめ") + mkOther("all", "すべて");
-      if (otherPoleCount() >= 2) html += mkOther("poles", "乗り場別");
-      else if (otherTab === "poles") otherTab = "summary";
+      // 桜町BT・熊本駅前ののりば別タブと同じ形で、ポールごとに
+      // タブを1つずつ出す（ポール2つ以上の停留所のみ。1つの
+      // 停留所はまとめ／すべてだけ）。以前の「乗り場別」1タブに
+      // 全ポールを縦積みする形は、のりばごとのタブではなかった。
+      const poles = otherPoles();
+      if (poles.length >= 2) {
+        const baseLabels = poleTabLabels(poles, null);
+        const duplicated = Object.values(baseLabels)
+          .some((label, i, arr) => arr.indexOf(label) !== i);
+        const labels = duplicated
+          ? poleTabLabels(poles, otherPoleDirections(poles))
+          : baseLabels;
+        for (const pole of poles) {
+          html += mkOther("pole:" + pole.id, labels[pole.id]);
+        }
+        if (otherTab.startsWith("pole:") &&
+            !poles.some((p) => "pole:" + p.id === otherTab)) {
+          otherTab = "summary";
+        }
+      } else if (otherTab.startsWith("pole:") || otherTab === "poles") {
+        otherTab = "summary";
+      }
       el.innerHTML = html;
       for (const b of el.querySelectorAll("button")) {
         b.onclick = () => {
@@ -4456,7 +4551,7 @@ if (typeof document !== "undefined") {
     const common = "まとめタブで、{DESTS}へ降車できる次のバスと到着時刻を表示（基本は到着予測順2便。発車予測5分以内は全便。表示中より早く着く便があれば最速便を追加する場合あり。位置不明も2便に数え、発車時刻後は表示しません。予測はその停留所自身のRT予測がある場合のみ）。";
     if (viewMode === "other") {
       feat.innerHTML = "<strong>その他の停留所：</strong>" +
-        escapeHtml("まとめは乗り場（ポール）ごとに分け、記号（A・B・C…。ポール2つの停留所で桜町バスターミナル・熊本駅前方面が判定できる場合は「上」「下」、乗り場別では「上り」「下り」。判定できない郊外同士・環状／循環などはA・Bのまま）と行先から作った方向ラベルで表示します。括弧書きで区別され隣接する停留所（楠団地・熊日前など、ポール同士800m以内）は1停留所に統合し、記号は括弧内の一文字目＋その停留所内のポール記号の2文字（例: 二A・楡A。乗り場別では括弧内そのまま）で表示します。人吉IC（人吉ＩＣ乗降口と統合）・八代IC（八代ＩＣ前と統合）・宇土市役所前・新八代駅（東口の高速バス乗り場と西口の一般路線バスを統合し、記号は「東A」「西A」、乗り場別では「東口（高速バス）」「西口（一般路線バス）」で区別）も同じ2文字記号で一体表示します。駅前・駅北口・駅南口・駅入口などで隣接する原水駅・光の森駅・長陽駅・水前寺駅・一勝地駅・宇土駅・大津駅も1停留所に統合し、記号は区別の頭1文字＋ポール記号の2文字（前A・北A・南Aなど）、乗り場別では駅前・駅北口などそのまま表示します。乗り場別タブはポール2つ以上の停留所にあります。表示便数は統合後のポール数で変わり、発車予測5分以内の便は枠を超えて全部出します。降車専用・終点到着便は既定では出さず、件数注記の切替で「着」バッジ付きで表示できます（すべて／乗り場別のみ）。");
+        escapeHtml("まとめは乗り場（ポール）ごとに分け、記号（A・B・C…。ポール2つの停留所で桜町バスターミナル・熊本駅前方面が判定できる場合は「上」「下」、ポールごとのタブでは「上り」「下り」。両方向とも中心経由で判定できない場合は桜町バスターミナルまでのバス停数が少ない方を上りとします。判定できない郊外同士・環状／循環などはA・Bのまま）と行先から作った方向ラベルで表示します。括弧書きで区別され隣接する停留所（楠団地・熊日前など、ポール同士800m以内）は1停留所に統合し、記号は括弧内の一文字目＋その停留所内のポール記号の2文字（例: 二A・楡A。上り／下りが判定できたポールは二上・楡下のように2文字目が「上」「下」。ポールごとのタブでは括弧内そのまま＋上り／下り）で表示します。人吉IC（人吉ＩＣ乗降口と統合）・八代IC（八代ＩＣ前と統合）・宇土市役所前・新八代駅（東口の高速バス乗り場と西口の一般路線バスを統合し、記号は「東A」「西A」、ポールごとのタブでは「東口（高速バス）」「西口（一般路線バス）」で区別）も同じ2文字記号で一体表示します。駅前・駅北口・駅南口・駅入口などで隣接する原水駅・光の森駅・長陽駅・水前寺駅・一勝地駅・宇土駅・大津駅も1停留所に統合し、記号は区別の頭1文字＋ポール記号の2文字（前A・北A・南A、上り／下りが判定できれば前上・北下など）、ポールごとのタブでは駅前・駅北口などそのまま＋上り／下りを表示します。桜町バスターミナル・熊本駅前ののりば別タブと同じように、ポール2つ以上の停留所ではポールごとにタブが1つずつあります。表示便数は統合後のポール数で変わり、発車予測5分以内の便は枠を超えて全部出します。降車専用・終点到着便は既定では出さず、件数注記の切替で「着」バッジ付きで表示できます（すべて／ポールごとのタブのみ）。");
     } else if (currentStop === "100002") {
       feat.innerHTML = "<strong>主な行先への次のバス：</strong>" +
         escapeHtml(common.replace("{DESTS}", "熊本駅前・通町筋・熊本城・二の丸駐車場・阿蘇くまもと空港")) +
@@ -5994,7 +6089,7 @@ if (typeof document !== "undefined") {
   function arrivalNoteHtml(count) {
     if (!count) return "";
     const note = showArrivals
-      ? `降車専用・終点到着 ${count}便を表示中（すべて／乗り場別）`
+      ? `降車専用・終点到着 ${count}便を表示中（すべて／ポールごとのタブ）`
       : `降車専用・終点到着 ${count}便は表示していません`;
     return `<div class="arrival-note"><span>${escapeHtml(note)}</span>` +
       `<button class="chip arrival-toggle${showArrivals ? " active" : ""}" type="button" data-arrival-toggle="1" aria-pressed="${showArrivals ? "true" : "false"}">着便 ${showArrivals ? "ON" : "OFF"}</button></div>`;
@@ -6161,7 +6256,7 @@ if (typeof document !== "undefined") {
     renderStopTabs(); renderTabs(); renderLegendTerminal(); render();
     window.scrollTo(0, 0);
   }
-  // すべて／のりば別／乗り場別の行一覧（発車＋着便を定刻順に混ぜる）。
+  // すべて／のりば別／ポールごとのタブの行一覧（発車＋着便を定刻順に混ぜる）。
   // 次発・初期アンカーは乗車できる便だけで決める。
   function allRowsHtml(boarding, arrivals, nowUnix, dayStart, opts) {
     const options = opts || {};
@@ -6189,7 +6284,7 @@ if (typeof document !== "undefined") {
     return { html, anchorDep, rowCount: rows.length };
   }
   // 04:00前に翌運行日分が先行デプロイされている間、終了画面は
-  // まとめタブのみ（README仕様）。すべて／乗り場別／のりば別は
+  // まとめタブのみ（README仕様）。すべて／ポールごとのタブ／のりば別は
   // 翌運行日分の時刻表として表示し、タブを機能させる。
   function nextDayNoticeHtml(serviceDate) {
     const m = /^(\d{4})-(\d{2})-(\d{2})$/.exec(serviceDate || "");
@@ -6368,35 +6463,45 @@ if (typeof document !== "undefined") {
         });
         bodyHtml = noteHtml + columnGridHtml(sections);
       }
-    } else if (otherTab === "poles" && poles.length >= 2) {
-      const sections = poles.map((pole) => {
+    } else if (otherTab.startsWith("pole:") && poles.length >= 2) {
+      // ポールごとのタブ: 選んだポールの全日分だけを、桜町BT・
+      // 熊本駅前ののりば別タブと同じ形で表示する（発車済み便は
+      // 上スクロール、初期位置は次発、全部発車済みなら最終便
+      // 通知が初期位置）。着便切替もこのタブに効く。
+      const pole = poles.find((p) => "pole:" + p.id === otherTab);
+      if (!pole) {
+        otherTab = "summary";
+        bodyHtml = noteHtml +
+          `<div class="empty">この乗り場は表示できません。まとめタブをご覧ください。</div>`;
+      } else {
         const group = deps.filter((d) => d.stopId === pole.id);
         const groupArr = arrivals.filter((d) => d.stopId === pole.id);
         const label = directionLabel(group) || pole.direction || "";
         const mapUrl = googleMapsUrl(pole.lat, pole.lon);
-        const { html } = allRowsHtml(group, groupArr, nowUnix, dayStart, {});
-        // 乗り場別では統合停留所の括弧内をそのまま表示する
-        // （例: 二里木経由、旧道。括弧書きの無い統合元は「無印」）。
-        // ポール2つで上り／下りが判定できた停留所は「上り」「下り」
-        // そのまま（まとめ／すべてでは「上」「下」の1文字）。
-        // それ以外の通常停留所は従来通り A・B・C… の記号。
-        const variantLabel = pole.dir ? pole.dir
-          : pole.variant !== undefined
-            ? (pole.variant || "無印") : null;
-        return `<div class="pole-block"><div class="pole-head">` +
-          (variantLabel
-            ? `<span class="pole-sym pole-variant">${escapeHtml(variantLabel)}</span>`
-            : `<span class="pole-sym">${escapeHtml(poleSymbols[pole.id] || "")}</span>`) +
+        const { html, anchorDep } = allRowsHtml(
+          group, groupArr, nowUnix, dayStart, {});
+        const tabLabels = poleTabLabels(poles, { [pole.id]: label });
+        const allDone = group.length > 0 &&
+          group.every((d) => d.departed || d.cancelled || d.skipped) &&
+          group.some((d) => d.departed && !d.cancelled && !d.skipped);
+        bodyHtml = noteHtml +
+          `<div class="pole-block"><div class="pole-head">` +
+          `<span class="pole-sym pole-variant">${escapeHtml(tabLabels[pole.id])}</span>` +
           (pole.platform
             ? `<span class="pole-platform">${escapeHtml(pole.platform)}番のりば</span>` : "") +
           (label ? `<span class="pole-dir">${escapeHtml(label)}</span>` : "") +
+          `<span class="pole-count">${group.length}本</span>` +
           (mapUrl
             ? `<a class="pole-map" href="${escapeHtml(mapUrl)}" target="_blank" rel="noopener">地図</a>` : "") +
           `</div>` +
           (html || `<div class="group-end">本日の運行はありません</div>`) +
           `</div>`;
-      });
-      bodyHtml = noteHtml + sections.join("");
+        if (allDone) {
+          bodyHtml += `<div class="final-notice"${anchorDep ? "" : ' data-anchor="1"'}>` +
+            `<div class="final-msg">この乗り場からの本日の最終便は発車しました</div>` +
+            `<div class="final-sub">上にスクロールすると、本日発車済みの便を確認できます</div></div>`;
+        }
+      }
     } else {
       const { html, anchorDep } = allRowsHtml(deps, arrivals, nowUnix, dayStart, {
         poleSymbols, poleCount: poles.length,

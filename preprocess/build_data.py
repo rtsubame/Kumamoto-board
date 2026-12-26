@@ -624,41 +624,121 @@ def compute_stop_merges(bases, pole_info, manual_groups):
     return out
 
 
-# ポール2つの停留所の上り／下り判定（ユーザー指示2026-12-27）。
+# 上り／下り判定（ユーザー指示2026-12-27。統合停留所への適用と
+# 桜町までの停留所数による判定も同日追加）。
 # 桜町バスターミナル（100002）・熊本駅前（100339）方面を上り、
 # 反対を下りとする。証拠は全曜日パターンの全GTFS便（運行日によら
 # ない）で、そのポール停車後に中心2停留所のどちらかを通り、停車前に
 # 通らない便を上り証拠、停車前に通って後に通らない便を下り証拠と
 # 数える（中心を前後とも通る環状・中心間等の便と、中心を通らない
 # 郊外同士等の便は証拠にしない）。ポールの証拠の8割以上が一方に
-# 偏り、2ポールが上り／下りの対になった場合だけ判定する。
-# 判定できない停留所は従来通り A・B 表示。統合停留所は2文字記号
-# （頭1文字＋ポール記号）を優先し、上り／下り判定の対象にしない
-# （ポール合計2つの統合停留所も同じ）。
+# 偏った場合にそのポールの方向候補とする。
+# - 非統合の2ポール停留所: 2ポールが上り／下りの対になった場合
+#   だけ判定する（従来通り）。
+# - 統合停留所: 統合元の基礎IDごとに判定する。2ポールの基礎IDは
+#   対になった場合だけ、1ポール・3ポール以上の基礎IDはポール
+#   ごとに候補を採用する（まとめ／すべての2文字記号は
+#   頭1文字＋上／下、例: 二上・楡下・前上・北下）。
+# - 2ポールで証拠判定できなかった場合（両方向とも中心経由で
+#   証拠にならない呉服町・商工会議所前型など）は、桜町
+#   バスターミナルまでのバス停数（停車後に桜町へ着くまでの
+#   stop_sequence 差の中央値）が少ない方を上り、多い方を下りと
+#   する。両ポールとも桜町へ着く便があり、中央値が異なる場合
+#   だけ判定する。
+# 判定できないポールは従来通り A・B 表示。
 POLE_DIRECTION_PURITY = 0.8
 
 
-def compute_pole_directions(bases, merged_members, evidence):
-    """{ポールID: "上り"/"下り"} を返す（判定できた停留所分のみ）。"""
-    out = {}
-    for base, poles in bases.items():
-        if len(poles) != 2 or base in merged_members:
-            continue
-        dirs = []
-        for pole in poles:
-            up, down = evidence.get(pole, (0, 0))
-            total = up + down
-            if total and up / total >= POLE_DIRECTION_PURITY and up > down:
-                dirs.append("上り")
-            elif total and down / total >= POLE_DIRECTION_PURITY and down > up:
-                dirs.append("下り")
-            else:
-                dirs.append(None)
+def _median(values):
+    if not values:
+        return None
+    ordered = sorted(values)
+    n = len(ordered)
+    return (ordered[n // 2] if n % 2
+            else (ordered[n // 2 - 1] + ordered[n // 2]) / 2)
+
+
+def compute_pole_directions(bases, merged_groups, evidence,
+                            sakura_distances):
+    """({ポールID: "上り"/"下り"}, 統計dict) を返す。
+
+    bases: 県内基礎ID -> [ポールID]。merged_groups: 統合グループ
+    （members を持つ dict）のリスト。evidence: ポール ->
+    [上り証拠便数, 下り証拠便数]。sakura_distances: ポール ->
+    [桜町までの stop_sequence 差]（停車後に桜町へ着く便分）。
+    """
+    merged_members = {m for g in merged_groups for m in g["members"]}
+
+    def candidate(pole):
+        up, down = evidence.get(pole, (0, 0))
+        total = up + down
+        if total and up / total >= POLE_DIRECTION_PURITY and up > down:
+            return "上り"
+        if total and down / total >= POLE_DIRECTION_PURITY and down > up:
+            return "下り"
+        return None
+
+    def decide_pair(poles):
+        """2ポールの (dirs, 判定方法) を返す。判定不能は (None, None)。"""
+        dirs = [candidate(pole) for pole in poles]
         if set(dirs) == {"上り", "下り"}:
+            return dirs, "evidence"
+        medians = [_median(sakura_distances.get(pole, []))
+                   for pole in poles]
+        if (medians[0] is not None and medians[1] is not None
+                and medians[0] != medians[1]):
+            up_index = 0 if medians[0] < medians[1] else 1
+            dirs = ["下り", "下り"]
+            dirs[up_index] = "上り"
+            return dirs, "sakura-stops"
+        return None, None
+
+    out = {}
+    stats = {
+        "twoPole": 0, "twoPoleDirected": 0,
+        "twoPoleEvidence": 0, "twoPoleSakuraStops": 0,
+        "mergedGroups": len(merged_groups),
+        "mergedPoles": 0, "mergedDirectedPoles": 0,
+        "mergedDirectedGroups": 0,
+        "mergedEvidencePoles": 0, "mergedSakuraStopsPoles": 0,
+    }
+    # 非統合の2ポール停留所
+    for base, poles in bases.items():
+        if base in merged_members or len(poles) != 2:
+            continue
+        stats["twoPole"] += 1
+        dirs, method = decide_pair(poles)
+        if dirs:
+            stats["twoPoleDirected"] += 1
+            stats["twoPoleEvidence" if method == "evidence"
+                  else "twoPoleSakuraStops"] += 1
             for pole, d in zip(poles, dirs):
                 out[pole] = d
-    return out
-
+    # 統合停留所（統合元の基礎IDごとに判定）
+    for group in merged_groups:
+        group_directed = 0
+        for member in group["members"]:
+            poles = bases.get(member, [])
+            stats["mergedPoles"] += len(poles)
+            if len(poles) == 2:
+                dirs, method = decide_pair(poles)
+                if dirs:
+                    for pole, d in zip(poles, dirs):
+                        out[pole] = d
+                    group_directed += len(poles)
+                    stats["mergedEvidencePoles" if method == "evidence"
+                          else "mergedSakuraStopsPoles"] += len(poles)
+            elif poles:
+                for pole in poles:
+                    d = candidate(pole)
+                    if d:
+                        out[pole] = d
+                        group_directed += 1
+                        stats["mergedEvidencePoles"] += 1
+        stats["mergedDirectedPoles"] += group_directed
+        if group_directed:
+            stats["mergedDirectedGroups"] += 1
+    return out, stats
 
 _prefecture_rings = None
 _prefecture_bboxes = None
@@ -2044,6 +2124,7 @@ def main():
     shard_fares = {}      # 基礎ID -> {"<op>:<rid>|<pole>": {dest: 円}}
     count_by_base = {}    # 基礎ID -> 当日乗車可能便数（GTFS＋参考行）
     pole_dir_evidence = {}  # ポール -> [上り証拠便数, 下り証拠便数]（全便）
+    pole_sakura_distances = {}  # ポール -> [桜町までのseq差]（全便）
     yamabiko_fares_by_pole = {}  # やまびこ号途中発運賃（産交 fare_rules）
 
     for op in OPERATORS:
@@ -2132,6 +2213,7 @@ def main():
         seq = {}
         cat_info = {}  # trip_id -> [最小seq行, 最大seq行, 市内停留所あり]
         center_range = {}  # trip_id -> [中心停留所の最小seq, 最大seq]
+        sakura_seqs = {}  # trip_id -> [桜町BTのseq]（上り／下り判定用）
         stop_time_rows = rows(files, "stop_times.txt")
         for r in stop_time_rows:
             tid = r["trip_id"]
@@ -2146,6 +2228,8 @@ def main():
                     info[1] = r
                 if not info[2] and stop_in_city.get(r["stop_id"]):
                     info[2] = True
+                if parent_of(r["stop_id"]) == "100002":
+                    sakura_seqs.setdefault(tid, []).append(sq)
                 if parent_of(r["stop_id"]) in TARGET_PARENTS:
                     cr = center_range.get(tid)
                     if cr is None:
@@ -2160,11 +2244,20 @@ def main():
         # 上り／下り証拠（全便）: 停車後に中心を通り前を通らない便は
         # 上り証拠、停車前に中心を通り後を通らない便は下り証拠。
         # 中心を前後とも通る便・通らない便は証拠にしない。
+        # あわせて、証拠判定できない2ポール停留所の判定用に、停車後
+        # に桜町BTへ着くまでの stop_sequence 差（バス停数）を集める。
         for r in stop_time_rows:
-            cr = center_range.get(r["trip_id"])
-            if cr is None or parent_of(r["stop_id"]) in TARGET_PARENTS:
+            if parent_of(r["stop_id"]) in TARGET_PARENTS:
                 continue
             sq = int(r["stop_sequence"])
+            sakura_after = [x for x in sakura_seqs.get(r["trip_id"], [])
+                            if x > sq]
+            if sakura_after:
+                pole_sakura_distances.setdefault(
+                    r["stop_id"], []).append(min(sakura_after) - sq)
+            cr = center_range.get(r["trip_id"])
+            if cr is None:
+                continue
             earlier = cr[0] < sq
             later = cr[1] > sq
             if earlier == later:
@@ -2585,23 +2678,24 @@ def main():
             for m in group["members"]) + " edges=" + ", ".join(
             f"{a}-{b}:{d:.0f}m" for a, b, d in group["edges"]),
             file=sys.stderr)
-    # ポール2つの停留所の上り／下り判定（統合停留所は対象外で
-    # 2文字記号を優先。県内停留所だけ数える）
-    pole_directions = compute_pole_directions(
+    # 上り／下り判定（非統合2ポール＋統合停留所。県内停留所だけ
+    # 数える。証拠判定できない2ポールは桜町までのバス停数が
+    # 少ない方を上りとする）
+    pole_directions, dir_stats = compute_pole_directions(
         {b: bases[b] for b in in_pref_bases},
-        set(merge_by_member), pole_dir_evidence)
-    two_pole_bases = [b for b in in_pref_bases
-                      if len(bases[b]) == 2 and b not in merge_by_member]
-    two_pole_directed = sum(
-        1 for b in two_pole_bases
-        if any(p in pole_directions for p in bases[b]))
-    merged_two_pole = sum(
-        1 for g in merged_groups
-        if sum(len(bases[m]) for m in g["members"]) == 2)
-    print(f"pole directions: two-pole={len(two_pole_bases)} "
-          f"directed={two_pole_directed} "
-          f"undirected={len(two_pole_bases) - two_pole_directed} "
-          f"merged-two-pole={merged_two_pole}", file=sys.stderr)
+        merged_groups, pole_dir_evidence, pole_sakura_distances)
+    print(f"pole directions: two-pole={dir_stats['twoPole']} "
+          f"directed={dir_stats['twoPoleDirected']} "
+          f"(evidence={dir_stats['twoPoleEvidence']} "
+          f"sakura-stops={dir_stats['twoPoleSakuraStops']}) "
+          f"undirected={dir_stats['twoPole'] - dir_stats['twoPoleDirected']} "
+          f"merged-groups={dir_stats['mergedGroups']} "
+          f"merged-directed-groups={dir_stats['mergedDirectedGroups']} "
+          f"merged-poles={dir_stats['mergedPoles']} "
+          f"merged-directed-poles={dir_stats['mergedDirectedPoles']} "
+          f"(evidence={dir_stats['mergedEvidencePoles']} "
+          f"sakura-stops={dir_stats['mergedSakuraStopsPoles']})",
+          file=sys.stderr)
     replica_bases = set(in_pref_bases) | set(merge_by_member)
     canonical = build_reference_canonical(target, yamabiko_gtfs_present)
     replicas = build_reference_replicas(
@@ -2633,9 +2727,11 @@ def main():
         "referenceCanonical": len(canonical),
         "referenceReplicas": len(replicas),
         "mergedStops": len(merged_groups),
-        "twoPoleStops": len(two_pole_bases),
-        "twoPoleDirected": two_pole_directed,
-        "mergedTwoPoleStops": merged_two_pole,
+        "twoPoleStops": dir_stats["twoPole"],
+        "twoPoleDirected": dir_stats["twoPoleDirected"],
+        "twoPoleSakuraStops": dir_stats["twoPoleSakuraStops"],
+        "mergedDirectedGroups": dir_stats["mergedDirectedGroups"],
+        "mergedDirectedPoles": dir_stats["mergedDirectedPoles"],
         "mergedMembers": sum(len(g["members"]) for g in merged_groups),
     }
     print(f"arbitrary: bases={len(bases)} inPref={len(in_pref_bases)} "
@@ -2726,9 +2822,10 @@ def main():
         # 自作停留所（益城・人吉IC・八代IC・新八代駅東口）の方面ラベル。GTFSポールには無い
         if info.get("direction"):
             obj["direction"] = info["direction"]
-        # ポール2つの停留所の上り／下り（判定できた場合のみ。
-        # まとめ／すべてでは頭1文字「上」「下」、乗り場別では
-        # 「上り」「下り」と表示する）
+        # 上り／下り（判定できた場合のみ。非統合2ポールは
+        # まとめ／すべてで「上」「下」、統合停留所は2文字記号の
+        # 2文字目が「上」「下」、ポールごとのタブでは「上り」
+        # 「下り」が分かる形で表示する）
         if pole in pole_directions:
             obj["dir"] = pole_directions[pole]
         # 統合停留所のポール区別（括弧内・短縮記号・表示順・元の基礎ID）
