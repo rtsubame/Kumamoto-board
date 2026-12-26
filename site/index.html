@@ -69,21 +69,33 @@
   .chip.term { padding: 0.375rem 0.5rem; font-size: 0.8125rem; font-weight: 900; }
   @media (min-width: 1024px) { .chip.term { padding: 0.5rem 0.75rem; font-size: 0.9375rem; } }
   .chip.active { background: var(--accent-solid); color: var(--on-accent); border-color: var(--accent-solid); }
-  /* ヘッダー3択セグメント（桜町バスターミナル／熊本駅前／遅延ランキング）。
-     ラベル長に比例した配分にし、390px幅でも3ラベルが収まるようにする
-     （390px: 内容幅366px−隙間12px=354pxを1.35:0.8:1.05で分けると
-     約149/89/116px。最長ラベル「桜町バスターミナル」9文字は
-     0.75remで108px＋余白6px=114pxに収まる）。狭幅では一段小さくする */
+  /* ヘッダー4択セグメント（桜町バスターミナル／熊本駅前／その他の
+     停留所／遅延ランキング）。スマホ幅では桜町BT／熊本駅前／
+     停留所検索／ランキングと短縮し、PC幅では正式名を出す。
+     ラベル長に比例した配分にし、390px幅でも4ラベルが収まるように
+     する（内容幅366px−隙間18px=348pxを0.85:0.85:1:1で分けると
+     約80/80/94/94px。短縮ラベル最長5文字は0.75remで60px＋
+     余白6px=66pxに収まる）。狭幅では一段小さくする */
   #stop-tabs { overflow-x: visible; }
-  #stop-tabs .chip.term { flex: 1 1 0; min-width: 0; text-align: center; padding-left: 0.25rem; padding-right: 0.25rem; }
-  #stop-tabs .chip.term[data-stop="100002"] { flex: 1.35 1 0; }
-  #stop-tabs .chip.term[data-stop="100339"] { flex: 0.8 1 0; }
-  #stop-tabs .chip.term[data-ranking] { flex: 1.05 1 0; }
+  #stop-tabs .chip.term { flex: 1 1 0; min-width: 0; text-align: center; padding-left: 0.25rem; padding-right: 0.25rem; white-space: nowrap; overflow: hidden; }
+  #stop-tabs .chip.term[data-stop="100002"] { flex: 0.85 1 0; }
+  #stop-tabs .chip.term[data-stop="100339"] { flex: 0.85 1 0; }
+  #stop-tabs .chip.term[data-other] { flex: 1 1 0; }
+  #stop-tabs .chip.term[data-ranking] { flex: 1 1 0; }
+  #stop-tabs .term-full { display: none; }
+  @media (min-width: 1024px) {
+    #stop-tabs .term-full { display: inline; }
+    #stop-tabs .term-short { display: none; }
+    #stop-tabs .chip.term[data-stop="100002"] { flex: 1.35 1 0; }
+    #stop-tabs .chip.term[data-stop="100339"] { flex: 0.8 1 0; }
+    #stop-tabs .chip.term[data-other] { flex: 1.05 1 0; }
+    #stop-tabs .chip.term[data-ranking] { flex: 1.05 1 0; }
+  }
   @media (max-width: 419px) {
     #stop-tabs .chip.term { font-size: 0.75rem; padding-left: 0.125rem; padding-right: 0.125rem; }
   }
   @media (max-width: 359px) {
-    #stop-tabs .chip.term { font-size: 0.6875rem; }
+    #stop-tabs .chip.term { font-size: 0.625rem; }
   }
 
   main { padding: 0.5rem 0.75rem 1.5rem; }
@@ -445,6 +457,42 @@
   .final-sub { color: var(--dim); font-size: 0.8125rem; margin-top: 0.375rem; }
   .transfer-head { font-size: 0.8125rem; font-weight: 900; line-height: 1.25rem; color: var(--accent); margin: 0.375rem 0 0.125rem; }
   @media (min-width: 420px) { .transfer-head { font-size: 0.875rem; } }
+
+  /* ===== その他の停留所（検索・停留所ページ） ===== */
+  .stop-search { padding-top: 0.25rem; }
+  #stop-search-input { width: 100%; box-sizing: border-box; background: var(--surface-raised); color: var(--text); border: 1px solid var(--border); border-radius: var(--radius); padding: 0.625rem 0.75rem; font-size: 1rem; font-family: inherit; }
+  .stop-section-head { font-size: 0.875rem; font-weight: 900; color: var(--accent); margin: 1rem 0 0.25rem; }
+  .stop-result { display: flex; align-items: center; gap: 0.5rem; padding: 0.5rem 0.375rem; border-bottom: 1px solid var(--border); cursor: pointer; }
+  .stop-result-main { flex: 1 1 auto; min-width: 0; display: flex; flex-direction: column; gap: 0.125rem; }
+  .stop-result-name { font-weight: 700; overflow-wrap: anywhere; }
+  .stop-result-meta { display: flex; align-items: center; gap: 0.375rem; flex-wrap: wrap; }
+  .stop-op-chip { border: 1px solid var(--text); padding: 0 0.25rem; font-size: 0.625rem; font-weight: 700; line-height: 1rem; white-space: nowrap; }
+  .stop-result-count { color: var(--dim); font-size: 0.75rem; }
+  .stop-search-note { color: var(--dim); font-size: 0.75rem; padding: 0.5rem 0.25rem; line-height: 1.6; }
+  .star-btn { flex: 0 0 auto; background: none; border: none; color: var(--dim); font-size: 1.375rem; line-height: 1; padding: 0.25rem 0.375rem; min-height: 2.5rem; }
+  .star-btn.fav { color: var(--emph); }
+  .fav-notice { background: var(--held-bg); border: 1px solid var(--accent); border-radius: var(--radius); padding: 0.5rem 0.625rem; font-size: 0.8125rem; margin: 0.5rem 0; }
+  .stop-page-head { display: flex; align-items: center; gap: 0.625rem; padding: 0.375rem 0 0.5rem; }
+  .stop-page-head h2 { flex: 1 1 auto; min-width: 0; font-size: 1.25rem; font-weight: 900; margin: 0; overflow-wrap: anywhere; }
+  .stop-paren { color: var(--dim); font-size: 0.75rem; font-weight: 400; margin-left: 0.25rem; }
+  .pole-head { display: flex; align-items: center; gap: 0.5rem; padding: 0.4375rem 0.5rem; border-bottom: 1px solid var(--border); background: var(--surface); }
+  .pole-sym { flex: 0 0 auto; min-width: 1.75rem; height: 1.75rem; padding: 0 0.25rem; background: var(--surface-raised); color: var(--accent); display: inline-flex; align-items: center; justify-content: center; font-size: 1rem; font-weight: 900; }
+  .pole-platform { flex: 0 0 auto; font-weight: 900; font-size: 0.8125rem; white-space: nowrap; }
+  .pole-dir { flex: 1 1 auto; min-width: 0; font-weight: 700; font-size: 0.875rem; overflow-wrap: anywhere; }
+  .pole-map { flex: 0 0 auto; color: var(--accent); font-size: 0.75rem; font-weight: 700; text-decoration: none; border: 1px solid var(--accent); border-radius: 0.375rem; padding: 0.25rem 0.5rem; }
+  .pole-section { display: block; }
+  .pole-block { border-bottom: 3px solid var(--separator); }
+  .pole-badge.pole-symbol { width: 2rem; }
+  @media (min-width: 640px) { .pole-badge.pole-symbol { width: 2.25rem; } }
+  .pole-map-link { flex: 0 0 auto; text-decoration: none; color: inherit; }
+  .rail-link { text-decoration: none; display: block; }
+  .pf-rail .rail-map { font-size: 0.5625rem; font-weight: 700; color: var(--accent); margin-top: 0.125rem; }
+  /* 降車専用・終点到着（着便）: 既定非表示、切替ONで薄い行＋着バッジ */
+  .arrival-note { display: flex; align-items: center; gap: 0.625rem; flex-wrap: wrap; color: var(--dim); font-size: 0.75rem; padding: 0.375rem 0.25rem; }
+  .arrival-note .arrival-toggle { margin-left: auto; }
+  .arr-badge { flex: 0 0 auto; border: 1px solid var(--dim); color: var(--dim); padding: 0 0.375rem; font-size: var(--badge-fs); font-weight: 900; line-height: 1rem; white-space: nowrap; }
+  .row.arrival-row { opacity: 0.65; }
+  .row.arrival-row.departed { opacity: 0.45; }
 
   /* ===== 時刻表読み取り便ウォーターマーク ===== */
   .ref-row { position: relative; overflow: hidden; }
@@ -910,6 +958,9 @@
           <p><strong>表示テーマ：</strong>ヘッダーで切替、選択は端末に保存。</p>
           <p><strong>まとめ：</strong>のりばごとに定刻順の次1便。定刻5分以内は全便表示（予測で追加・並替なし）。終了のりばは「本日分は終了しました」。</p>
           <p><strong>すべて・のりば別：</strong>1日全便。開いた時は定刻順の最初の未発車位置から。全便発車後は末尾に最終便案内。</p>
+          <p><strong>その他の停留所：</strong>ヘッダーの「停留所検索」から停留所名・読みで検索。お気に入り（最大10件）と最近見た停留所（5件）を端末に保存し、前回開いていた停留所を復元します。まとめは乗り場（ポール）ごとに記号（A・B・C…）と方向ラベルで分け、表示便数はポール数で変わります（発車予測5分以内は全部表示）。「地図」で乗り場の位置をGoogleマップで開けます（桜町BT・熊本駅前ののりばも同様）。</p>
+          <p><strong>益城・人吉IC：</strong>高速バスの益城・人吉ICはGTFSに収録が無いため、公式時刻表と国土交通省「国土数値情報 高速バス停留所データ」（CC BY 4.0）の座標から作った停留所です。座標は上下線集約点で、乗り場ごとの位置ではありません。</p>
+          <p><strong>降車専用・終点到着：</strong>既定では表示せず件数だけ注記します。注記の「着便」切替をONにすると、すべて／乗り場別に「着」バッジ付きの薄い行で到着予測時刻を表示します（まとめには出ません）。切替は端末に保存します。</p>
           <p><strong>デバッグモード：</strong>15秒記録・13時間保持から12時間前を再現（現在−12時間以前で最も近い記録、再現時刻はバナー表示）。前運行日の時刻表も紐付け保持。記録なし（開始前・深夜終了後）は再現不可と表示。非保存・開くたびOFF。</p>
         </div>
       </div>

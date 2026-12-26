@@ -129,6 +129,13 @@
 実績蓄積 Worker（actuals-worker/）が運行日ごとに1回取得し、
 GTFS-RT の遅れ（秒）を表示時刻同士の差（分）へ換算したり、
 最大遅れの停留所名・定刻や始発／終点情報を補完したりするのに使う。
+
+あわせて任意停留所発車案内用に、--out と同じディレクトリへ
+stops-index.json（県内停留所の検索索引）・trips-all.json
+（当日の全GTFS便＋時刻表読み取り便の停車停留所別複製）・
+stops/<基礎ID>.json（県内全基礎ID分の発車一覧＋その停留所発
+運賃シャード）も書き出す。形式・判定は preprocess/README.md
+参照。現行 data.json / ranking.json の形式・判定は変えない。
 """
 import argparse
 import csv
@@ -137,8 +144,10 @@ import gzip
 import hashlib
 import io
 import json
+import math
 import os
 import re
+import shutil
 import sys
 import time
 import unicodedata
@@ -466,6 +475,107 @@ def point_in_kumamoto_city(lat, lon):
     return inside
 
 
+# ---------------------------------------------------------------------------
+# 任意停留所（stops-index / trips-all / stops/<基礎ID> シャード）用
+
+def parent_of(stop_id):
+    """ポール stop_id の基礎ID（"100004_3" -> "100004"）。"""
+    return (stop_id or "").split("_", 1)[0]
+
+
+def pole_suffix(stop_id):
+    """ポール stop_id の枝番文字列（"100004_3" -> "3"、無ければ ""）。"""
+    sid = stop_id or ""
+    return sid.rsplit("_", 1)[-1] if "_" in sid else ""
+
+
+_prefecture_rings = None
+_prefecture_bboxes = None
+_prefecture_buffer_m = 300
+
+
+def prefecture_rings():
+    global _prefecture_rings, _prefecture_bboxes, _prefecture_buffer_m
+    if _prefecture_rings is None:
+        here = os.path.dirname(os.path.abspath(__file__))
+        with open(os.path.join(here, "kumamoto_prefecture_boundary.json"),
+                  encoding="utf-8") as f:
+            data = json.load(f)
+        _prefecture_rings = data["rings"]
+        _prefecture_buffer_m = data.get("bufferM", 300)
+        _prefecture_bboxes = [
+            (min(x for x, _y in ring), min(y for _x, y in ring),
+             max(x for x, _y in ring), max(y for _x, y in ring))
+            for ring in _prefecture_rings
+        ]
+    return _prefecture_rings
+
+
+def point_in_kumamoto_prefecture(lat, lon):
+    """停留所座標（度）が熊本県内か。県域ポリゴン内、または境界から
+    300m以内を県内とする（kumamoto_prefecture_boundary.json の
+    judgement 参照。海岸部の簡略化誤差を吸収しつつ、最も近い真の
+    県外停留所とは分かれる幅）。座標が無い・0の場合は推測で除外
+    しないため県内扱い（True）にする。スペース版
+    pointInKumamotoPrefecture と同判定。"""
+    try:
+        lat_f = float(lat)
+        lon_f = float(lon)
+    except (TypeError, ValueError):
+        return True
+    if lat_f == 0 or lon_f == 0:
+        return True
+    rings = prefecture_rings()
+    x = lon_f * 100000
+    y = lat_f * 100000
+    margin = 400  # 約300m分を E5 単位で多めに取った bbox 前段絞り込み
+    kx = 111320 * math.cos(math.radians(lat_f))
+    ky = 110540
+    for ring, bbox in zip(rings, _prefecture_bboxes):
+        if (x < bbox[0] - margin or x > bbox[2] + margin
+                or y < bbox[1] - margin or y > bbox[3] + margin):
+            continue
+        inside = False
+        min_dist_m = math.inf
+        for i in range(len(ring)):
+            x1, y1 = ring[i]
+            x2, y2 = ring[(i + 1) % len(ring)]
+            if (y1 > y) != (y2 > y):
+                cross_x = (x2 - x1) * (y - y1) / (y2 - y1) + x1
+                if x < cross_x:
+                    inside = not inside
+            ax = (x1 - x) / 100000 * kx
+            ay = (y1 - y) / 100000 * ky
+            bx = (x2 - x) / 100000 * kx
+            by = (y2 - y) / 100000 * ky
+            dx = bx - ax
+            dy = by - ay
+            len_sq = dx * dx + dy * dy
+            t = 0.0 if len_sq == 0 else max(
+                0.0, min(1.0, -(ax * dx + ay * dy) / len_sq))
+            dist = math.hypot(ax + t * dx, ay + t * dy)
+            if dist < min_dist_m:
+                min_dist_m = dist
+        if inside or min_dist_m <= _prefecture_buffer_m:
+            return True
+    return False
+
+
+_reference_stops = None
+
+
+def reference_stops_data():
+    """reference_stops.json（参考行の停留所名→ポール対応・途中発運賃・
+    光の森産交発着ひのくに号）。"""
+    global _reference_stops
+    if _reference_stops is None:
+        here = os.path.dirname(os.path.abspath(__file__))
+        with open(os.path.join(here, "reference_stops.json"),
+                  encoding="utf-8") as f:
+            _reference_stops = json.load(f)
+    return _reference_stops
+
+
 def ranking_category(label, raw_code, long_name, parent_route_id,
                      stop_coords=(), has_city_stop=None):
     """便の区分を返す。stop_coords は [(lat, lon), ...]（停車順）。
@@ -508,22 +618,41 @@ def ranking_cat_signature(op, raw_code, origin, origin_time, dest, dest_time):
 # ---------------------------------------------------------------------------
 # 経由地（スペース版 computeViaPoints の移植）
 
+_norm_place_cache = {}
+
+
 def norm_place_name(s):
-    s = re.sub(r"\s+", "", s or "")
-    s = re.sub(r"[（(][^）)]*[）)]$", "", s)
-    s = unicodedata.normalize("NFKC", s)
-    return s.replace("ッ", "ツ").replace("っ", "つ")
+    hit = _norm_place_cache.get(s)
+    if hit is None:
+        t = re.sub(r"\s+", "", s or "")
+        t = re.sub(r"[（(][^）)]*[）)]$", "", t)
+        t = unicodedata.normalize("NFKC", t)
+        hit = t.replace("ッ", "ツ").replace("っ", "つ")
+        _norm_place_cache[s] = hit
+    return hit
+
+
+_place_matches_cache = {}
 
 
 def place_matches(point, stop_name):
-    p = norm_place_name(point)
-    s = norm_place_name(stop_name)
-    if not p or not s:
-        return False
-    return s == p or s.startswith(p) or p.startswith(s) or (len(p) >= 2 and p in s)
+    key = (point, stop_name)
+    hit = _place_matches_cache.get(key)
+    if hit is None:
+        p = norm_place_name(point)
+        s = norm_place_name(stop_name)
+        hit = bool(p and s and (s == p or s.startswith(p)
+                                or p.startswith(s)
+                                or (len(p) >= 2 and p in s)))
+        _place_matches_cache[key] = hit
+    return hit
 
 
 def is_anchor_point(point, anchor):
+    # anchor は "sakuramachi" / "ekimae" / None（任意停留所。
+    # 桜町BT・熊本駅前も経由地として残す）
+    if anchor is None:
+        return False
     n = norm_place_name(point)
     if anchor == "sakuramachi":
         return n in ("桜町バスターミナル", "熊本桜町バスターミナル", "桜町BT")
@@ -533,7 +662,13 @@ def is_anchor_point(point, anchor):
 NON_PLACE_POINTS = {"高速道路", "SNS", "各停", "急行", "快速", "直行", "ノンストップ", "深夜"}
 
 
+_route_points_cache = {}
+
+
 def route_points(route_long):
+    hit = _route_points_cache.get(route_long)
+    if hit is not None:
+        return list(hit)
     idx = route_long.find("：")
     summary = route_long[idx + 1:] if 0 < idx <= 14 else route_long
     points = []
@@ -542,6 +677,7 @@ def route_points(route_long):
             t = p.strip()
             if t and t not in NON_PLACE_POINTS:
                 points.append(t)
+    _route_points_cache[route_long] = tuple(points)
     return points
 
 
@@ -621,6 +757,33 @@ def compute_via(route_long, headsign, stop_names_seq, boarding_idx, anchor):
             seen.add(p)
             out.append(p)
     return out
+
+
+# 経由地・種別バッジは乗車ポールごとに解決するが、同じ停車パターンの
+# 便（時刻違い）が大量にあるため、パターン単位でキャッシュする
+# （任意停留所用に全ポール分を計算するため）。
+_via_cache = {}
+_badge_cache = {}
+
+
+def compute_via_cached(route_long, headsign, names_seq_tuple, boarding_idx, anchor):
+    key = (route_long, headsign, names_seq_tuple, boarding_idx, anchor)
+    hit = _via_cache.get(key)
+    if hit is None:
+        hit = tuple(compute_via(route_long, headsign,
+                                list(names_seq_tuple), boarding_idx, anchor))
+        _via_cache[key] = hit
+    return list(hit)
+
+
+def service_badge_cached(route_long, headsign, names_seq_tuple, boarding_idx,
+                         operator_name):
+    key = (route_long, headsign, names_seq_tuple, boarding_idx, operator_name)
+    if key not in _badge_cache:
+        _badge_cache[key] = service_badge_gtfs(
+            route_long, headsign,
+            list(names_seq_tuple[boarding_idx + 1:]), operator_name)
+    return _badge_cache[key]
 
 
 # 路線名の経由地表示に載っている地点を、便の実際の停留所へ解決する
@@ -1042,10 +1205,11 @@ def build_reference_trips(target, yamabiko_gtfs_present=False):
     return trips, caution
 
 
-def extract_fares(files, anchor_stop_ids, serving_route_ids):
-    """fare_attributes/fare_rules から (route_id, 乗車停留所) -> {降車停留所: 価格} を抽出。
-    origin が対象ターミナルのポールで、route がターミナルに停まる便を持つものだけ。
-    同一三つ組に異なる価格がある場合はその三つ組を破棄する（推測で選ばない）。"""
+def fare_tables(files):
+    """fare_attributes/fare_rules を一度だけ解析して
+    (価格辞書, fare_rules行リスト) を返す。運賃抽出を事業者ごとに
+    複数回行うため（対象ターミナル分・シャード分・やまびこ号分）、
+    CSV再解析を避ける。"""
     price_by_fare = {}
     for r in rows(files, "fare_attributes.txt"):
         try:
@@ -1054,11 +1218,19 @@ def extract_fares(files, anchor_stop_ids, serving_route_ids):
             continue
         if r.get("fare_id"):
             price_by_fare[r["fare_id"]] = price
+    return price_by_fare, rows(files, "fare_rules.txt")
+
+
+def extract_fares(files, anchor_stop_ids, serving_route_ids, tables=None):
+    """fare_attributes/fare_rules から (route_id, 乗車停留所) -> {降車停留所: 価格} を抽出。
+    origin が対象ターミナルのポールで、route がターミナルに停まる便を持つものだけ。
+    同一三つ組に異なる価格がある場合はその三つ組を破棄する（推測で選ばない）。"""
+    price_by_fare, fare_rules = tables if tables is not None else fare_tables(files)
     if not price_by_fare:
         return {}
     acc = {}
     conflicts = set()
-    for r in rows(files, "fare_rules.txt"):
+    for r in fare_rules:
         origin = r.get("origin_id") or ""
         if origin not in anchor_stop_ids:
             continue
@@ -1079,6 +1251,321 @@ def extract_fares(files, anchor_stop_ids, serving_route_ids):
         if key in acc:
             acc[key].pop(dest, None)
     return {k: v for k, v in acc.items() if v}
+
+
+def extract_fares_for_poles(files, route_ids_by_pole, tables=None):
+    """シャード運賃用: origin ポールごとに、そのポールに当日停車する
+    route の fare_rules だけを抽出する。戻り値は extract_fares と同じ
+    {"<route_id>|<origin>": {<dest>: 価格}}。同一三つ組に異なる価格が
+    ある場合はその三つ組を破棄する（推測で選ばない）。"""
+    price_by_fare, fare_rules = tables if tables is not None else fare_tables(files)
+    if not price_by_fare:
+        return {}
+    acc = {}
+    conflicts = set()
+    for r in fare_rules:
+        origin = r.get("origin_id") or ""
+        route_id = r.get("route_id") or ""
+        if route_id not in route_ids_by_pole.get(origin, ()):
+            continue
+        dest = r.get("destination_id") or ""
+        price = price_by_fare.get(r.get("fare_id") or "")
+        if not dest or price is None:
+            continue
+        key = f"{route_id}|{origin}"
+        cur = acc.get(key, {}).get(dest)
+        if cur is not None and cur != price:
+            conflicts.add((key, dest))
+            continue
+        acc.setdefault(key, {})[dest] = price
+    for key, dest in conflicts:
+        if key in acc:
+            acc[key].pop(dest, None)
+    return {k: v for k, v in acc.items() if v}
+
+
+def build_reference_canonical(target, yamabiko_gtfs_present=False):
+    """任意停留所用の参考行「正本」一覧を生成する。
+
+    data.json 用の build_reference_trips は桜町BT版と熊本駅前版を
+    別々に持つ（各ターミナルでは seq のポールで絞るため重複しない）
+    が、任意停留所では同一便が二重に出てしまうため、こちらは
+    桜町BT版（reference_data.json routes）の停車列を正本とし、
+    熊本駅前版は同一便の別表現として使わない（駅前停車は正本の
+    停車列に含まれる。きりしま号14:30・16:30発のように駅前に
+    停まらない便は正本にも駅前が無い）。日付パターン判定
+    （平日/土日祝・ひのくに号年末年始・運航会社交代・復便）は
+    build_reference_trips の桜町BT版と同一。
+    あわせて光の森産交発着ひのくに号（reference_stops.json）と
+    熊学ライナー往路・復路（kumagaku_liner.json）を含める。
+    熊学ライナー往路は公式PDFに途中停留所時刻が無く直行のため
+    熊本駅前のみ、復路は熊本学園大学構内発時刻のみ公表で
+    水道町（降車のみ）・熊本駅前着の時刻は無い（推測しない）。
+
+    各要素: {idBase, idKey, op, route, routeFull, dest, headsign,
+             originSec, badge, note?,
+             faresBt, faresEk, faresByOrigin, yamabikoGtfsFares,
+             stops: [{n, t(秒|None), b, pole|None, pass?, mark?,
+                      nextDay?}]}
+    pole は reference_stops.json の対応表で解決した GTFS ポール
+    （益城・人吉IC は GTFS に無いため公式情報から作った自作停留所
+    ref-mashiki / ref-hitoyoshi-ic の下り側ポール。syntheticStops
+    参照）。
+    対応表に無い停留所名は pole=None で、任意停留所表示には出ない
+    （大野インターは大分県内の県外バス停、八代IC は今回対象外。
+    reference_stops.json の unmappedNotes 参照）。
+    """
+    here = os.path.dirname(os.path.abspath(__file__))
+    with open(os.path.join(here, "reference_data.json"), encoding="utf-8") as f:
+        refdata = json.load(f)
+    with open(os.path.join(here, "reference_data_ekimae.json"), encoding="utf-8") as f:
+        ekdata = json.load(f)
+    refstops = reference_stops_data()
+    stop_pole = refstops["stopPole"]
+    ymd = target.strftime("%Y%m%d")
+    weekend = is_weekend_pattern(target)
+    hinokuni_weekend = weekend or ymd in HINOKUNI_YEAR_END_WEEKEND_DATES
+    out = []
+
+    # --- 都市間高速バス（桜町BT版を正本とする） ---
+    for route in refdata["routes"]:
+        id_key = route["idKey"]
+        for trip in route["trips"]:
+            pat = trip.get("pattern", "daily")
+            pat_weekend = hinokuni_weekend if id_key == "nishitetsu-hinokuni" else weekend
+            if pat == "weekday" and pat_weekend:
+                continue
+            if pat == "weekend" and not pat_weekend:
+                continue
+            if (id_key == "nishitetsu-hinokuni" and ymd == "20270101"
+                    and trip["bt"] in HINOKUNI_20270101_CANCELLED_BT):
+                continue
+            if trip.get("from") and target < datetime.date.fromisoformat(trip["from"]):
+                continue
+            if trip.get("fallback") == "yamabiko-revival" and (
+                    target < REVIVAL_DATE or yamabiko_gtfs_present):
+                continue
+            op = trip["op"]
+            if op == "sunrise":
+                op = sunrise_operator(target)
+            elif op == "kagoshima-nangoku":
+                op = kirishima_operator(target, trip["bt"])
+            label = route["routeLabel"]
+            if id_key == "nanpu" and trip["bt"] == NANPU_KAKUTEI_BT:
+                label = "なんぷう号（各停）：熊本桜町バスターミナル → 宮崎駅"
+            badge = service_badge_reference(
+                id_key, trip["bt"], [s["n"] for s in trip["stops"]])
+            stops = []
+            for s in trip["stops"]:
+                if s["n"] == "熊本桜町バスターミナル":
+                    pole = route["stopId"]
+                else:
+                    pole = stop_pole.get(s["n"])
+                stops.append({"n": s["n"], "t": hhmm_to_sec(s.get("t")),
+                              "b": s.get("b"), "pole": pole})
+            ek_fares = ekdata["ekimaeFares"].get(id_key) or (
+                ekdata["ekimaeFares"].get("oita-yamabiko")
+                if id_key == "sanko-yamabiko" else None) or {}
+            out.append({
+                "idBase": f"ref-{id_key}-{ymd}-{trip['bt'].replace(':', '')}",
+                "idKey": id_key,
+                "op": op,
+                "route": ref_short_route(label, badge),
+                "routeFull": label,
+                "dest": route["headsign"],
+                "headsign": route["headsign"],
+                "originSec": stops[0]["t"],
+                "badge": badge,
+                "faresBt": route.get("fares") or {},
+                "faresEk": ek_fares,
+                "faresByOrigin": refstops["faresByOrigin"].get(id_key) or {},
+                "yamabikoGtfsFares": id_key in ("oita-yamabiko", "sanko-yamabiko"),
+                "stops": stops,
+            })
+
+    # --- 光の森産交発着ひのくに号 ---
+    hikari = refstops["hikarinomori"]
+    hikari_weekend = weekend or "20261229" <= ymd <= "20270103"
+    for trip in hikari["trips"]:
+        if trip["pattern"] == "weekday" and hikari_weekend:
+            continue
+        if trip["pattern"] == "weekend" and not hikari_weekend:
+            continue
+        outbound = trip["direction"] == "outbound"
+        label = ("ひのくに号：光の森産交 → 西鉄天神高速バスターミナル"
+                 if outbound else
+                 "ひのくに号：西鉄天神高速バスターミナル → 光の森産交")
+        stops = [{"n": s["n"], "t": hhmm_to_sec(s["t"]), "b": s["b"],
+                  "pole": s["pole"]} for s in trip["stops"]]
+        out.append({
+            "idBase": (f"ref-{hikari['idKey']}-{ymd}-"
+                       f"{trip['stops'][0]['t'].replace(':', '')}"),
+            "idKey": hikari["idKey"],
+            "op": "sankobus",
+            "route": "ひのくに号",
+            "routeFull": label,
+            "dest": stops[-1]["n"],
+            "headsign": stops[-1]["n"],
+            "originSec": stops[0]["t"],
+            "badge": None,
+            "faresBt": {},
+            "faresEk": {},
+            "faresByOrigin": hikari["faresByOrigin"],
+            "yamabikoGtfsFares": False,
+            "stops": stops,
+        })
+
+    # --- 熊学ライナー（往路・復路） ---
+    with open(os.path.join(here, "kumagaku_liner.json"), encoding="utf-8") as f:
+        kuma = json.load(f)
+    service = kumagaku_service_type(target, kuma)
+    if service is not None:
+        outbound = kuma["outbound"]
+        for t in outbound[service]:
+            sec = hhmm_to_sec(t)
+            out.append({
+                "idBase": f"ref-kumagaku-liner-{ymd}-{t.replace(':', '')}",
+                "idKey": "kumagaku-liner",
+                "op": kuma["operator"],
+                "route": kuma["name"],
+                "routeFull": (f"{kuma['name']}（{kuma['routeCode']}）："
+                              f"{outbound['from']} → {outbound['to']}"),
+                "dest": outbound["to"],
+                "headsign": outbound["to"],
+                "originSec": sec,
+                "badge": None,
+                "faresBt": {},
+                "faresEk": {outbound["to"]: kuma["fareAdult"]},
+                "faresByOrigin": {},
+                "yamabikoGtfsFares": False,
+                "stops": [
+                    {"n": outbound["from"], "t": sec, "b": "pickup",
+                     "pole": outbound["fromStopId"]},
+                    {"n": outbound["to"], "t": None, "b": "dropoff",
+                     "pole": None},
+                ],
+            })
+        inbound = kuma["inbound"]
+        for t in inbound[service]:
+            sec = hhmm_to_sec(t)
+            out.append({
+                "idBase": f"ref-kumagaku-liner-inbound-{ymd}-{t.replace(':', '')}",
+                "idKey": "kumagaku-liner-inbound",
+                "op": kuma["operator"],
+                "route": kuma["name"],
+                "routeFull": (f"{kuma['name']}（{kuma['routeCode']}）："
+                              f"{inbound['from']} → {inbound['to']}"),
+                "dest": inbound["to"],
+                "headsign": inbound["to"],
+                "originSec": sec,
+                "badge": None,
+                "note": f"{inbound['from']} {t}発（到着時刻は公表なし）",
+                "faresBt": {},
+                "faresEk": {},
+                "faresByOrigin": {},
+                "yamabikoGtfsFares": False,
+                "stops": [
+                    {"n": inbound["from"], "t": sec, "b": "pickup",
+                     "pole": None},
+                    # 水道町の乗り場ポールは公式資料で確定できないため
+                    # 基礎IDのみで表す（スペース版と同じ扱い）。
+                    {"n": "水道町", "t": None, "b": "dropoff",
+                     "pole": "100004"},
+                    {"n": inbound["to"], "t": None, "b": "dropoff",
+                     "pole": outbound["fromStopId"]},
+                ],
+            })
+    return out
+
+
+def reference_fares_for_origin(canon, stop, yamabiko_fares_by_pole):
+    """正本便の乗車停留所 stop から見た運賃表 {降車停留所名: 円}。
+    桜町BT発は公式運賃表（reference_data.json）、熊本駅前発は
+    reference_data_ekimae.json、途中停留所発は公式運賃表の途中行
+    （reference_stops.json）。やまびこ号の途中発だけ産交GTFS
+    fare_rules（yamabiko_fares_by_pole: {originポール: {降車名: 円}}）。
+    公表が無い区間は含めない（差し引き等の推測はしない）。"""
+    if stop["n"] == "熊本桜町バスターミナル":
+        return canon["faresBt"]
+    if stop["n"] == EKIMAE_STOP_NAME:
+        return canon["faresEk"]
+    if canon["yamabikoGtfsFares"]:
+        return yamabiko_fares_by_pole.get(stop["pole"]) or {}
+    return canon["faresByOrigin"].get(stop["n"]) or {}
+
+
+def build_reference_replicas(canonical, in_pref_bases,
+                             yamabiko_fares_by_pole):
+    """正本便を県内の停車停留所ごとに複製する。
+    戻り値: [(trip_obj, 基礎ID, departure)]。departure の trip
+    （trips-all 内 index）は呼び出し側で付ける。
+    複製は現行 data.json の参考行形式（seq は乗車ポールの1件のみ、
+    詳細は ref）で、id に -@<基礎ID> を付けて一意化し、ref.bi を
+    その停留所に合わせ、ref.stops の運賃をその乗車地から再計算する。
+    降車専用・終点到着の複製には np=[1] を付け、既定の発車案内に
+    出ないようにする（着表示用）。県外停留所分は複製しない
+    （シャードが県内のみのため）。時刻公表の無い停留所
+    （熊学ライナー復路の水道町・熊本駅前）は seq/depSec に始発発車
+    秒を入れ（並び順用）、ref.stops の t は null のまま、note に
+    始発発車と公表なしを明記する。"""
+    out = []
+    for canon in canonical:
+        stops = canon["stops"]
+        for i, stop in enumerate(stops):
+            pole = stop["pole"]
+            if not pole:
+                continue
+            base = parent_of(pole)
+            if base not in in_pref_bases:
+                continue
+            terminal = i == len(stops) - 1
+            arrival = terminal or stop["b"] == "dropoff"
+            sec = stop["t"] if stop["t"] is not None else canon["originSec"]
+            fares = reference_fares_for_origin(
+                canon, stop, yamabiko_fares_by_pole)
+            ref_stops = []
+            for j, s in enumerate(stops):
+                o = {"n": s["n"], "t": s["t"], "b": s["b"]}
+                if s.get("pass"):
+                    o["pass"] = True
+                if s.get("mark"):
+                    o["mark"] = s["mark"]
+                if s.get("nextDay"):
+                    o["nextDay"] = True
+                if (j > i and not s.get("pass")
+                        and s.get("mark") != "no_dropoff"
+                        and s["n"] in fares):
+                    o["fare"] = fares[s["n"]]
+                ref_stops.append(o)
+            trip_obj = {
+                "id": f"{canon['idBase']}-@{base}",
+                "op": canon["op"],
+                "route": canon["route"],
+                "routeFull": canon["routeFull"],
+                "dest": canon["dest"],
+                "headsign": canon["headsign"],
+                "origin": canon["originSec"],
+                "seq": [[pole, 1, sec]],
+                "ref": {"bi": i, "stops": ref_stops},
+            }
+            if canon.get("note"):
+                trip_obj["ref"]["note"] = canon["note"]
+            if canon["badge"]:
+                trip_obj["badge"] = {pole: canon["badge"]}
+            if arrival:
+                trip_obj["np"] = [1]
+            departure = {
+                "idx": 0,
+                "stopId": pole,
+                "seq": 1,
+                "depSec": sec,
+                "pickup": not arrival,
+                "terminal": terminal,
+            }
+            if arrival and stop["t"] is not None:
+                departure["arrSec"] = sec
+            out.append((trip_obj, base, departure))
+    return out
 
 
 def loop_day_type(days):
@@ -1255,6 +1742,16 @@ def main():
     yamabiko_gtfs_present = False  # やまびこ号復便GTFS便（駅前10:39発）の当日有無
     loop_trips = []       # 都市バスO系統便（連続運行ペア事前計算用）
     toshi_service_days = {}  # service_id -> 曜日フラグ[月..日]
+    # --- 任意停留所用（stops-index / trips-all / シャード） ---
+    all_trip_objs = []    # trips-all の GTFS 便（参考行複製は後段で追加）
+    stop_names_all = {}   # trips-all 登場ポール名
+    stop_coords_all = {}  # trips-all 登場ポール座標 [緯度*1e5, 経度*1e5]
+    pole_info = {}        # ポール -> {name, lat, lon, platform, ops:set}
+    kana_by_name = {}     # 停留所名 -> かな読み（translations ja-Hrkt）
+    shard_departures = {}  # 基礎ID -> [departure, ...]（県内分のみ後段で絞る）
+    shard_fares = {}      # 基礎ID -> {"<op>:<rid>|<pole>": {dest: 円}}
+    count_by_base = {}    # 基礎ID -> 当日乗車可能便数（GTFS＋参考行）
+    yamabiko_fares_by_pole = {}  # やまびこ号途中発運賃（産交 fare_rules）
 
     for op in OPERATORS:
         files = open_feed(op, args.feeds_dir, args.download)
@@ -1283,6 +1780,30 @@ def main():
         for r in rows(files, "stops.txt"):
             stops[r["stop_id"]] = r.get("stop_name", "")
             stop_coords[r["stop_id"]] = (r.get("stop_lat"), r.get("stop_lon"))
+            # 任意停留所索引用: 全ポールを事業者横断で束ねる
+            # （stop_id は4事業者共通体系、名前・座標は一致する）
+            info = pole_info.get(r["stop_id"])
+            if info is None:
+                try:
+                    lat_f = float(r.get("stop_lat"))
+                    lon_f = float(r.get("stop_lon"))
+                except (TypeError, ValueError):
+                    lat_f = lon_f = None
+                if lat_f == 0 or lon_f == 0:
+                    lat_f = lon_f = None
+                info = pole_info[r["stop_id"]] = {
+                    "name": r.get("stop_name", ""),
+                    "lat": lat_f, "lon": lon_f,
+                    "platform": r.get("platform_code", "") or "",
+                    "ops": set(),
+                }
+            info["ops"].add(op)
+        # かな読み（translations.txt の ja-Hrkt。trans_id は停留所名）
+        for r in rows(files, "translations.txt"):
+            if r.get("lang") == "ja-Hrkt" and r.get("trans_id"):
+                kana = (r.get("translation") or "").strip()
+                if kana and r["trans_id"] not in kana_by_name:
+                    kana_by_name[r["trans_id"]] = kana
         # --- 営業所（GTFS-JP: trips.jp_office_id + office_jp.txt）。
         # 運行会社フィルターで営業所でも絞り込めるのは産交バスと
         # 熊本都市バス（電鉄・熊本バスは営業所が1件のみのため省略） ---
@@ -1371,7 +1892,8 @@ def main():
         dep_count = {p: 0 for p in TARGET_PARENTS}
         kept_route_ids = set()
         anchor_stop_ids = set()
-        parsed = []  # (trip_obj, entries, trow) — via/badge/運賃は後段で付ける
+        parsed = []  # (trip_obj, entries, trow, hit) — via/badgeは後段で付ける
+        route_ids_by_pole = {}  # ポール -> 当日停車 route_id 集合（シャード運賃用）
         for tid, trow in trips.items():
             entries = seq.get(tid)
             if not entries:
@@ -1455,17 +1977,15 @@ def main():
             }
             parents_hit = {r["stop_id"].split("_")[0] for r in entries}
             hit = parents_hit & set(TARGET_PARENTS)
-            if not hit:
-                continue
             built = []
             arr_diff = {}
             no_pickup = []
             no_dropoff = []
             for ei, r in enumerate(entries):
                 sid = r["stop_id"]
-                stop_names[sid] = stops.get(sid, stop_names.get(sid, ""))
-                # 便詳細の現在位置（停車中／走行中）判定用に、登場する
-                # 停留所の座標だけを data.json へ同梱する
+                # trips-all 用: 登場する全ポールの名前・座標
+                stop_names_all[sid] = stops.get(
+                    sid, stop_names_all.get(sid, ""))
                 lat, lon = stop_coords.get(sid, (None, None))
                 try:
                     key = (round(float(lat) * 100000),
@@ -1473,7 +1993,13 @@ def main():
                 except (TypeError, ValueError):
                     key = (0, 0)
                 if key != (0, 0):
-                    stop_coords_used[sid] = [key[0], key[1]]
+                    stop_coords_all[sid] = [key[0], key[1]]
+                if hit:
+                    stop_names[sid] = stops.get(sid, stop_names.get(sid, ""))
+                    # 便詳細の現在位置（停車中／走行中）判定用に、登場する
+                    # 停留所の座標だけを data.json へ同梱する
+                    if key != (0, 0):
+                        stop_coords_used[sid] = [key[0], key[1]]
                 sq = int(r["stop_sequence"])
                 arr = parse_hms(r.get("arrival_time"))
                 dep = parse_hms(r.get("departure_time"))
@@ -1485,7 +2011,7 @@ def main():
                 if r.get("drop_off_type") == "1":
                     no_dropoff.append(sq)
                 parent = sid.split("_")[0]
-                if parent in TARGET_PARENTS:
+                if hit and parent in TARGET_PARENTS:
                     anchor_stop_ids.add(sid)
                     # のりば一覧は乗車可能な発車便のあるのりばのみ
                     # （最終停車・乗車不可のみの降車専用のりばは載せない）
@@ -1493,23 +2019,32 @@ def main():
                     if (pc.isdigit() and ei < len(entries) - 1
                             and r.get("pickup_type") != "1"):
                         platforms[parent].add(pc)
+                # シャード運賃用: そのポールに当日停車する route
+                route_ids_by_pole.setdefault(sid, set()).add(trow["route_id"])
             dest_name = stops.get(entries[-1]["stop_id"], "") or trow.get("trip_headsign", "")
             raw = route_code.get(trow["route_id"], "")
-            # スラッシュ解決は便単位では乗車停留所ごとに変わりうるが、
-            # 外部版では代表として「最初に停まる対象停留所」で確定させる。
-            first_parent = next((e[0].split("_")[0] for e in built if e[0].split("_")[0] in TARGET_PARENTS), "100339")
+            long_name = route_long.get(trow["route_id"], "")
+            # trips-all の系統表示: スラッシュ併記は非西側（桜町BT側）
+            # 解決を route とし、西側（熊本駅前）解決が異なる場合だけ
+            # routeWest を追加する（フロントは乗車基礎IDが100339の
+            # 時だけ routeWest を使う。S/T始まり=西側、それ以外は
+            # 非西側という現行ヒューリスティクスの一般化で、近似）。
+            route_other = display_route(raw, long_name, dest_name, "")
+            route_west = display_route(raw, long_name, dest_name, "100339")
             trip_obj = {
                 "id": f"{op}:{tid}",
                 "op": op,
                 "rid": trow["route_id"],
-                "route": display_route(raw, route_long.get(trow["route_id"], ""), dest_name, first_parent),
+                "route": route_other,
                 "raw": raw,
                 "dest": dest_name,
                 "headsign": trow.get("trip_headsign", ""),
                 "origin": built[0][2],
                 "seq": built,
             }
-            if is_late_night_route(route_long.get(trow["route_id"], "")):
+            if route_west != route_other:
+                trip_obj["routeWest"] = route_west
+            if is_late_night_route(long_name):
                 trip_obj["lateNight"] = True
             if arr_diff:
                 trip_obj["arr"] = arr_diff
@@ -1517,50 +2052,133 @@ def main():
                 trip_obj["np"] = no_pickup
             if no_dropoff:
                 trip_obj["nd"] = no_dropoff
-            parsed.append((trip_obj, entries, trow))
-            if op == "toshibus" and re.fullmatch(r"O\d-0", raw or ""):
+            parsed.append((trip_obj, entries, trow, bool(hit)))
+            if hit and op == "toshibus" and re.fullmatch(r"O\d-0", raw or ""):
                 loop_trips.append({
                     "id": trip_obj["id"], "raw": raw, "seq": built,
                     "arr": arr_diff, "service_id": trow["service_id"],
                 })
-            kept_route_ids.add(trow["route_id"])
-            kept += 1
-            # 発車本数（対象停留所での乗車可能な停車回数。最終停車は到着のみなので除く）
-            for i, e in enumerate(built):
-                parent = e[0].split("_")[0]
-                if parent in TARGET_PARENTS and i < len(built) - 1 and e[1] not in no_pickup:
-                    dep_count[parent] += 1
+            if hit:
+                kept_route_ids.add(trow["route_id"])
+                kept += 1
+                # 発車本数（対象停留所での乗車可能な停車回数。最終停車は到着のみなので除く）
+                for i, e in enumerate(built):
+                    parent = e[0].split("_")[0]
+                    if parent in TARGET_PARENTS and i < len(built) - 1 and e[1] not in no_pickup:
+                        dep_count[parent] += 1
         # --- 経由地・種別バッジ（乗車ポールごと） ---
+        # trips-all 用に全ポール分を解決し、data.json 用には対象
+        # ターミナルのポール分だけを切り出す（従来と同一内容）。
         op_name = OPERATOR_INFO[op]["name"]
-        for trip_obj, entries, trow in parsed:
+        for trip_obj, entries, trow, hit in parsed:
             long_name = route_long.get(trow["route_id"], "")
             headsign = trow.get("trip_headsign", "")
-            names_seq = [stops.get(r["stop_id"], "") for r in entries]
+            names_seq = tuple(stops.get(r["stop_id"], "") for r in entries)
             via = {}
             badge = {}
             for i, r in enumerate(entries):
                 sid = r["stop_id"]
-                parent = sid.split("_")[0]
-                if parent not in TARGET_PARENTS:
-                    continue
                 if i >= len(entries) - 1 or r.get("pickup_type") == "1":
                     continue
-                anchor = "sakuramachi" if parent == "100002" else "ekimae"
-                v = compute_via(long_name, headsign, names_seq, i, anchor)
+                parent = sid.split("_")[0]
+                anchor = ("sakuramachi" if parent == "100002"
+                          else "ekimae" if parent == "100339" else None)
+                v = compute_via_cached(long_name, headsign, names_seq, i, anchor)
                 if v:
                     via[sid] = v
-                b = service_badge_gtfs(long_name, headsign, names_seq[i + 1:], op_name)
+                b = service_badge_cached(long_name, headsign, names_seq, i, op_name)
                 if b:
                     badge[sid] = b
             if via:
                 trip_obj["via"] = via
             if badge:
                 trip_obj["badge"] = badge
-            all_trips.append(trip_obj)
+            trip_index = len(all_trip_objs)
+            all_trip_objs.append(trip_obj)
+            # シャード発車一覧（降車専用・終点到着も含める。既定除外と
+            # 切替表示はフロント側）と当日乗車可能便数
+            for i, r in enumerate(entries):
+                sid = r["stop_id"]
+                base = parent_of(sid)
+                terminal = i == len(entries) - 1
+                pickup = not terminal and r.get("pickup_type") != "1"
+                departure = {
+                    "trip": trip_index,
+                    "idx": i,
+                    "stopId": sid,
+                    "seq": int(r["stop_sequence"]),
+                    "depSec": trip_obj["seq"][i][2],
+                    "pickup": pickup,
+                    "terminal": terminal,
+                }
+                arr = parse_hms(r.get("arrival_time"))
+                if arr is not None and arr != departure["depSec"]:
+                    departure["arrSec"] = arr
+                shard_departures.setdefault(base, []).append(departure)
+                if pickup:
+                    count_by_base[base] = count_by_base.get(base, 0) + 1
+            if hit:
+                # data.json 用: 系統は「最初に停まる対象停留所」で
+                # 確定させ（従来通り）、via/badge は対象ポール分のみ
+                first_parent = next(
+                    (e[0].split("_")[0] for e in trip_obj["seq"]
+                     if e[0].split("_")[0] in TARGET_PARENTS), "100339")
+                data_obj = dict(trip_obj)
+                data_obj.pop("routeWest", None)
+                data_obj["route"] = display_route(
+                    trip_obj["raw"], long_name, trip_obj["dest"], first_parent)
+                data_via = {k: v for k, v in via.items()
+                            if parent_of(k) in TARGET_PARENTS}
+                data_badge = {k: v for k, v in badge.items()
+                              if parent_of(k) in TARGET_PARENTS}
+                if data_via:
+                    data_obj["via"] = data_via
+                else:
+                    data_obj.pop("via", None)
+                if data_badge:
+                    data_obj["badge"] = data_badge
+                else:
+                    data_obj.pop("badge", None)
+                all_trips.append(data_obj)
         # --- 運賃（対象便分のみ） ---
-        fares = extract_fares(files, anchor_stop_ids, kept_route_ids)
+        tables = fare_tables(files)
+        fares = extract_fares(files, anchor_stop_ids, kept_route_ids, tables)
         for key, destmap in fares.items():
             all_fares[f"{op}:{key}"] = destmap
+        # --- シャード運賃（乗車ポールに当日停車する route 分） ---
+        pole_fares = extract_fares_for_poles(files, route_ids_by_pole, tables)
+        for key, destmap in pole_fares.items():
+            origin_pole = key.rsplit("|", 1)[-1]
+            shard_fares.setdefault(parent_of(origin_pole), {})[
+                f"{op}:{key}"] = destmap
+        # --- やまびこ号途中発運賃（産交 fare_rules。参考行複製用） ---
+        if op == "sankobus":
+            yamabiko_route_ids = {
+                rid for rid, ln in route_long.items()
+                if ln == "特急：熊本駅→九産→大分"}
+            if not yamabiko_route_ids:
+                yamabiko_route_ids = {
+                    rid for rid, ln in route_long.items()
+                    if route_code.get(rid) == "特急" and ln.endswith("→大分")}
+            ref_poles = set(reference_stops_data()["stopPole"].values())
+            yama_fares = extract_fares(files, ref_poles, yamabiko_route_ids, tables)
+            pole_to_ref_name = {
+                pole: name for name, pole
+                in reference_stops_data()["stopPole"].items()}
+            conflicts = set()
+            for key, destmap in yama_fares.items():
+                origin_pole = key.rsplit("|", 1)[-1]
+                acc = yamabiko_fares_by_pole.setdefault(origin_pole, {})
+                for dest_pole, price in destmap.items():
+                    dest_name = pole_to_ref_name.get(dest_pole)
+                    if dest_name is None:
+                        continue
+                    if dest_name in acc and acc[dest_name] != price:
+                        conflicts.add((origin_pole, dest_name))
+                        continue
+                    acc[dest_name] = price
+            for origin_pole, dest_name in conflicts:
+                yamabiko_fares_by_pole[origin_pole].pop(dest_name, None)
         stats[op] = {"trips": kept, "departures": dep_count, "fareKeys": len(fares)}
         print(f"{op}: trips={kept} departures={dep_count} fareKeys={len(fares)}", file=sys.stderr)
 
@@ -1583,6 +2201,73 @@ def main():
                 platforms[parent].add(pc)
     stats["reference"] = {"trips": len(ref_trips), "caution": bool(caution)}
     print(f"reference: trips={len(ref_trips)} caution={bool(caution)}", file=sys.stderr)
+
+    # --- 任意停留所: 県内判定と参考行複製 ---
+    # GTFSに無い高速バス停留所（益城・人吉IC）は、公式情報
+    # （国土数値情報 高速バス停留所データ）から作った自作停留所を
+    # reference_stops.json の syntheticStops で定義し、GTFSポールと
+    # 同じ pole_info に混ぜる。基礎IDは GTFS と衝突しない
+    # ref-mashiki / ref-hitoyoshi-ic。座標は上下線集約の1点を
+    # 両ポールで共用する（ポール別座標は公式情報で未確定）。
+    for syn in reference_stops_data().get("syntheticStops", []):
+        kana_by_name.setdefault(syn["name"], syn.get("kana", ""))
+        for pole in syn["poles"]:
+            if pole["id"] in pole_info:
+                raise ValueError(f"synthetic pole id collides: {pole['id']}")
+            pole_info[pole["id"]] = {
+                "name": syn["name"],
+                "lat": pole.get("lat"), "lon": pole.get("lon"),
+                "platform": "",
+                "ops": set(syn.get("ops", [])),
+                "direction": pole.get("direction", ""),
+                "synthetic": True,
+            }
+    # 基礎ID単位で、県内ポールが1つでもあれば県内とする
+    # （境界付近でポールごとに判定が割れる基礎IDも検索・シャードに
+    # 含める。県内停留所を誤って除外しない側に倒す）。
+    bases = {}
+    for pole, info in pole_info.items():
+        bases.setdefault(parent_of(pole), []).append(pole)
+    in_pref_bases = set()
+    mixed_bases = []
+    for base, poles in bases.items():
+        flags = [point_in_kumamoto_prefecture(pole_info[pole]["lat"],
+                                              pole_info[pole]["lon"])
+                 for pole in poles]
+        if any(flags):
+            in_pref_bases.add(base)
+            if not all(flags):
+                mixed_bases.append(base)
+    canonical = build_reference_canonical(target, yamabiko_gtfs_present)
+    replicas = build_reference_replicas(
+        canonical, in_pref_bases, yamabiko_fares_by_pole)
+    for trip_obj, base, departure in replicas:
+        departure = {"trip": len(all_trip_objs), **departure}
+        all_trip_objs.append(trip_obj)
+        shard_departures.setdefault(base, []).append(departure)
+        if departure["pickup"]:
+            count_by_base[base] = count_by_base.get(base, 0) + 1
+        pole = trip_obj["seq"][0][0]
+        if pole not in stop_names_all:
+            info = pole_info.get(pole)
+            if info is not None:
+                stop_names_all[pole] = info["name"]
+                if info["lat"] is not None and info["lon"] is not None:
+                    stop_coords_all[pole] = [
+                        round(info["lat"] * 100000),
+                        round(info["lon"] * 100000)]
+            elif pole == "100004":
+                # 熊学ライナー復路の水道町（ポール未確定・座標なし）
+                stop_names_all[pole] = "水道町"
+    stats["arbitrary"] = {
+        "bases": len(bases), "inPrefBases": len(in_pref_bases),
+        "mixedBases": len(mixed_bases),
+        "referenceCanonical": len(canonical),
+        "referenceReplicas": len(replicas),
+    }
+    print(f"arbitrary: bases={len(bases)} inPref={len(in_pref_bases)} "
+          f"mixed={len(mixed_bases)} refCanonical={len(canonical)} "
+          f"refReplicas={len(replicas)}", file=sys.stderr)
 
     generated_at = int(time.time())
     out_obj = {
@@ -1649,6 +2334,138 @@ def main():
           f"(gzip {len(gzip.compress(ranking_raw, 9))} bytes), "
           f"trips={len(ranking_trips)} names={len(ranking_names)} "
           f"pts={len(ranking_pts)}")
+    # --- 任意停留所用生成物（--out と同じディレクトリへ） ---
+    # stops-index.json / trips-all.json / stops/<基礎ID>.json。
+    # すべて静的ファイルで、site/ ごとデプロイされるため
+    # daily.yml の変更なしで一緒に公開される（DO は読まない）。
+    out_dir = os.path.dirname(os.path.abspath(args.out))
+
+    def pole_sort_key(pole):
+        suffix = pole_suffix(pole)
+        return (0, int(suffix), pole) if suffix.isdigit() else (1, 0, pole)
+
+    def pole_obj(pole):
+        info = pole_info[pole]
+        obj = {"id": pole, "suffix": pole_suffix(pole),
+               "lat": info["lat"], "lon": info["lon"]}
+        if info["platform"]:
+            obj["platform"] = info["platform"]
+        # 自作停留所（益城・人吉IC）の方面ラベル。GTFSポールには無い
+        if info.get("direction"):
+            obj["direction"] = info["direction"]
+        return obj
+
+    def base_sort_key(base):
+        return (0, int(base), base) if base.isdigit() else (1, 0, base)
+
+    index_stops = []
+    for base in sorted(in_pref_bases, key=base_sort_key):
+        poles = sorted(bases[base], key=pole_sort_key)
+        name = pole_info[poles[0]]["name"]
+        coords = [(pole_info[p]["lat"], pole_info[p]["lon"]) for p in poles
+                  if pole_info[p]["lat"] is not None
+                  and pole_info[p]["lon"] is not None]
+        lat = round(sum(c[0] for c in coords) / len(coords), 6) if coords else None
+        lon = round(sum(c[1] for c in coords) / len(coords), 6) if coords else None
+        # 自作停留所は参考行事業者（宮交・鹿交・南国等）も含める。
+        # GTFS停留所の ops は従来通り4事業者のみになる
+        ops = [op for op in OPERATOR_INFO
+               if any(op in pole_info[p]["ops"] for p in poles)]
+        index_stops.append({
+            "id": base,
+            "name": name,
+            "kana": kana_by_name.get(name, ""),
+            "lat": lat,
+            "lon": lon,
+            "poles": [pole_obj(p) for p in poles],
+            "ops": ops,
+            "count": count_by_base.get(base, 0),
+        })
+    stops_index_obj = {
+        "serviceDate": target.isoformat(),
+        "generatedAt": generated_at,
+        "operators": OPERATOR_INFO,
+        "stops": index_stops,
+    }
+    stops_index_path = os.path.join(out_dir, "stops-index.json")
+    stops_index_raw = json.dumps(
+        stops_index_obj, ensure_ascii=False,
+        separators=(",", ":")).encode("utf-8")
+    with open(stops_index_path, "wb") as f:
+        f.write(stops_index_raw)
+    print(f"wrote {stops_index_path}: {len(stops_index_raw)} bytes "
+          f"(gzip {len(gzip.compress(stops_index_raw, 9))} bytes), "
+          f"stops={len(index_stops)}")
+
+    trips_all_obj = {
+        "serviceDate": target.isoformat(),
+        "generatedAt": generated_at,
+        "operators": OPERATOR_INFO,
+        "stopNames": stop_names_all,
+        "stopCoords": stop_coords_all,
+        "loopPairs": loop_pairs,
+        "loopTerminates": loop_terminates,
+        "trips": all_trip_objs,
+    }
+    trips_all_path = os.path.join(out_dir, "trips-all.json")
+    trips_all_raw = json.dumps(
+        trips_all_obj, ensure_ascii=False,
+        separators=(",", ":")).encode("utf-8")
+    with open(trips_all_path, "wb") as f:
+        f.write(trips_all_raw)
+    print(f"wrote {trips_all_path}: {len(trips_all_raw)} bytes "
+          f"(gzip {len(gzip.compress(trips_all_raw, 9))} bytes), "
+          f"trips={len(all_trip_objs)}")
+
+    # シャード（県内全基礎ID分。当日便が無い停留所も空の発車一覧で
+    # 出す）。古い stops/ が残らないよう生成時に掃除する。
+    stops_dir = os.path.join(out_dir, "stops")
+    if os.path.isdir(stops_dir):
+        shutil.rmtree(stops_dir)
+    os.makedirs(stops_dir, exist_ok=True)
+    shard_sizes = []
+    shard_gzip_total = 0
+    shard_departure_total = 0
+    for entry in index_stops:
+        base = entry["id"]
+        departures = sorted(
+            shard_departures.get(base, []),
+            key=lambda d: (d["depSec"] if d["depSec"] is not None else 0,
+                           d["trip"], d["idx"]))
+        shard_obj = {
+            "serviceDate": target.isoformat(),
+            "stop": {"id": base, "name": entry["name"],
+                     "poles": entry["poles"]},
+            "departures": departures,
+            "fares": shard_fares.get(base, {}),
+        }
+        raw_shard = json.dumps(
+            shard_obj, ensure_ascii=False,
+            separators=(",", ":")).encode("utf-8")
+        with open(os.path.join(stops_dir, f"{base}.json"), "wb") as f:
+            f.write(raw_shard)
+        shard_sizes.append(len(raw_shard))
+        shard_gzip_total += len(gzip.compress(raw_shard, 9))
+        shard_departure_total += len(departures)
+    shard_sizes_sorted = sorted(shard_sizes)
+    stats["arbitrary"].update({
+        "stopsIndexBytes": len(stops_index_raw),
+        "stopsIndexGzipBytes": len(gzip.compress(stops_index_raw, 9)),
+        "tripsAllTrips": len(all_trip_objs),
+        "tripsAllBytes": len(trips_all_raw),
+        "tripsAllGzipBytes": len(gzip.compress(trips_all_raw, 9)),
+        "shardFiles": len(shard_sizes),
+        "shardBytes": sum(shard_sizes),
+        "shardGzipBytes": shard_gzip_total,
+        "shardMedianBytes": (shard_sizes_sorted[len(shard_sizes_sorted) // 2]
+                             if shard_sizes_sorted else 0),
+        "shardMaxBytes": max(shard_sizes) if shard_sizes else 0,
+        "shardDepartures": shard_departure_total,
+        "noServiceStops": sum(1 for e in index_stops if e["count"] == 0),
+    })
+    print(f"wrote {stops_dir}/: files={len(shard_sizes)} "
+          f"bytes={sum(shard_sizes)} (gzip合計 {shard_gzip_total} bytes), "
+          f"departures={shard_departure_total}")
     print(json.dumps(stats, ensure_ascii=False))
 
 

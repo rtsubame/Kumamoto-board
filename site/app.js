@@ -349,6 +349,7 @@ function buildDepartures(data, parent) {
       out.push({
         trip, stopId: e[0], seq: e[1], idx: i,
         platform: platformOf(e[0]), depSec: e[2], isOrigin: i === 0,
+        pickup: true, terminal: false, arrivalOnly: false,
       });
     }
   }
@@ -367,7 +368,12 @@ function enrichDeparture(dep, ctx) {
   const schedUnix = dayStart + dep.depSec;
   const base = {
     ...dep,
-    route: trip.route, rawRoute: trip.raw, dest: destLabel(trip), op: trip.op,
+    // routeWest は熊本駅前（100339）で乗車する場合だけ系統表示に使う
+    // （降車専用・終点到着として表示する便には使わない）。
+    route: trip.routeWest && parentOf(dep.stopId) === "100339" &&
+        dep.pickup !== false && !dep.arrivalOnly
+      ? trip.routeWest : trip.route,
+    rawRoute: trip.raw, dest: destLabel(trip), op: trip.op,
     schedUnix, schedTime: fmtTime(dep.depSec),
     originUnix: dayStart + trip.origin,
     badge: (trip.badge && trip.badge[dep.stopId]) || null,
@@ -838,6 +844,7 @@ function isDepartedAt(dep, nowUnix) {
 }
 // まもなく発車（soon）/ 発車済かも（maybe）の強調判定。分単位・秒無視。
 function emphasisState(dep, nowUnix) {
+  if (dep.arrivalOnly) return null; // 到着便は乗車できないので強調しない
   if (dep.cancelled || dep.skipped) return null;
   if (dep.progress || dep.departureConfirmed) return null;
   if (dep.actualUnix !== null && dep.actualUnix !== undefined) return null;
@@ -902,17 +909,25 @@ function inheritFromPrev(dep, prevTrip, rt, dayStart, nowUnix, prevVehicle) {
  * 連続運行は前処理で事前計算した時刻表ペア（data.loopPairs / loopTerminates）を
  * 正とし、別車両がRT観測されたら継承を止める。時刻表で判定できない便は
  * 端末内観測（vehHistory）へフォールバックする。
- * opts: {obs}
+ * opts: {obs, departures, arrivals, skipAccumulate}
+ * departures / arrivals は事前構築した発車・到着エントリ（任意停留所の
+ * シャード由来）。省略時は data.trips から対象停留所分を生成する。
+ * skipAccumulate は任意停留所用: 全便分の実績を端末観測へ蓄積しない
+ * （RT離脱後の実績保持は2ターミナル便のみ、という既知の仕様のまま）。
  */
 function buildBoard(data, parent, rtByOp, nowUnix, vehHistory, opts) {
   const options = opts || {};
   const obs = options.obs || null;
   const dayStart = dayStartUnix(data.serviceDate);
-  const obsChanged = obs
+  const obsChanged = obs && !options.skipAccumulate
     ? accumulateObservations(data, obs, rtByOp || {}, dayStart, nowUnix) : false;
   const ctx = { data, rtByOp: rtByOp || {}, dayStart, nowUnix, obs };
   const tripById = new Map(data.trips.map((t) => [t.id, t]));
-  const deps = buildDepartures(data, parent).map((d) => enrichDeparture(d, ctx));
+  const deps = (options.departures || buildDepartures(data, parent))
+    .map((d) => enrichDeparture(d, ctx));
+  const arrivals = (options.arrivals || [])
+    .map((d) => enrichArrival(d, ctx))
+    .sort((a, b) => a.schedUnix - b.schedUnix);
   for (const d of deps) {
     d.ownRealtime = d.realtime;
     d.inheritedPrediction = false;
@@ -1037,7 +1052,7 @@ function buildBoard(data, parent, rtByOp, nowUnix, vehHistory, opts) {
     }
   }
   for (const d of deps) d.departed = isDepartedAt(d, nowUnix);
-  return { deps, dayStart, vehHistory: newHistory, obs, obsChanged };
+  return { deps, arrivals, dayStart, vehHistory: newHistory, obs, obsChanged };
 }
 
 // --- 遅れ状態・表示モデル ---
@@ -1599,8 +1614,9 @@ function buildDetail(data, dep, rtByOp, dayStart, nowUnix, opts) {
   const rt = rtOf(rtByOp, trip.op);
   const base = {
     found: true, reference: !!trip.ref, route: dep.route, tokkai: dep.tokkai,
-    headsign: dep.dest, op: dep.op, opName: (data.operators[dep.op] || {}).name || dep.op,
-    stopName: (data.stops[parentOf(dep.stopId)] || {}).name || "",
+    headsign: dep.dest, op: dep.op,
+    opName: ((data.operators || {})[dep.op] || {}).name || dep.op,
+    stopName: ((data.stops || {})[parentOf(dep.stopId)] || {}).name || "",
     cancelled: dep.cancelled, realtime: dep.realtime,
     vehicleLabel: dep.vehicleLabel, includesPrevLoop: false,
     hasFares: false, stops: [],
@@ -1692,6 +1708,228 @@ function buildDetail(data, dep, rtByOp, dayStart, nowUnix, opts) {
   }
   base.stops = rows;
   return base;
+}
+
+// --- 任意停留所（停留所検索・お気に入り・ポールまとめ） ---
+// データは静的ファイルの遅延読み込みのみ:
+// stops-index.json（検索）/ trips-all.json（全便）/ stops/<基礎ID>.json
+// （停留所シャード）。Durable Objects を読まないため rows_read 影響ゼロ。
+
+// 検索用正規化: 全角半角・大小文字・カタカナ/ひらがな・小書きかな・
+// 長音・空白の揺れを吸収する。漢字はそのまま部分一致させる。
+function normalizeSearchText(s) {
+  const small = { "ぁ": "あ", "ぃ": "い", "ぅ": "う", "ぇ": "え", "ぉ": "お",
+    "っ": "つ", "ゃ": "や", "ゅ": "ゆ", "ょ": "よ", "ゎ": "わ" };
+  return String(s || "")
+    .normalize("NFKC")
+    .toLowerCase()
+    .replace(/[ァ-ヶ]/g, (c) => String.fromCharCode(c.charCodeAt(0) - 0x60))
+    .replace(/[ぁぃぅぇぉっゃゅょゎ]/g, (c) => small[c] || c)
+    .replace(/[\s　・･\-ー]/g, "");
+}
+// 停留所検索: 漢字部分一致＋かな読み。前方一致優先、その中では
+// 当日便数の多い順。当日便が無い停留所も候補に含める。
+function searchStops(stops, query, limit) {
+  const q = normalizeSearchText(query);
+  if (!q) return [];
+  const hits = [];
+  for (const stop of stops || []) {
+    const name = normalizeSearchText(stop.name);
+    const kana = normalizeSearchText(stop.kana);
+    const prefix = name.startsWith(q) || (kana && kana.startsWith(q));
+    if (!prefix && !name.includes(q) && !(kana && kana.includes(q))) continue;
+    hits.push({ stop, tier: prefix ? 0 : 1 });
+  }
+  hits.sort((a, b) => a.tier - b.tier ||
+    (b.stop.count || 0) - (a.stop.count || 0) ||
+    String(a.stop.name || "").localeCompare(String(b.stop.name || ""), "ja"));
+  const max = limit === null || limit === undefined ? 100 : limit;
+  return hits.slice(0, max).map((h) => h.stop);
+}
+// ポール記号: stop_id の枝番順に A, B, C…（27個目以降は AA, AB…）
+function poleSymbol(index) {
+  let n = index;
+  let s = "";
+  do {
+    s = String.fromCharCode(65 + (n % 26)) + s;
+    n = Math.floor(n / 26) - 1;
+  } while (n >= 0);
+  return s;
+}
+function poleSuffixNum(pole) {
+  const raw = pole && pole.suffix !== null && pole.suffix !== undefined
+    ? pole.suffix : platformOf(String((pole && pole.id) || ""));
+  const n = parseInt(raw, 10);
+  return Number.isFinite(n) ? n : Number.MAX_SAFE_INTEGER;
+}
+function sortedPoles(poles) {
+  return [...(poles || [])].sort((a, b) =>
+    poleSuffixNum(a) - poleSuffixNum(b) ||
+    String(a.id || "").localeCompare(String(b.id || "")));
+}
+function poleSymbolsById(poles) {
+  const out = {};
+  sortedPoles(poles).forEach((p, i) => { out[p.id] = poleSymbol(i); });
+  return out;
+}
+// まとめ表示便数（ポール数別）。予測5分以内の便は枠を超えて全部出す。
+function summaryLimitForPoleCount(n) {
+  if (n <= 1) return 10;
+  if (n === 2) return 5;
+  if (n === 3) return 3;
+  if (n <= 5) return 2;
+  return 1;
+}
+function pickStopSummary(group, nowUnix, limit) {
+  const pool = group.filter((d) => !d.departed)
+    .sort((a, b) => a.schedUnix - b.schedUnix || a.predictedUnix - b.predictedUnix);
+  const picked = pool.filter((d, i) =>
+    i < limit || d.predictedUnix <= nowUnix + SUMMARY_SOON_SEC);
+  return { picked, upcomingCount: pool.length };
+}
+// 方向ラベル: そのポールから出る当日便の行先を便数順に最大2件。
+// 2件目は1件目の便数の2割以上ある時だけ出す。
+function directionDests(deps) {
+  const counts = new Map();
+  (deps || []).forEach((d, i) => {
+    const dest = typeof d === "string" ? d : d && d.dest;
+    if (!dest) return;
+    const c = counts.get(dest) || { dest, count: 0, first: i };
+    c.count += 1;
+    counts.set(dest, c);
+  });
+  const ranked = [...counts.values()]
+    .sort((a, b) => b.count - a.count || a.first - b.first);
+  if (!ranked.length) return [];
+  const out = [ranked[0].dest];
+  if (ranked[1] && ranked[1].count >= ranked[0].count * 0.2) {
+    out.push(ranked[1].dest);
+  }
+  return out;
+}
+function directionLabel(deps) {
+  const dests = directionDests(deps);
+  return dests.length ? dests.join("・") + "方面" : "";
+}
+// お気に入り（最大10件・登録順）。11件目は登録せず full を返す。
+function toggleFavoriteList(list, id, max) {
+  const cur = [...(list || [])];
+  const limit = max || 10;
+  const i = cur.indexOf(id);
+  if (i >= 0) {
+    cur.splice(i, 1);
+    return { list: cur, added: false, removed: true, full: false };
+  }
+  if (cur.length >= limit) {
+    return { list: cur, added: false, removed: false, full: true };
+  }
+  cur.push(id);
+  return { list: cur, added: true, removed: false, full: false };
+}
+// 最近見た停留所（最大5件・新しい順・重複は先頭へ移動）
+function pushRecentList(list, id, max) {
+  const limit = max || 5;
+  return [id, ...(list || []).filter((x) => x !== id)].slice(0, limit);
+}
+// 停留所名の末尾括弧書きを分ける（発車案内画面では薄く小さく出す。
+// 検索候補ではそのまま表示する）。
+function splitParenName(name) {
+  const s = String(name || "");
+  const m = /^(.*?)([（(][^）)]*[）)])(.*)$/.exec(s);
+  if (!m || !m[1]) return { main: s, paren: "", rest: "" };
+  return { main: m[1], paren: m[2], rest: m[3] || "" };
+}
+function googleMapsUrl(lat, lon) {
+  if (!Number.isFinite(lat) || !Number.isFinite(lon)) return null;
+  return "https://www.google.com/maps/search/?api=1&query=" +
+    encodeURIComponent(lat + "," + lon);
+}
+// 降車専用・終点到着エントリを data.trips から生成する
+// （桜町BT・熊本駅前の着表示用。任意停留所はシャード側で判定済み）。
+// 参考行は停車停留所ごとに複製され、降車専用は np=[1]。
+function buildArrivals(data, parent) {
+  const out = [];
+  for (const trip of (data && data.trips) || []) {
+    const np = new Set(trip.np || []);
+    for (let i = 0; i < trip.seq.length; i++) {
+      const e = trip.seq[i];
+      if (parentOf(e[0]) !== parent) continue;
+      const terminal = !trip.ref && i >= trip.seq.length - 1;
+      if (!np.has(e[1]) && !terminal) continue;
+      const arrSec = arrivalSecAt(trip, e);
+      out.push({
+        trip, stopId: e[0], seq: e[1], idx: i,
+        platform: platformOf(e[0]),
+        depSec: arrSec !== null && arrSec !== undefined ? arrSec : e[2],
+        arrSec, isOrigin: false,
+        pickup: false, terminal, arrivalOnly: true,
+      });
+    }
+  }
+  out.sort((a, b) => a.depSec - b.depSec);
+  return out;
+}
+// 停留所シャードの departures を発車／到着エントリへ展開する。
+// shard.departures: [{trip:index, idx, stopId, seq, depSec, arrSec?,
+// pickup, terminal}]。降車専用（pickup=false）と終点到着は到着側。
+function buildShardDepartures(shard, tripsAll) {
+  const departures = [];
+  const arrivals = [];
+  const trips = (tripsAll && tripsAll.trips) || [];
+  for (const e of (shard && shard.departures) || []) {
+    const trip = trips[e.trip];
+    if (!trip) continue;
+    const arrivalOnly = !e.pickup || !!e.terminal;
+    const entry = {
+      trip, stopId: e.stopId, seq: e.seq, idx: e.idx,
+      platform: platformOf(e.stopId || ""),
+      depSec: arrivalOnly && e.arrSec !== null && e.arrSec !== undefined
+        ? e.arrSec : e.depSec,
+      arrSec: e.arrSec !== undefined ? e.arrSec : null,
+      isOrigin: e.idx === 0 && !arrivalOnly,
+      pickup: !!e.pickup, terminal: !!e.terminal, arrivalOnly,
+    };
+    (arrivalOnly ? arrivals : departures).push(entry);
+  }
+  departures.sort((a, b) => a.depSec - b.depSec);
+  arrivals.sort((a, b) => a.depSec - b.depSec);
+  return { departures, arrivals };
+}
+// 到着エントリの合体: 発車行と同じ判定（遅れ・位置・位置不明）を
+// 流用し、時刻だけ到着定刻／到着予測へ差し替える。
+function enrichArrival(dep, ctx) {
+  const out = enrichDeparture({ ...dep, isOrigin: false }, ctx);
+  out.arrivalOnly = true;
+  out.origin = false;
+  out.originStop = false;
+  out.continuation = false;
+  if (out.reference || out.cancelled || out.skipped) {
+    out.departed = out.schedUnix < ctx.nowUnix;
+    return out;
+  }
+  const rt = rtOf(ctx.rtByOp, dep.trip.op);
+  const upd = updFor(rt, rawTripId(dep.trip), dep.seq, out.schedUnix);
+  if (upd && upd.hasStu) {
+    const arrUnix = upd.arrTime !== null && upd.arrTime !== undefined
+      ? upd.arrTime
+      : upd.arrDelay !== null && upd.arrDelay !== undefined
+        ? out.schedUnix + upd.arrDelay : null;
+    if (arrUnix !== null) {
+      out.predictedUnix = arrUnix;
+      out.delayMinutes = displayedDiffMin(arrUnix, out.schedUnix, ctx.dayStart);
+      out.realtime = true;
+    }
+  }
+  // 到着実績（記録済み）があれば発車実績より優先して実績表示にする
+  const obsTrip = ctx.obs && ctx.obs.trips ? ctx.obs.trips[dep.trip.id] : null;
+  const arrActual = obsTrip && obsTrip.arrivals
+    ? obsTrip.arrivals[String(dep.seq)] : undefined;
+  if (arrActual !== undefined && arrActual !== null && arrActual <= ctx.nowUnix) {
+    out.actualUnix = arrActual;
+  }
+  out.departed = (out.actualUnix !== null && out.actualUnix !== undefined) ||
+    !!out.progress || out.predictedUnix < ctx.nowUnix;
+  return out;
 }
 
 // --- 遅延実績ランキング（2026-12-12 スペース版改良の移植） ---
@@ -2763,6 +3001,11 @@ if (typeof module !== "undefined" && module.exports) {
     rankingSectionEffectiveRouteExcluded,
     dayStartUnix, operatingDayStartUnix, isBeforeOperatingDay,
     fmtTime, fmtDayTime, FEATURED_DESTINATIONS,
+    normalizeSearchText, searchStops, poleSymbol, sortedPoles,
+    poleSymbolsById, summaryLimitForPoleCount, pickStopSummary,
+    directionDests, directionLabel, toggleFavoriteList, pushRecentList,
+    splitParenName, googleMapsUrl, buildArrivals, buildShardDepartures,
+    enrichArrival,
   };
 }
 
@@ -2780,10 +3023,152 @@ if (typeof document !== "undefined") {
   let anyRt = false;
   let currentStop = localStorage.getItem("board-terminal") === "ekimae" ? "100339" : "100002";
   let currentTab = "summary"; // summary | all | pf<platform>
-  // ヘッダー3択（桜町バスターミナル／熊本駅前／遅延ランキング）。
-  // ランキング表示中も currentStop / currentTab は保持し、元のバス停へ
-  // 戻ると見ていたタブのままになる。選択は端末に保存する。
-  let viewMode = localStorage.getItem("board-view") === "ranking" ? "ranking" : "stop";
+  // ヘッダー4択（桜町バスターミナル／熊本駅前／その他の停留所／
+  // 遅延ランキング）。ランキング・その他の停留所の表示中も
+  // currentStop / currentTab は保持し、元のバス停へ戻ると見ていた
+  // タブのままになる。選択は端末に保存する（既存キー board-view /
+  // board-terminal の意味は変えず、board-view に "other" を追加）。
+  let viewMode = localStorage.getItem("board-view") === "ranking" ? "ranking"
+    : localStorage.getItem("board-view") === "other" ? "other" : "stop";
+  // その他の停留所: 検索画面／停留所ページ。前回開いていた停留所を
+  // 復元し、初回は検索画面。お気に入り最大10件・登録順、最近見た5件。
+  function loadIdList(key, max) {
+    try {
+      const v = JSON.parse(localStorage.getItem(key) || "[]");
+      if (Array.isArray(v)) {
+        return [...new Set(v.filter((x) => typeof x === "string" && x))]
+          .slice(0, max);
+      }
+    } catch (e) { /* ignore */ }
+    return [];
+  }
+  function saveIdList(key, list) {
+    try { localStorage.setItem(key, JSON.stringify(list)); } catch (e) {}
+  }
+  let otherStopId = localStorage.getItem("board-other-stop") || null;
+  let otherScreen = otherStopId &&
+      localStorage.getItem("board-other-screen") === "page" ? "page" : "search";
+  let otherTab = "summary"; // summary | all | poles（乗り場別）
+  let favoriteStops = loadIdList("board-favorite-stops", 10);
+  let recentStops = loadIdList("board-recent-stops", 5);
+  let stopQuery = "";
+  let favNotice = "";
+  let focusSearchInput = false;
+  // 降車専用・終点到着の表示切替（停留所ページ内・端末保存・既定OFF。
+  // 桜町BT・熊本駅前にも同じ切替を付ける）
+  let showArrivals = localStorage.getItem("board-show-arrivals") === "1";
+  // 任意停留所の静的データ（遅延読み込み。取得失敗時はエラー表示し
+  // 既存表示を壊さない）
+  let stopsIndexState = { status: "idle", data: null }; // idle|loading|ok|error
+  let tripsAllState = { status: "idle", data: null };
+  let shardStates = new Map(); // 基礎ID -> {status, data}
+  let detailData = null; // 便詳細に渡す data（ターミナル=data.json／任意=合成）
+  // URLパラメータ ?stop=基礎ID で直接開く
+  {
+    const stopParam = new URLSearchParams(location.search).get("stop");
+    if (stopParam && /^[0-9A-Za-z_-]+$/.test(stopParam)) {
+      if (stopParam === "100002" || stopParam === "100339") {
+        viewMode = "stop";
+        currentStop = stopParam;
+        localStorage.setItem("board-view", "stop");
+        localStorage.setItem("board-terminal",
+          currentStop === "100339" ? "ekimae" : "sakuramachi");
+      } else {
+        viewMode = "other";
+        otherStopId = stopParam;
+        otherScreen = "page";
+        localStorage.setItem("board-view", "other");
+        localStorage.setItem("board-other-stop", otherStopId);
+        localStorage.setItem("board-other-screen", "page");
+        recentStops = pushRecentList(recentStops, otherStopId, 5);
+        saveIdList("board-recent-stops", recentStops);
+      }
+    }
+  }
+  function updateStopUrl(id) {
+    try {
+      const url = new URL(location.href);
+      if (id) url.searchParams.set("stop", id);
+      else url.searchParams.delete("stop");
+      history.replaceState(null, "", url);
+    } catch (e) { /* URL更新失敗でも表示は続ける */ }
+  }
+  async function fetchStaticJson(url) {
+    const res = await fetch(url, { cache: "no-cache" });
+    if (!res.ok) throw new Error(url + " " + res.status);
+    return res.json();
+  }
+  function ensureStopsIndex(force) {
+    if (!force && stopsIndexState.status !== "idle") return;
+    stopsIndexState = { status: "loading", data: stopsIndexState.data };
+    fetchStaticJson("stops-index.json").then((json) => {
+      if (!json || !Array.isArray(json.stops)) throw new Error("stops-index format");
+      stopsIndexState = { status: "ok", data: json };
+    }).catch(() => {
+      stopsIndexState = { status: "error", data: stopsIndexState.data };
+    }).finally(() => {
+      if (viewMode === "other" && otherScreen === "search") {
+        if (!updateSearchResults()) render();
+      }
+    });
+  }
+  function ensureTripsAll(force) {
+    if (!force && tripsAllState.status !== "idle") return;
+    tripsAllState = { status: "loading", data: tripsAllState.data };
+    fetchStaticJson("trips-all.json").then((json) => {
+      if (!json || !Array.isArray(json.trips) || !json.serviceDate) {
+        throw new Error("trips-all format");
+      }
+      tripsAllState = { status: "ok", data: json };
+    }).catch(() => {
+      tripsAllState = { status: "error", data: tripsAllState.data };
+    }).finally(() => {
+      if (viewMode === "other" && otherScreen === "page") render();
+    });
+  }
+  function ensureShard(id, force) {
+    if (!id) return;
+    const cur = shardStates.get(id);
+    if (!force && cur && cur.status !== "idle") return;
+    shardStates.set(id, { status: "loading", data: cur ? cur.data : null });
+    fetchStaticJson("stops/" + encodeURIComponent(id) + ".json").then((json) => {
+      if (!json || !json.stop || !Array.isArray(json.departures)) {
+        throw new Error("shard format");
+      }
+      shardStates.set(id, { status: "ok", data: json });
+    }).catch(() => {
+      const prev = shardStates.get(id);
+      shardStates.set(id, { status: "error", data: prev ? prev.data : null });
+    }).finally(() => {
+      if (viewMode === "other" && otherScreen === "page" &&
+          otherStopId === id) {
+        renderTabs();
+        render();
+      }
+    });
+  }
+  let otherRefetchAtMs = 0;
+  function ensureOtherData() {
+    // 運行日が替わったら静的データを1回取り直す（開きっぱなし対策。
+    // サーバー側が未更新の間は5分間隔まで）
+    const today = currentServiceDateStr();
+    const stale = (st) => st.status === "ok" && st.data &&
+      st.data.serviceDate && st.data.serviceDate < today;
+    if (!debugMode && Date.now() - otherRefetchAtMs > 5 * 60 * 1000 &&
+        (stale(tripsAllState) || stale(stopsIndexState))) {
+      otherRefetchAtMs = Date.now();
+      if (stale(stopsIndexState)) ensureStopsIndex(true);
+      if (stale(tripsAllState)) {
+        ensureTripsAll(true);
+        if (otherStopId) ensureShard(otherStopId, true);
+      }
+    }
+    if (otherScreen === "search") ensureStopsIndex(false);
+    else if (otherStopId) {
+      ensureTripsAll(false);
+      ensureShard(otherStopId, false);
+    }
+  }
   let debugMode = false; // 非永続。開くたびOFF
   let vehHistory = {};
   try {
@@ -3404,6 +3789,7 @@ if (typeof document !== "undefined") {
     return `${y}-${m}-${d}`;
   }
   let depCache = new Map();
+  let arrivalInputsCache = { data: null, stop: null, inputs: [] };
   let detailKey = null;
   let lastPhase = null;
   let lastMinute = null;
@@ -3713,7 +4099,8 @@ if (typeof document !== "undefined") {
     if (emph) dim = false;
     const cls = "row" + (dim ? " departed" : "") + emph +
       (options.isNext && !emph ? " next-frame" : "") +
-      (dep.reference ? " ref-row" : "");
+      (dep.reference ? " ref-row" : "") +
+      (dep.arrivalOnly ? " arrival-row" : "");
     let line2Left = "";
     let line2Marquee = false;
     if (isIntercity(dep)) {
@@ -3729,7 +4116,7 @@ if (typeof document !== "undefined") {
     if (dep.departed && !dep.cancelled && !dep.skipped) {
       posSlot = dep.progress
         ? escapeHtml(dep.progress)
-        : `<span class="departed-badge">発車済み</span>`;
+        : `<span class="departed-badge">${dep.arrivalOnly ? "到着済み" : "発車済み"}</span>`;
     } else if (!dep.cancelled && !dep.skipped) {
       const posText = compactPositionText(dep);
       posSlot = posText === "始発"
@@ -3739,11 +4126,19 @@ if (typeof document !== "undefined") {
     const disp = dep.reference ? null : delayDisplay(dep, nowUnix, dayStart);
     const delaySlot = dep.departed && disp && disp.kind === "unknown"
       ? "" : delayBadgeHtml(dep, nowUnix, dayStart);
+    const poleBadge = options.poleSymbol
+      ? `<span class="pole-badge pole-symbol"><span class="num">${escapeHtml(options.poleSymbol)}</span></span>`
+      : showPole
+        ? `<span class="pole-badge"><span class="num tnum">${escapeHtml(dep.platform)}</span><span class="cap">番のりば</span></span>`
+        : "";
+    const poleHtml = poleBadge && options.mapUrl
+      ? `<a class="pole-map-link" href="${escapeHtml(options.mapUrl)}" target="_blank" rel="noopener" aria-label="のりばの位置をGoogleマップで開く">${poleBadge}</a>`
+      : poleBadge;
     return `<div class="${cls}" data-dep="${escapeHtml(depKeyOf(dep))}"${options.anchor ? ' data-anchor="1"' : ""}>` +
       watermarkHtml(dep) +
-      (showPole ? `<span class="pole-badge"><span class="num tnum">${escapeHtml(dep.platform)}</span><span class="cap">番のりば</span></span>` : "") +
+      poleHtml +
       `<div class="main-col">` +
-        `<div class="line1">${dep.route ? `<span class="route-chip">${escapeHtml(dep.route)}</span>` : ""}${dep.tokhai ? `<span class="tokkai">特快</span>` : ""}${dep.lateNight ? `<span class="late-badge">深夜バス</span>` : ""}${marquee(dep.dest, "dest")}${options.isNext ? `<span class="next-chip">次発</span>` : ""}</div>` +
+        `<div class="line1">${dep.route ? `<span class="route-chip">${escapeHtml(dep.route)}</span>` : ""}${dep.tokhai ? `<span class="tokkai">特快</span>` : ""}${dep.lateNight ? `<span class="late-badge">深夜バス</span>` : ""}${dep.arrivalOnly ? `<span class="arr-badge">着</span>` : ""}${marquee(dep.dest, "dest")}${options.isNext ? `<span class="next-chip">次発</span>` : ""}</div>` +
         `<div class="line2">${line2Left}${line2Marquee ? "" : `<span style="flex:1 1 auto"></span>`}<span class="pos-slot">${posSlot}</span><span class="delay-slot">${delaySlot}</span></div>` +
       `</div>` +
       timeStackHtml(dep, dayStart, "row-time") +
@@ -3821,33 +4216,57 @@ if (typeof document !== "undefined") {
       `<span class="tlabel">到着</span>` + arrStack +
     `</div>`;
   }
-  // ヘッダー3択セグメント: 桜町バスターミナル／熊本駅前／遅延ランキング
-  // （停留所切替と同階層）。ランキングから元のバス停へ戻ると、
-  // 見ていたタブ（currentTab）のまま表示する。
+  // ヘッダー4択セグメント: 桜町バスターミナル／熊本駅前／その他の
+  // 停留所／遅延ランキング（停留所切替と同階層。スマホ幅では
+  // 桜町BT／熊本駅前／停留所検索／ランキングと短縮）。
+  // ランキング・その他の停留所から元のバス停へ戻ると、見ていた
+  // タブ（currentTab）のまま表示する。
   function renderStopTabs() {
     const el = $("stop-tabs");
-    const fallbackNames = { "100002": "桜町バスターミナル", "100339": "熊本駅前" };
+    const labels = {
+      "100002": ["桜町バスターミナル", "桜町BT"],
+      "100339": ["熊本駅前", "熊本駅前"],
+    };
+    const labelHtml = (full, short) =>
+      `<span class="term-full">${escapeHtml(full)}</span>` +
+      `<span class="term-short">${escapeHtml(short)}</span>`;
     el.innerHTML = TERMINALS.map((t) => {
-      const info = DATA && DATA.stops ? DATA.stops[t.parent] : null;
       const active = viewMode === "stop" && t.parent === currentStop;
-      return `<button class="chip term${active ? " active" : ""}" data-stop="${t.parent}">${escapeHtml((info && info.name) || fallbackNames[t.parent])}</button>`;
+      return `<button class="chip term${active ? " active" : ""}" data-stop="${t.parent}">${labelHtml(labels[t.parent][0], labels[t.parent][1])}</button>`;
     }).join("") +
-      `<button class="chip term${viewMode === "ranking" ? " active" : ""}" data-ranking="1">遅延ランキング</button>`;
+      `<button class="chip term${viewMode === "other" ? " active" : ""}" data-other="1">${labelHtml("その他の停留所", "停留所検索")}</button>` +
+      `<button class="chip term${viewMode === "ranking" ? " active" : ""}" data-ranking="1">${labelHtml("遅延ランキング", "ランキング")}</button>`;
     for (const b of el.querySelectorAll("button")) {
       b.onclick = () => {
         if (b.getAttribute("data-ranking")) {
           if (viewMode === "ranking") return;
           viewMode = "ranking";
           localStorage.setItem("board-view", "ranking");
+          updateStopUrl(null);
           pendingAnchor = false;
           renderStopTabs(); renderLegendTerminal(); render();
           window.scrollTo(0, 0);
           return;
         }
+        if (b.getAttribute("data-other")) {
+          // 前回開いていた停留所ページを復元する（初回は検索画面）
+          viewMode = "other";
+          otherScreen = otherStopId ? "page" : "search";
+          localStorage.setItem("board-view", "other");
+          localStorage.setItem("board-other-screen", otherScreen);
+          if (otherScreen === "page") updateStopUrl(otherStopId);
+          else updateStopUrl(null);
+          pendingAnchor = false;
+          ensureOtherData();
+          renderStopTabs(); renderTabs(); renderLegendTerminal(); render();
+          window.scrollTo(0, 0);
+          return;
+        }
         const nextStop = b.getAttribute("data-stop");
-        const returning = viewMode === "ranking" && nextStop === currentStop;
+        const returning = viewMode !== "stop" && nextStop === currentStop;
         viewMode = "stop";
         localStorage.setItem("board-view", "stop");
+        updateStopUrl(null);
         if (!returning) {
           currentStop = nextStop;
           currentTab = "summary";
@@ -3863,8 +4282,38 @@ if (typeof document !== "undefined") {
     }
   }
   let suppressTabClickUntil = 0;
+  function otherPoleCount() {
+    const shard = otherStopId ? shardStates.get(otherStopId) : null;
+    if (shard && shard.data && shard.data.stop &&
+        Array.isArray(shard.data.stop.poles)) {
+      return shard.data.stop.poles.length;
+    }
+    const idx = stopsIndexState.data;
+    const stop = idx && otherStopId
+      ? idx.stops.find((s) => s.id === otherStopId) : null;
+    return stop && Array.isArray(stop.poles) ? stop.poles.length : 0;
+  }
   function renderTabs() {
     const el = $("tabs");
+    if (viewMode === "other") {
+      if (otherScreen !== "page") { el.innerHTML = ""; updateTabScrollButtons(); return; }
+      const mkOther = (key, label) =>
+        `<button class="chip${key === otherTab ? " active" : ""}" data-other-tab="${key}">${label}</button>`;
+      let html = mkOther("summary", "まとめ") + mkOther("all", "すべて");
+      if (otherPoleCount() >= 3) html += mkOther("poles", "乗り場別");
+      else if (otherTab === "poles") otherTab = "summary";
+      el.innerHTML = html;
+      for (const b of el.querySelectorAll("button")) {
+        b.onclick = () => {
+          if (Date.now() < suppressTabClickUntil) return;
+          otherTab = b.getAttribute("data-other-tab");
+          pendingAnchor = otherTab !== "summary";
+          renderTabs(); render();
+        };
+      }
+      updateTabScrollButtons();
+      return;
+    }
     if (!DATA) { el.innerHTML = ""; return; }
     const mk = (key, label) =>
       `<button class="chip${key === currentTab ? " active" : ""}" data-tab="${key}">${label}</button>`;
@@ -3932,7 +4381,10 @@ if (typeof document !== "undefined") {
     $("debug-note").style.display = ranking ? "none" : "";
     const feat = $("legend-featured");
     const common = "まとめタブで、{DESTS}へ降車できる次のバスと到着時刻を表示（基本は到着予測順2便。発車予測5分以内は全便。表示中より早く着く便があれば最速便を追加する場合あり。位置不明も2便に数え、発車時刻後は表示しません。予測はその停留所自身のRT予測がある場合のみ）。";
-    if (currentStop === "100002") {
+    if (viewMode === "other") {
+      feat.innerHTML = "<strong>その他の停留所：</strong>" +
+        escapeHtml("まとめは乗り場（ポール）ごとに分け、記号（A・B・C…）と行先から作った方向ラベルで表示します。表示便数はポール数で変わり、発車予測5分以内の便は枠を超えて全部出します。降車専用・終点到着便は既定では出さず、件数注記の切替で「着」バッジ付きで表示できます（すべて／乗り場別のみ）。");
+    } else if (currentStop === "100002") {
       feat.innerHTML = "<strong>主な行先への次のバス：</strong>" +
         escapeHtml(common.replace("{DESTS}", "熊本駅前・通町筋・熊本城・二の丸駐車場・阿蘇くまもと空港")) +
         escapeHtml("しろめぐりんは周遊後に桜町へ再停車するため、熊本駅行きは2回目、熊本城行きは1回目の停車が乗車機会です。");
@@ -3940,9 +4392,12 @@ if (typeof document !== "undefined") {
       feat.innerHTML = "<strong>主な行先への次のバス：</strong>" +
         escapeHtml(common.replace("{DESTS}", "桜町バスターミナル・通町筋・熊本城・二の丸駐車場・阿蘇くまもと空港"));
     }
-    $("legend-transfer").style.display = currentStop === "100339" ? "" : "none";
-    $("legend-continuation-wrap").style.display = currentStop === "100339" ? "" : "none";
-    $("legend-kirishima").style.display = currentStop === "100002" ? "" : "none";
+    $("legend-transfer").style.display =
+      viewMode === "stop" && currentStop === "100339" ? "" : "none";
+    $("legend-continuation-wrap").style.display =
+      viewMode === "stop" && currentStop === "100339" ? "" : "none";
+    $("legend-kirishima").style.display =
+      viewMode === "stop" && currentStop === "100002" ? "" : "none";
   }
 
   // --- 遅延実績ランキング表示 ---
@@ -5461,8 +5916,405 @@ if (typeof document !== "undefined") {
     return !!a && (a.id === "rank-filter-search" || a.id === "rank-date-input" ||
       a.id === "rank-section-from" || a.id === "rank-section-to");
   }
+
+  // --- その他の停留所（検索・停留所ページ） ---
+  function arrivalNoteHtml(count) {
+    if (!count) return "";
+    const note = showArrivals
+      ? `降車専用・終点到着 ${count}便を表示中（すべて／乗り場別）`
+      : `降車専用・終点到着 ${count}便は表示していません`;
+    return `<div class="arrival-note"><span>${escapeHtml(note)}</span>` +
+      `<button class="chip arrival-toggle${showArrivals ? " active" : ""}" type="button" data-arrival-toggle="1" aria-pressed="${showArrivals ? "true" : "false"}">着便 ${showArrivals ? "ON" : "OFF"}</button></div>`;
+  }
+  // 桜町BT・熊本駅前ののりば地図リンク（data.json の stopCoords。
+  // 座標は [緯度×100000, 経度×100000]。無ければリンクなし）
+  function terminalMapUrl(platform) {
+    const c = DATA && DATA.stopCoords
+      ? DATA.stopCoords[currentStop + "_" + platform] : null;
+    if (!c) return null;
+    return googleMapsUrl(c[0] / 100000, c[1] / 100000);
+  }
+  function indexStopById(id) {
+    const idx = stopsIndexState.data;
+    return idx ? idx.stops.find((s) => s.id === id) || null : null;
+  }
+  function starButtonHtml(id) {
+    const fav = favoriteStops.includes(id);
+    return `<button class="star-btn${fav ? " fav" : ""}" type="button" data-fav-toggle="${escapeHtml(id)}" aria-pressed="${fav ? "true" : "false"}" aria-label="${fav ? "お気に入りから外す" : "お気に入りに登録"}">${fav ? "★" : "☆"}</button>`;
+  }
+  function stopCandidateHtml(stop) {
+    const ops = (stop.ops || []).map((op) => {
+      const info = stopsIndexState.data && stopsIndexState.data.operators
+        ? stopsIndexState.data.operators[op] : null;
+      const short = (info && info.short) || opShort(op);
+      return `<span class="stop-op-chip">${escapeHtml(short)}</span>`;
+    }).join("");
+    const count = stop.count === null || stop.count === undefined
+      ? "" : stop.count > 0 ? `当日${stop.count}便` : "当日便なし";
+    return `<div class="stop-result" data-stop-select="${escapeHtml(stop.id)}" role="button" tabindex="0">` +
+      `<span class="stop-result-main"><span class="stop-result-name">${escapeHtml(stop.name || stop.id)}</span>` +
+      `<span class="stop-result-meta">${ops}${count ? `<span class="stop-result-count">${escapeHtml(count)}</span>` : ""}</span></span>` +
+      starButtonHtml(stop.id) + `</div>`;
+  }
+  function searchResultsHtml() {
+    let html = favNotice
+      ? `<div class="fav-notice">${escapeHtml(favNotice)}</div>` : "";
+    const query = stopQuery.trim();
+    if (query) {
+      if (stopsIndexState.status === "loading" && !stopsIndexState.data) {
+        return html + `<div class="loading">停留所一覧を読み込み中…</div>`;
+      }
+      if (stopsIndexState.status === "error" && !stopsIndexState.data) {
+        return html + `<div class="empty">停留所一覧を取得できませんでした。<button class="chip" type="button" data-other-retry="1">再取得</button></div>`;
+      }
+      const stops = stopsIndexState.data ? stopsIndexState.data.stops : [];
+      const all = searchStops(stops, query, Number.MAX_SAFE_INTEGER);
+      const shown = all.slice(0, 100);
+      if (!shown.length) {
+        return html + `<div class="empty">「${escapeHtml(query)}」に一致する停留所はありません。</div>`;
+      }
+      html += shown.map(stopCandidateHtml).join("");
+      if (all.length > shown.length) {
+        html += `<div class="stop-search-note">上位${shown.length}件を表示しています（全${all.length}件）。前方一致・当日便数の多い順です。</div>`;
+      }
+      return html;
+    }
+    const rowFor = (id) => stopCandidateHtml(indexStopById(id) || { id, name: id });
+    html += `<div class="stop-section-head">お気に入り（${favoriteStops.length}/10）</div>`;
+    html += favoriteStops.length
+      ? favoriteStops.map(rowFor).join("")
+      : `<div class="empty">お気に入りはまだありません。停留所ページや検索候補の☆で登録できます（最大10件）。</div>`;
+    if (recentStops.length) {
+      html += `<div class="stop-section-head">最近見た停留所</div>` +
+        recentStops.map(rowFor).join("");
+    }
+    if (stopsIndexState.status === "error" && !stopsIndexState.data) {
+      html += `<div class="empty">停留所一覧を取得できませんでした。検索は使えませんが、お気に入り・最近見た停留所は開けます。<button class="chip" type="button" data-other-retry="1">再取得</button></div>`;
+    } else {
+      html += `<div class="stop-search-note">停留所名または読み（ひらがな・カタカナ）で検索できます。</div>`;
+    }
+    return html;
+  }
+  function updateSearchResults() {
+    const el = $("stop-search-results");
+    if (!el) return false;
+    el.innerHTML = searchResultsHtml();
+    return true;
+  }
+  function toggleFavorite(id) {
+    const r = toggleFavoriteList(favoriteStops, id, 10);
+    if (r.full) {
+      favNotice = "お気に入りは最大10件までです。登録するには、どれか1件を☆で外してください。";
+    } else {
+      favoriteStops = r.list;
+      saveIdList("board-favorite-stops", favoriteStops);
+      favNotice = "";
+    }
+    if (viewMode === "other" && otherScreen === "search") {
+      if (!updateSearchResults()) render();
+    } else {
+      render();
+    }
+  }
+  function selectOtherStop(id) {
+    if (id === "100002" || id === "100339") {
+      // 既存2ターミナルは従来の発車案内で表示する
+      viewMode = "stop";
+      currentStop = id;
+      currentTab = "summary";
+      localStorage.setItem("board-view", "stop");
+      localStorage.setItem("board-terminal",
+        id === "100339" ? "ekimae" : "sakuramachi");
+      updateStopUrl(null);
+      pendingAnchor = false;
+      renderStopTabs(); renderTabs(); renderLegendTerminal(); render();
+      window.scrollTo(0, 0);
+      return;
+    }
+    viewMode = "other";
+    otherStopId = id;
+    otherScreen = "page";
+    otherTab = "summary";
+    favNotice = "";
+    localStorage.setItem("board-view", "other");
+    localStorage.setItem("board-other-stop", id);
+    localStorage.setItem("board-other-screen", "page");
+    recentStops = pushRecentList(recentStops, id, 5);
+    saveIdList("board-recent-stops", recentStops);
+    updateStopUrl(id);
+    pendingAnchor = false;
+    ensureOtherData();
+    renderStopTabs(); renderTabs(); renderLegendTerminal(); render();
+    window.scrollTo(0, 0);
+  }
+  function openStopSearch() {
+    viewMode = "other";
+    otherScreen = "search";
+    localStorage.setItem("board-view", "other");
+    localStorage.setItem("board-other-screen", "search");
+    updateStopUrl(null);
+    pendingAnchor = false;
+    focusSearchInput = true;
+    ensureOtherData();
+    renderStopTabs(); renderTabs(); renderLegendTerminal(); render();
+    window.scrollTo(0, 0);
+  }
+  // すべて／のりば別／乗り場別の行一覧（発車＋着便を定刻順に混ぜる）。
+  // 次発・初期アンカーは乗車できる便だけで決める。
+  function allRowsHtml(boarding, arrivals, nowUnix, dayStart, opts) {
+    const options = opts || {};
+    const rows = [...boarding, ...arrivals]
+      .sort((a, b) => a.schedUnix - b.schedUnix ||
+        (a.arrivalOnly ? 1 : 0) - (b.arrivalOnly ? 1 : 0));
+    const upcoming = boarding.filter((d) => !d.departed && !d.cancelled && !d.skipped);
+    const nextMinute = upcoming.length
+      ? Math.min(...upcoming.map((d) => Math.floor(d.predictedUnix / 60))) : null;
+    const nextKeys = new Set(upcoming
+      .filter((d) => Math.floor(d.predictedUnix / 60) === nextMinute)
+      .map(depKeyOf));
+    const anchorDep = boarding.find((d) => !d.departed &&
+        (d.predictedUnix >= nowUnix ||
+          (d.originStop &&
+            Math.floor(departureBasisUnix(d) / 60) === Math.floor(nowUnix / 60)))) ||
+      rows.find((d) => !d.departed && d.predictedUnix >= nowUnix) || null;
+    const html = rows.map((d) => rowHtml(d, !!options.showPole, nowUnix, dayStart, {
+      isNext: nextKeys.has(depKeyOf(d)),
+      anchor: anchorDep === d,
+      poleSymbol: options.poleSymbols && options.poleCount > 1
+        ? options.poleSymbols[d.stopId] : null,
+      mapUrl: options.mapUrlFor ? options.mapUrlFor(d) : null,
+    })).join("");
+    return { html, anchorDep, rowCount: rows.length };
+  }
+  function renderOther(nowUnix) {
+    renderNowUnix = nowUnix;
+    $("clock").textContent = new Date(nowUnix * 1000).toLocaleTimeString("ja-JP",
+      { hour: "2-digit", minute: "2-digit", timeZone: "Asia/Tokyo" });
+    $("status").textContent = debugMode && debugSnapshot
+      ? `デバッグモード（${fmtJstDateTimeSec(debugSnapshot.t)}の記録を再現中）`
+      : debugMode ? "デバッグモード（12時間前の記録）"
+      : rtFetchedAtMs
+        ? `${fmtJstMonthDayTime(rtFetchedAtMs)}時点・${anyRt ? "RTあり" : "時刻表のみ"}`
+        : "時刻表のみ";
+    $("stale").innerHTML = !debugMode && rtFetchedAtMs &&
+        Date.now() - rtFetchedAtMs > 10 * 60 * 1000
+      ? `<div class="stale">情報が古くなっています（最終取得 ${new Date(rtFetchedAtMs).toLocaleString("ja-JP", { timeZone: "Asia/Tokyo" })}）。「更新」で最新情報を取得できます。</div>`
+      : "";
+    const caution = (DATA && DATA.referenceCaution) ||
+      (tripsAllState.data && tripsAllState.data.referenceCaution);
+    $("caution").innerHTML = caution
+      ? `<div class="caution">${escapeHtml(caution)}</div>` : "";
+    ensureOtherData();
+    const content = $("content");
+    if (otherScreen === "search") {
+      $("tabs-wrap").style.display = "none";
+      $("alerts").style.display = "none";
+      const input = $("stop-search-input");
+      if (input && document.activeElement === input) {
+        // 入力中は再描画しない（候補だけ input イベントで更新する）
+        lastMinute = Math.floor(nowUnix / 60);
+        return;
+      }
+      content.innerHTML =
+        `<div class="stop-search"><input id="stop-search-input" type="search" ` +
+        `placeholder="停留所名・読みで検索" value="${escapeHtml(stopQuery)}" ` +
+        `autocomplete="off" enterkeyhint="search">` +
+        `<div id="stop-search-results">${searchResultsHtml()}</div></div>`;
+      if (focusSearchInput) {
+        focusSearchInput = false;
+        const el = $("stop-search-input");
+        if (el) el.focus();
+      }
+      lastPhase = Math.floor(Date.now() / ROTATE_MS) % 2;
+      lastMinute = Math.floor(nowUnix / 60);
+      return;
+    }
+    $("tabs-wrap").style.display = "";
+    $("alerts").style.display = "";
+    const shardState = otherStopId ? shardStates.get(otherStopId) : null;
+    const shard = shardState ? shardState.data : null;
+    const tripsAll = tripsAllState.data;
+    const indexStop = otherStopId ? indexStopById(otherStopId) : null;
+    const stopName = (shard && shard.stop && shard.stop.name) ||
+      (indexStop && indexStop.name) || otherStopId || "";
+    const nameParts = splitParenName(stopName);
+    const headHtml = `<div class="stop-page-head">` +
+      `<button class="chip" type="button" data-other-back="1">← 停留所検索</button>` +
+      `<h2>${escapeHtml(nameParts.main)}${nameParts.paren ? `<span class="stop-paren">${escapeHtml(nameParts.paren)}</span>` : ""}${escapeHtml(nameParts.rest || "")}</h2>` +
+      (otherStopId ? starButtonHtml(otherStopId) : "") + `</div>` +
+      (favNotice ? `<div class="fav-notice">${escapeHtml(favNotice)}</div>` : "");
+    let bodyHtml = "";
+    const loading = tripsAllState.status === "loading" ||
+      (shardState && shardState.status === "loading");
+    if (!tripsAll || !shard) {
+      bodyHtml = loading
+        ? `<div class="loading">発車情報を読み込み中…</div>`
+        : `<div class="empty">この停留所の発車情報を取得できませんでした。既存の表示には影響ありません。<button class="chip" type="button" data-other-retry="1">再取得</button></div>`;
+      content.innerHTML = headHtml + bodyHtml;
+      renderAlerts();
+      lastMinute = Math.floor(nowUnix / 60);
+      return;
+    }
+    if (shard.serviceDate !== tripsAll.serviceDate) {
+      content.innerHTML = headHtml +
+        `<div class="empty">停留所データを更新中のため表示できません。少し待って再取得してください。<button class="chip" type="button" data-other-retry="1">再取得</button></div>`;
+      renderAlerts();
+      lastMinute = Math.floor(nowUnix / 60);
+      return;
+    }
+    if (debugMode && debugSnapshot &&
+        debugSnapshot.serviceDate !== tripsAll.serviceDate) {
+      // デバッグ対象日の全便データが無い範囲は近似で埋めず明示する
+      content.innerHTML = headHtml +
+        `<div class="empty">記録なし（デバッグ対象日 ${escapeHtml(debugSnapshot.serviceDate)} の停留所データが保持されていないため、この停留所は再現できません）。</div>`;
+      renderAlerts();
+      lastMinute = Math.floor(nowUnix / 60);
+      return;
+    }
+    // 便詳細・運賃用に trips-all へシャードの運賃表を合成する
+    let poles = sortedPoles((shard.stop && shard.stop.poles) ||
+      (indexStop && indexStop.poles) || []);
+    if (!poles.length) {
+      // ポール一覧が無いシャードでも発車一覧の停車ポールから組み立てる
+      const seen = new Map();
+      for (const e of shard.departures || []) {
+        if (e.stopId && !seen.has(e.stopId)) {
+          seen.set(e.stopId, { id: e.stopId, suffix: platformOf(e.stopId) });
+        }
+      }
+      poles = sortedPoles([...seen.values()]);
+    }
+    const poleSymbols = poleSymbolsById(poles);
+    detailData = {
+      ...tripsAll,
+      stops: { [otherStopId]: { name: stopName, platforms: [] } },
+      fares: shard.fares || {},
+    };
+    if (!debugMode && (!obs || obs.serviceDate !== tripsAll.serviceDate)) {
+      obs = loadObservations(tripsAll.serviceDate);
+    }
+    if (!debugMode && obs && obs.serviceDate === tripsAll.serviceDate &&
+        serverActuals) {
+      const merged = mergeServerActuals(obs, serverActuals, detailData);
+      if (merged) saveObservations(obs);
+    }
+    const obsForBoard = obs && obs.serviceDate === tripsAll.serviceDate
+      ? obs : null;
+    const { departures, arrivals: arrivalInputs } =
+      buildShardDepartures(shard, tripsAll);
+    const board = buildBoard(detailData, otherStopId, RT, nowUnix, vehHistory, {
+      obs: obsForBoard,
+      departures,
+      arrivals: showArrivals ? arrivalInputs : [],
+      skipAccumulate: true,
+    });
+    const deps = board.deps;
+    const arrivals = board.arrivals;
+    const dayStart = board.dayStart;
+    renderDayStart = dayStart;
+    const prevDetailDep = detailKey ? depCache.get(detailKey) : null;
+    depCache = new Map([...deps, ...arrivals].map((d) => [depKeyOf(d), d]));
+    if (detailKey && prevDetailDep && !depCache.has(detailKey)) {
+      depCache.set(detailKey, prevDetailDep);
+    }
+    const noteHtml = arrivalNoteHtml(arrivalInputs.length);
+    if (isBeforeOperatingDay(tripsAll.serviceDate, nowUnix)) {
+      bodyHtml = noteHtml +
+        `<div class="ended"><h2>本日の運行は終了しました</h2><p>本日の最終便は発車しました。発車案内は午前4時に翌日分へ切り替わります。</p></div>`;
+    } else if (!deps.length && !arrivalInputs.length) {
+      bodyHtml = `<div class="ended"><h2>本日の運行はありません</h2></div>`;
+    } else if (otherTab === "summary") {
+      const serviceEnded = deps.length > 0 &&
+        deps.every((d) => d.departed || d.cancelled || d.skipped);
+      if (!deps.length) {
+        bodyHtml = noteHtml +
+          `<div class="ended"><h2>本日の発車はありません</h2></div>`;
+      } else if (serviceEnded) {
+        bodyHtml = noteHtml +
+          `<div class="ended"><h2>本日の運行は終了しました</h2><p>本日の最終便は発車しました。発車案内は午前4時に翌日分へ切り替わります。</p></div>`;
+      } else {
+        const limit = summaryLimitForPoleCount(poles.length);
+        const sections = poles.map((pole) => {
+          const group = deps.filter((d) => d.stopId === pole.id);
+          const { picked } = pickStopSummary(group, nowUnix, limit);
+          const label = directionLabel(group) || pole.direction || "";
+          const mapUrl = googleMapsUrl(pole.lat, pole.lon);
+          const rowsHtml = picked.length
+            ? picked.map((d) => compactRowHtml(d, nowUnix, dayStart)).join("")
+            : `<div class="group-end">${group.length ? "本日分は終了しました" : "本日の運行はありません"}</div>`;
+          return `<div class="pf-section pole-section"><div class="pf-rows">` +
+            `<div class="pole-head">` +
+            (poles.length > 1
+              ? `<span class="pole-sym">${escapeHtml(poleSymbols[pole.id] || "")}</span>` : "") +
+            (pole.platform
+              ? `<span class="pole-platform">${escapeHtml(pole.platform)}番のりば</span>` : "") +
+            (label ? `<span class="pole-dir">${escapeHtml(label)}</span>` : "") +
+            (mapUrl
+              ? `<a class="pole-map" href="${escapeHtml(mapUrl)}" target="_blank" rel="noopener">地図</a>` : "") +
+            `</div>${rowsHtml}</div></div>`;
+        });
+        bodyHtml = noteHtml + columnGridHtml(sections);
+      }
+    } else if (otherTab === "poles" && poles.length >= 3) {
+      const sections = poles.map((pole) => {
+        const group = deps.filter((d) => d.stopId === pole.id);
+        const groupArr = arrivals.filter((d) => d.stopId === pole.id);
+        const label = directionLabel(group) || pole.direction || "";
+        const mapUrl = googleMapsUrl(pole.lat, pole.lon);
+        const { html } = allRowsHtml(group, groupArr, nowUnix, dayStart, {});
+        return `<div class="pole-block"><div class="pole-head">` +
+          `<span class="pole-sym">${escapeHtml(poleSymbols[pole.id] || "")}</span>` +
+          (pole.platform
+            ? `<span class="pole-platform">${escapeHtml(pole.platform)}番のりば</span>` : "") +
+          (label ? `<span class="pole-dir">${escapeHtml(label)}</span>` : "") +
+          (mapUrl
+            ? `<a class="pole-map" href="${escapeHtml(mapUrl)}" target="_blank" rel="noopener">地図</a>` : "") +
+          `</div>` +
+          (html || `<div class="group-end">本日の運行はありません</div>`) +
+          `</div>`;
+      });
+      bodyHtml = noteHtml + sections.join("");
+    } else {
+      const { html, anchorDep } = allRowsHtml(deps, arrivals, nowUnix, dayStart, {
+        poleSymbols, poleCount: poles.length,
+      });
+      const allDone = deps.length > 0 &&
+        deps.every((d) => d.departed || d.cancelled || d.skipped) &&
+        deps.some((d) => d.departed && !d.cancelled && !d.skipped);
+      bodyHtml = noteHtml + (html ||
+        `<div class="empty">${deps.length ? "現在、表示できる発車情報はありません。" : "本日の発車はありません。"}</div>`);
+      if (allDone) {
+        bodyHtml += `<div class="final-notice"${anchorDep ? "" : ' data-anchor="1"'}>` +
+          `<div class="final-msg">${escapeHtml(stopName)}の本日の最終便は発車しました</div>` +
+          `<div class="final-sub">上にスクロールすると、本日発車済みの便を確認できます</div></div>`;
+      }
+    }
+    content.innerHTML = headHtml + bodyHtml;
+    if (pendingAnchor) {
+      pendingAnchor = false;
+      const el = content.querySelector('[data-anchor="1"]');
+      if (el) {
+        const header = document.querySelector("header");
+        const offset = header ? header.offsetHeight : 0;
+        const y = el.getBoundingClientRect().top + window.scrollY - offset;
+        window.scrollTo(0, Math.max(0, y));
+      } else {
+        window.scrollTo(0, 0);
+      }
+    }
+    renderAlerts();
+    setupMarquees();
+    lastPhase = Math.floor(Date.now() / ROTATE_MS) % 2;
+    lastMinute = Math.floor(nowUnix / 60);
+    if (detailKey) renderDetail();
+  }
   function render() {
     const nowUnix = effectiveNowUnix();
+    if (viewMode === "other" && otherScreen === "search") {
+      // 検索画面はデバッグ記録の有無によらず使える
+      renderOther(nowUnix);
+      return;
+    }
     if (debugMode && viewMode !== "ranking" && debugStatus !== "ready") {
       // 記録が無い・取得中・取得失敗は、近似で埋めず明示する
       renderNowUnix = nowUnix;
@@ -5487,8 +6339,15 @@ if (typeof document !== "undefined") {
       } else {
         msg = "12時間前の記録を読み込み中…";
       }
-      $("content").innerHTML = `<div class="empty">${escapeHtml(msg)}</div>`;
+      $("content").innerHTML = `<div class="empty">${escapeHtml(msg)}</div>` +
+        (viewMode === "other"
+          ? `<div><button class="chip" type="button" data-other-back="1">← 停留所検索</button></div>`
+          : "");
       lastMinute = Math.floor(nowUnix / 60);
+      return;
+    }
+    if (viewMode === "other") {
+      renderOther(nowUnix);
       return;
     }
     if (!DATA) {
@@ -5514,8 +6373,20 @@ if (typeof document !== "undefined") {
       const merged = mergeServerActuals(obs, serverActuals, DATA);
       if (merged && !debugMode) saveObservations(obs);
     }
+    detailData = DATA;
+    // 降車専用・終点到着（着表示）は data.json の trips から生成する
+    // （data 版×停留所でキャッシュし、毎描画の全便走査を避ける）
+    if (viewMode === "stop" &&
+        (arrivalInputsCache.data !== DATA ||
+          arrivalInputsCache.stop !== currentStop)) {
+      arrivalInputsCache = {
+        data: DATA, stop: currentStop,
+        inputs: buildArrivals(DATA, currentStop),
+      };
+    }
+    const arrivalInputs = viewMode === "stop" ? arrivalInputsCache.inputs : [];
     const board = buildBoard(DATA, currentStop, RT, nowUnix, vehHistory,
-      { obs });
+      { obs, arrivals: showArrivals ? arrivalInputs : [] });
     // デバッグ再現では記録時点の車両履歴を毎回そのまま使う
     // （更新後の履歴で再描画すると観測リンク判定が変わってしまう）
     if (!debugMode) {
@@ -5524,10 +6395,11 @@ if (typeof document !== "undefined") {
       if (board.obsChanged) saveObservations(obs);
     }
     const deps = board.deps;
+    const arrivals = board.arrivals || [];
     const dayStart = board.dayStart;
     renderDayStart = dayStart;
     const prevDetailDep = detailKey ? depCache.get(detailKey) : null;
-    depCache = new Map(deps.map((d) => [depKeyOf(d), d]));
+    depCache = new Map([...deps, ...arrivals].map((d) => [depKeyOf(d), d]));
     if (detailKey && prevDetailDep && !depCache.has(detailKey)) {
       depCache.set(detailKey, prevDetailDep);
     }
@@ -5556,38 +6428,32 @@ if (typeof document !== "undefined") {
     } else if (isBeforeOperatingDay(DATA.serviceDate, nowUnix)) {
       // 翌運行日分が04:00前に先行デプロイされている間は終了画面を維持。
       // 分境界の再描画で04:00に自動で通常表示へ切り替わる。
-      content.innerHTML =
+      content.innerHTML = arrivalNoteHtml(arrivalInputs.length) +
         `<div class="ended"><h2>本日の運行は終了しました</h2><p>本日の最終便は発車しました。発車案内は午前4時に翌日分へ切り替わります。</p></div>`;
     } else if (currentTab === "summary") {
       const serviceEnded = deps.length > 0 &&
         deps.every((d) => d.departed || d.cancelled || d.skipped);
       content.innerHTML = serviceEnded
-        ? `<div class="ended"><h2>本日の運行は終了しました</h2><p>本日の最終便は発車しました。発車案内は午前4時に翌日分へ切り替わります。</p></div>`
-        : renderSummary(deps, nowUnix, dayStart);
+        ? arrivalNoteHtml(arrivalInputs.length) +
+          `<div class="ended"><h2>本日の運行は終了しました</h2><p>本日の最終便は発車しました。発車案内は午前4時に翌日分へ切り替わります。</p></div>`
+        : renderSummary(deps, nowUnix, dayStart, arrivalInputs.length);
     } else {
       const rows = currentTab === "all"
         ? deps
         : deps.filter((d) => d.platform === currentTab.slice(2));
-      // 次発: 未発車で予測時刻の分が最も早い便（同時刻は全便）
-      const upcoming = rows.filter((d) => !d.departed && !d.cancelled && !d.skipped);
-      const nextMinute = upcoming.length
-        ? Math.min(...upcoming.map((d) => Math.floor(d.predictedUnix / 60))) : null;
-      const nextKeys = new Set(upcoming
-        .filter((d) => Math.floor(d.predictedUnix / 60) === nextMinute)
-        .map(depKeyOf));
-      // 初期位置: 定刻順で最初の未発車便（予測が現在以降、または
-      // 始発便で発車分の分の中）
-      const anchorDep = rows.find((d) => !d.departed &&
-        (d.predictedUnix >= nowUnix ||
-          (d.originStop &&
-            Math.floor(departureBasisUnix(d) / 60) === Math.floor(nowUnix / 60))));
+      const arrRows = currentTab === "all"
+        ? arrivals
+        : arrivals.filter((d) => d.platform === currentTab.slice(2));
+      const { html: rowsHtml, anchorDep } = allRowsHtml(
+        rows, arrRows, nowUnix, dayStart, {
+          showPole: currentTab === "all",
+          mapUrlFor: currentTab === "all"
+            ? (d) => terminalMapUrl(d.platform) : null,
+        });
       const allDone = rows.length > 0 &&
         rows.every((d) => d.departed || d.cancelled || d.skipped) &&
         rows.some((d) => d.departed && !d.cancelled && !d.skipped);
-      let html = rows.map((d) => rowHtml(d, currentTab === "all", nowUnix, dayStart, {
-        isNext: nextKeys.has(depKeyOf(d)),
-        anchor: anchorDep === d,
-      })).join("");
+      let html = rowsHtml;
       if (allDone) {
         const terminalName = (DATA.stops[currentStop] || {}).name || "";
         const msg = currentTab === "all"
@@ -5597,8 +6463,15 @@ if (typeof document !== "undefined") {
           `<div class="final-msg">${escapeHtml(msg)}</div>` +
           `<div class="final-sub">上にスクロールすると、本日発車済みの便を確認できます</div></div>`;
       }
-      content.innerHTML = html ||
-        `<div class="empty">現在、表示できる発車情報はありません。</div>`;
+      const pfMapUrl = currentTab === "all"
+        ? null : terminalMapUrl(currentTab.slice(2));
+      const pfHead = currentTab === "all" ? ""
+        : `<div class="pole-head"><span class="pole-dir">${escapeHtml(currentTab.slice(2))}番のりば</span>` +
+          (pfMapUrl
+            ? `<a class="pole-map" href="${escapeHtml(pfMapUrl)}" target="_blank" rel="noopener">地図</a>` : "") +
+          `</div>`;
+      content.innerHTML = arrivalNoteHtml(arrivalInputs.length) + pfHead +
+        (html || `<div class="empty">現在、表示できる発車情報はありません。</div>`);
     }
     if (pendingAnchor) {
       pendingAnchor = false;
@@ -5638,8 +6511,9 @@ if (typeof document !== "undefined") {
       `</div>`;
   }
 
-  function renderSummary(deps, nowUnix, dayStart) {
+  function renderSummary(deps, nowUnix, dayStart, arrivalCount) {
     const parts = [];
+    if (arrivalCount) parts.push(arrivalNoteHtml(arrivalCount));
     const sections = [];
     for (const p of DATA.stops[currentStop].platforms) {
       const group = deps.filter((d) => d.platform === p);
@@ -5647,10 +6521,16 @@ if (typeof document !== "undefined") {
       const rowsHtml = picked.length
         ? picked.map((d) => compactRowHtml(d, nowUnix, dayStart)).join("")
         : `<div class="group-end">本日分は終了しました</div>`;
-      sections.push(
-        `<div class="pf-section"><div class="pf-rail"><div class="num tnum">${escapeHtml(p)}</div><div class="cap">番のりば</div>` +
+      const mapUrl = terminalMapUrl(p);
+      const railInner = `<div class="num tnum">${escapeHtml(p)}</div><div class="cap">番のりば</div>` +
         (upcomingCount === 1 ? `<div class="rest1">残り1本</div>` : "") +
-        `</div><div class="pf-rows">${rowsHtml}</div></div>`);
+        (mapUrl ? `<div class="rail-map">地図</div>` : "");
+      const rail = mapUrl
+        ? `<a class="pf-rail rail-link" href="${escapeHtml(mapUrl)}" target="_blank" rel="noopener" aria-label="${escapeHtml(p)}番のりばの位置をGoogleマップで開く">${railInner}</a>`
+        : `<div class="pf-rail">${railInner}</div>`;
+      sections.push(
+        `<div class="pf-section">${rail}` +
+        `<div class="pf-rows">${rowsHtml}</div></div>`);
     }
     parts.push(columnGridHtml(sections));
 
@@ -5732,8 +6612,10 @@ if (typeof document !== "undefined") {
     const panel = $("detail-panel");
     if (!dep) { panel.innerHTML = `<div class="detail-head"><div class="l1"><span class="dest">この便の停車バス停情報は取得できませんでした。</span><button id="detail-close" type="button">閉じる</button></div></div>`; bindDetailClose(); return; }
     const nowUnix = renderNowUnix;
-    const dayStart = renderDayStart || dayStartUnix(DATA.serviceDate);
-    const det = buildDetail(DATA, dep, RT, dayStart, nowUnix,
+    const dataForDetail = detailData || DATA;
+    const dayStart = renderDayStart ||
+      dayStartUnix(dataForDetail.serviceDate);
+    const det = buildDetail(dataForDetail, dep, RT, dayStart, nowUnix,
       { serverActuals, obs });
     const fetchedTxt = debugMode && debugSnapshot
       ? `デバッグモード（${fmtJstDateTimeSec(debugSnapshot.t)}の記録）`
@@ -5748,7 +6630,7 @@ if (typeof document !== "undefined") {
       `<span class="dest">${escapeHtml(det.headsign)}</span>` + opChip(dep.op, false) +
       `<button id="detail-close" type="button">閉じる</button></div>` +
       `<div class="l2">${dep.lateNight ? `<span class="late-badge">深夜バス</span>` : ""}<span>${escapeHtml(det.stopName)}</span>` +
-      `<span style="display:inline-flex;align-items:center;gap:0.125rem">${mainTimeInline(dep, dayStart)}</span><span>発</span>` +
+      `<span style="display:inline-flex;align-items:center;gap:0.125rem">${mainTimeInline(dep, dayStart)}</span><span>${dep.arrivalOnly ? "着" : "発"}</span>` +
       (det.reference ? `<span class="rt-badge" style="padding:0.125rem 0.5rem">時刻表（予定）</span>` : delayBadgeHtml(dep, nowUnix, dayStart)) +
       (det.vehicleLabel ? `<span>車両 ${escapeHtml(det.vehicleLabel)}</span>` : "") +
       (fetchedTxt ? `<span style="color:var(--dim)">${fetchedTxt}</span>` : "") +
@@ -5772,7 +6654,11 @@ if (typeof document !== "undefined") {
       const dotCls = row.isBoarding ? "dot boarding"
         : row.isCurrent && !row.currentBetween ? "dot current" : "dot";
       const badges = [];
-      if (row.isBoarding) badges.push(`<span class="d-badge accent">乗車</span>`);
+      if (row.isBoarding) {
+        badges.push(dep.arrivalOnly
+          ? `<span class="d-badge">着</span>`
+          : `<span class="d-badge accent">乗車</span>`);
+      }
       if (row.isTerminus) badges.push(`<span class="d-badge">終点</span>`);
       if (row.noDropoff) badges.push(`<span class="d-badge nodrop">降車不可</span>`);
       if (row.isCurrent && !row.currentBetween) badges.push(`<span class="d-badge accent">${row.vehicleAtStop ? "現在位置・停車中" : "現在位置"}</span>`);
@@ -5817,9 +6703,11 @@ if (typeof document !== "undefined") {
       render();
     } catch (e) {
       if (!debugMode) {
-        $("status").textContent = "発車情報を読み込めませんでした。";
-        if (viewMode === "ranking") render();
-        else $("content").innerHTML = `<div class="empty">発車情報を読み込めませんでした。</div>`;
+        if (viewMode === "ranking" || viewMode === "other") render();
+        else {
+          $("status").textContent = "発車情報を読み込めませんでした。";
+          $("content").innerHTML = `<div class="empty">発車情報を読み込めませんでした。</div>`;
+        }
       }
     }
   }
@@ -5874,7 +6762,10 @@ if (typeof document !== "undefined") {
       debugMeta = null;
       debugFetchError = false;
       syncDebugUi();
-      pendingAnchor = viewMode === "stop" && currentTab !== "summary";
+      pendingAnchor = (viewMode === "stop" && currentTab !== "summary") ||
+        (viewMode === "other" && otherScreen === "page" &&
+          otherTab !== "summary");
+      ensureOtherData();
       render();
       loadDebugSnapshot();
     } else {
@@ -5890,7 +6781,10 @@ if (typeof document !== "undefined") {
       }
       syncDebugUi();
       renderStopTabs(); renderTabs(); renderLegendTerminal();
-      pendingAnchor = viewMode === "stop" && currentTab !== "summary";
+      pendingAnchor = (viewMode === "stop" && currentTab !== "summary") ||
+        (viewMode === "other" && otherScreen === "page" &&
+          otherTab !== "summary");
+      ensureOtherData();
       render();
       loadRt();
       loadActuals(true);
@@ -5921,6 +6815,14 @@ if (typeof document !== "undefined") {
     $("refresh").onclick = () => {
       loadRt();
       if (debugMode) loadDebugSnapshot();
+      if (viewMode === "other") {
+        if (otherScreen === "search") ensureStopsIndex(true);
+        else if (otherStopId) {
+          ensureTripsAll(true);
+          ensureShard(otherStopId, true);
+        }
+        render();
+      }
       if (viewMode === "ranking") {
         loadRanking(true);
         if (rankingDay === "date" && rankingDateStr) loadRankingDate(rankingDateStr);
@@ -5934,6 +6836,36 @@ if (typeof document !== "undefined") {
       }
     };
     $("content").addEventListener("click", (ev) => {
+      if (ev.target.closest("a")) return; // 地図リンク等は通常遷移
+      const favBtn = ev.target.closest("[data-fav-toggle]");
+      if (favBtn) {
+        toggleFavorite(favBtn.getAttribute("data-fav-toggle"));
+        return;
+      }
+      if (ev.target.closest("[data-other-back]")) {
+        openStopSearch();
+        return;
+      }
+      if (ev.target.closest("[data-arrival-toggle]")) {
+        showArrivals = !showArrivals;
+        localStorage.setItem("board-show-arrivals", showArrivals ? "1" : "0");
+        render();
+        return;
+      }
+      if (ev.target.closest("[data-other-retry]")) {
+        if (otherScreen === "search") ensureStopsIndex(true);
+        else if (otherStopId) {
+          ensureTripsAll(true);
+          ensureShard(otherStopId, true);
+        }
+        render();
+        return;
+      }
+      const stopBtn = ev.target.closest("[data-stop-select]");
+      if (stopBtn) {
+        selectOtherStop(stopBtn.getAttribute("data-stop-select"));
+        return;
+      }
       const jumpBtn = ev.target.closest("[data-rank-jump]");
       if (jumpBtn) {
         const el = document.getElementById(jumpBtn.getAttribute("data-rank-jump"));
@@ -6212,6 +7144,12 @@ if (typeof document !== "undefined") {
       }
     });
     $("content").addEventListener("input", (ev) => {
+      if (ev.target.id === "stop-search-input") {
+        stopQuery = ev.target.value;
+        favNotice = "";
+        updateSearchResults();
+        return;
+      }
       if (ev.target.id === "rank-section-from" ||
           ev.target.id === "rank-section-to") {
         if (ev.target.id === "rank-section-from") {
@@ -6235,6 +7173,14 @@ if (typeof document !== "undefined") {
         });
       }
     });
+    $("content").addEventListener("keydown", (ev) => {
+      const stopBtn = ev.target.closest
+        ? ev.target.closest("[data-stop-select]") : null;
+      if (stopBtn && (ev.key === "Enter" || ev.key === " ")) {
+        ev.preventDefault();
+        selectOtherStop(stopBtn.getAttribute("data-stop-select"));
+      }
+    });
     $("detail-overlay").addEventListener("click", (ev) => {
       if (ev.target === $("detail-overlay")) closeDetail();
     });
@@ -6244,7 +7190,9 @@ if (typeof document !== "undefined") {
     });
     setupTabBar();
     window.addEventListener("resize", () => {
-      if (DATA && viewMode === "stop" && currentTab === "summary" &&
+      if (((DATA && viewMode === "stop" && currentTab === "summary") ||
+            (viewMode === "other" && otherScreen === "page" &&
+              otherTab === "summary")) &&
           lastSummaryColumns !== null &&
           summaryColumnCount() !== lastSummaryColumns) render();
       // 区間折れ線グラフは画面幅で viewBox 幅を変えるため、区分が
@@ -6258,7 +7206,9 @@ if (typeof document !== "undefined") {
         }
       }
     });
-    // 時刻表JSONの取得前から3択セグメントを出す（ランキング初期表示対応）
+    // 時刻表JSONの取得前から4択セグメントを出す（ランキング・
+    // その他の停留所の初期表示対応。任意停留所データは遅延読み込み）
+    ensureOtherData();
     renderStopTabs(); renderTabs(); renderLegendTerminal(); render();
     await loadData();
     await loadRt();
