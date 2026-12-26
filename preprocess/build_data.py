@@ -20,7 +20,11 @@
   運行日境界は04:00だが、日次ビルドはGitHub Actionsのスケジュール遅延を
   見込んで02:40 JSTに前倒し実行するため、02:00〜04:00の実行では
   その日の04:00から始まる運行日分を先行生成する。00:00〜02:00は
-  前運行日（深夜便の運行中）、04:00以降は当日分。
+  前運行日（深夜便の運行中）、04:00以降は当日分。02:00〜04:00の
+  先行生成時は、04:00になるまで前運行日の発車済み便を見られるよう、
+  前運行日分一式（data.json 等＋任意停留所用ファイル）も
+  --out と同じディレクトリの prev/ へ併せて生成する。フロントは
+  04:00前は prev/ を、04:00以降は通常分を表示する。
 - --feeds-dir: 解凍済みGTFSが <feeds-dir>/x_<op>/ にある、または
   ZIPが <feeds-dir>/<op>.zip にあるディレクトリ。再利用を優先し、
   上流への取得は必要最小限にする。
@@ -148,6 +152,7 @@ import math
 import os
 import re
 import shutil
+import subprocess
 import sys
 import time
 import unicodedata
@@ -287,6 +292,16 @@ def service_date_now(now=None):
     now = now or datetime.datetime.now(JST)
     d = now.date()
     if now.hour < 2:
+        d -= datetime.timedelta(days=1)
+    return d
+
+
+def operating_date_now(now=None):
+    """現在の運行日（04:00境界）。02:00〜04:00の先行生成中も
+    前運行日が現在の運行日で、その発車済み便を表示し続ける。"""
+    now = now or datetime.datetime.now(JST)
+    d = now.date()
+    if now.hour < 4:
         d -= datetime.timedelta(days=1)
     return d
 
@@ -2067,12 +2082,40 @@ def main():
     ap.add_argument("--out", default="site/data.json")
     ap.add_argument("--feeds-dir", default=os.path.join(os.path.dirname(__file__), ".cache"))
     ap.add_argument("--download", action="store_true", help="不足分を上流から取得する")
+    ap.add_argument("--skip-ranking", action="store_true",
+                    help="ranking.json を書かない（prev/ 前運行日分用）")
     args = ap.parse_args()
 
     if args.date:
         target = datetime.date.fromisoformat(args.date)
     else:
-        target = service_date_now()
+        now = datetime.datetime.now(JST)
+        target = service_date_now(now)
+        if 2 <= now.hour < 4:
+            # 翌運行日分の先行デプロイで前運行日分が消えると、
+            # 04:00になるまで発車済みの便が見られなくなる。
+            # 前運行日分一式を prev/ へ併せて生成し、フロントは
+            # 04:00前は prev/ を表示する。前運行日分の生成に
+            # 失敗しても翌運行日分の生成・デプロイは止めない
+            # （その場合は従来の04:00前表示にフォールバックする）。
+            prev_date = operating_date_now(now)
+            prev_out = os.path.join(
+                os.path.dirname(os.path.abspath(args.out)),
+                "prev", "data.json")
+            cmd = [sys.executable, os.path.abspath(__file__),
+                   "--date", prev_date.isoformat(),
+                   "--out", prev_out,
+                   "--feeds-dir", args.feeds_dir]
+            cmd.append("--skip-ranking")
+            if args.download:
+                cmd.append("--download")
+            print(f"[prev] 前運行日分 {prev_date} を {prev_out} へ生成",
+                  file=sys.stderr)
+            result = subprocess.run(cmd)
+            if result.returncode != 0:
+                print(f"[prev] 前運行日分の生成に失敗 "
+                      f"(exit {result.returncode})。翌運行日分のみ続行",
+                      file=sys.stderr)
     ymd = target.strftime("%Y%m%d")
     wd = target.weekday()
 
@@ -2786,28 +2829,29 @@ def main():
     # --- ランキング用メタ（--out と同じディレクトリへ ranking.json） ---
     # data.json 自体は増やさない。site/ ごとデプロイされるため
     # daily.yml の変更なしで一緒に公開される。
-    ranking_obj = {
-        "serviceDate": target.isoformat(),
-        "generatedAt": generated_at,
-        "names": ranking_names,
-        "pts": ranking_pts,
-        "catSig": ranking_cat_sig,
-        "trips": ranking_trips,
-    }
-    ranking_path = os.path.join(os.path.dirname(os.path.abspath(args.out)), "ranking.json")
-    ranking_raw = json.dumps(ranking_obj, ensure_ascii=False, separators=(",", ":")).encode("utf-8")
-    with open(ranking_path, "wb") as f:
-        f.write(ranking_raw)
-    stats["ranking"] = {"trips": len(ranking_trips), "names": len(ranking_names),
-                        "catSig": len(ranking_cat_sig),
-                        "catSigAmbiguous": len(ranking_cat_sig_ambiguous),
-                        "pts": len(ranking_pts),
-                        "bytes": len(ranking_raw),
-                        "gzipBytes": len(gzip.compress(ranking_raw, 9))}
-    print(f"wrote {ranking_path}: {len(ranking_raw)} bytes "
-          f"(gzip {len(gzip.compress(ranking_raw, 9))} bytes), "
-          f"trips={len(ranking_trips)} names={len(ranking_names)} "
-          f"pts={len(ranking_pts)}")
+    if not args.skip_ranking:
+        ranking_obj = {
+            "serviceDate": target.isoformat(),
+            "generatedAt": generated_at,
+            "names": ranking_names,
+            "pts": ranking_pts,
+            "catSig": ranking_cat_sig,
+            "trips": ranking_trips,
+        }
+        ranking_path = os.path.join(os.path.dirname(os.path.abspath(args.out)), "ranking.json")
+        ranking_raw = json.dumps(ranking_obj, ensure_ascii=False, separators=(",", ":")).encode("utf-8")
+        with open(ranking_path, "wb") as f:
+            f.write(ranking_raw)
+        stats["ranking"] = {"trips": len(ranking_trips), "names": len(ranking_names),
+                            "catSig": len(ranking_cat_sig),
+                            "catSigAmbiguous": len(ranking_cat_sig_ambiguous),
+                            "pts": len(ranking_pts),
+                            "bytes": len(ranking_raw),
+                            "gzipBytes": len(gzip.compress(ranking_raw, 9))}
+        print(f"wrote {ranking_path}: {len(ranking_raw)} bytes "
+              f"(gzip {len(gzip.compress(ranking_raw, 9))} bytes), "
+              f"trips={len(ranking_trips)} names={len(ranking_names)} "
+              f"pts={len(ranking_pts)}")
     # --- 任意停留所用生成物（--out と同じディレクトリへ） ---
     # stops-index.json / trips-all.json / stops/<基礎ID>.json。
     # すべて静的ファイルで、site/ ごとデプロイされるため

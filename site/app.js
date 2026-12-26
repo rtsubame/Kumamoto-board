@@ -60,8 +60,11 @@ function dayStartUnix(serviceDate) {
   return Date.parse(serviceDate + "T00:00:00+09:00") / 1000;
 }
 // 運行日の開始（serviceDate の04:00 JST）。日次ビルドは02:40 JSTに
-// 前倒し実行され翌運行日分が先行デプロイされるため、04:00までは
-// 終了画面を維持し、表示の切替は04:00のままにする。
+// 前倒し実行され翌運行日分が先行デプロイされるが、前運行日分も
+// prev/ へ併せてデプロイされるため、04:00までは前運行日分
+// （発車済みの便を含む）を表示し、表示の切替は04:00のままにする。
+// prev/ が無い場合（生成失敗等）だけ翌運行日分の時刻表表示に
+// フォールバックする。
 function operatingDayStartUnix(serviceDate) {
   return dayStartUnix(serviceDate) + 4 * 3600;
 }
@@ -3162,6 +3165,48 @@ if (typeof document !== "undefined") {
   let tripsAllState = { status: "idle", data: null };
   let shardStates = new Map(); // 基礎ID -> {status, data}
   let detailData = null; // 便詳細に渡す data（ターミナル=data.json／任意=合成）
+  // 静的データの置き場所。02:40の先行デプロイ後は通常分が翌運行日分に
+  // なるため、04:00前は前運行日分（prev/）を読む。判定は
+  // data-version.json の serviceDate と現在の運行日（04:00境界）の
+  // 比較で行い、prev/ が現在の運行日分でない場合は通常分へ戻す。
+  const CUSTOM_DATA_URL = new URLSearchParams(location.search).has("data");
+  let staticBase = "";
+  let staticBaseDate = null; // staticBase を決めた現在の運行日
+  let staticBasePromise = null; // {date, promise}
+  let staticBaseWaited = null;
+  async function fetchStaticVersionDate(base) {
+    try {
+      const res = await fetch(base + "data-version.json",
+        { cache: "no-cache" });
+      if (!res.ok) return null;
+      const json = await res.json();
+      return json && json.serviceDate ? json.serviceDate : null;
+    } catch (e) {
+      return null;
+    }
+  }
+  function resolveStaticBase() {
+    const operating = currentServiceDateStr();
+    if (staticBaseDate === operating) return Promise.resolve(staticBase);
+    if (staticBasePromise && staticBasePromise.date === operating) {
+      return staticBasePromise.promise;
+    }
+    const promise = (async () => {
+      let base = "";
+      if (!CUSTOM_DATA_URL) {
+        const legacyDate = await fetchStaticVersionDate("");
+        if (legacyDate && legacyDate > operating) {
+          const prevDate = await fetchStaticVersionDate("prev/");
+          if (prevDate === operating) base = "prev/";
+        }
+      }
+      staticBase = base;
+      staticBaseDate = operating;
+      return base;
+    })();
+    staticBasePromise = { date: operating, promise };
+    return promise;
+  }
   // URLパラメータ ?stop=基礎ID で直接開く
   {
     const stopParam = new URLSearchParams(location.search).get("stop");
@@ -3200,7 +3245,7 @@ if (typeof document !== "undefined") {
   function ensureStopsIndex(force) {
     if (!force && stopsIndexState.status !== "idle") return;
     stopsIndexState = { status: "loading", data: stopsIndexState.data };
-    fetchStaticJson("stops-index.json").then((json) => {
+    fetchStaticJson(staticBase + "stops-index.json").then((json) => {
       if (!json || !Array.isArray(json.stops)) throw new Error("stops-index format");
       stopsIndexState = { status: "ok", data: json };
     }).catch(() => {
@@ -3233,7 +3278,7 @@ if (typeof document !== "undefined") {
   function ensureTripsAll(force) {
     if (!force && tripsAllState.status !== "idle") return;
     tripsAllState = { status: "loading", data: tripsAllState.data };
-    fetchStaticJson("trips-all.json").then((json) => {
+    fetchStaticJson(staticBase + "trips-all.json").then((json) => {
       if (!json || !Array.isArray(json.trips) || !json.serviceDate) {
         throw new Error("trips-all format");
       }
@@ -3249,7 +3294,7 @@ if (typeof document !== "undefined") {
     const cur = shardStates.get(id);
     if (!force && cur && cur.status !== "idle") return;
     shardStates.set(id, { status: "loading", data: cur ? cur.data : null });
-    fetchStaticJson("stops/" + encodeURIComponent(id) + ".json").then((json) => {
+    fetchStaticJson(staticBase + "stops/" + encodeURIComponent(id) + ".json").then((json) => {
       if (!json || !json.stop || !Array.isArray(json.departures)) {
         throw new Error("shard format");
       }
@@ -3282,11 +3327,30 @@ if (typeof document !== "undefined") {
     });
   }
   let otherRefetchAtMs = 0;
-  function ensureOtherData() {
+  function ensureOtherData(force) {
+    const today = currentServiceDateStr();
+    if (staticBaseDate !== today) {
+      // 置き場所（通常分／prev/）が決まるまで取得を始めない
+      // （04:00前は前運行日分、04:00以降は通常分）
+      if (otherScreen === "search" && !stopsIndexState.data) {
+        stopsIndexState = { status: "loading", data: null };
+      }
+      if (otherScreen === "page" && !tripsAllState.data) {
+        tripsAllState = { status: "loading", data: null };
+      }
+      const promise = resolveStaticBase();
+      if (staticBaseWaited !== promise) {
+        staticBaseWaited = promise;
+        promise.then(() => {
+          ensureOtherData(force);
+          if (viewMode === "other") render();
+        });
+      }
+      return;
+    }
     // 運行日が替わったら静的データを1回取り直す（開きっぱなし対策。
     // サーバー側が未更新の間は5分間隔まで）
-    const today = currentServiceDateStr();
-    const stale = (st) => st.status === "ok" && st.data &&
+    const stale = (st) => st && st.status === "ok" && st.data &&
       st.data.serviceDate && st.data.serviceDate < today;
     if (!debugMode && Date.now() - otherRefetchAtMs > 5 * 60 * 1000 &&
         (stale(tripsAllState) || stale(stopsIndexState))) {
@@ -3297,10 +3361,12 @@ if (typeof document !== "undefined") {
         if (otherStopId) ensureShard(otherStopId, true);
       }
     }
-    if (otherScreen === "search") ensureStopsIndex(false);
+    if (otherScreen === "search") ensureStopsIndex(!!force);
     else if (otherStopId) {
-      ensureTripsAll(false);
-      ensureShard(otherStopId, false);
+      ensureTripsAll(!!force);
+      // 運行日切替後に前運行日分のシャードが残っていたら取り直す
+      const shardStale = stale(shardStates.get(otherStopId));
+      ensureShard(otherStopId, !!force || shardStale);
     }
   }
   let debugMode = false; // 非永続。開くたびOFF
@@ -4444,6 +4510,26 @@ if (typeof document !== "undefined") {
     }
     return out;
   }
+  function otherTabLabels(poles) {
+    const baseLabels = poleTabLabels(poles, null);
+    const duplicated = Object.values(baseLabels)
+      .some((label, i, arr) => arr.indexOf(label) !== i);
+    return duplicated
+      ? poleTabLabels(poles, otherPoleDirections(poles))
+      : baseLabels;
+  }
+  // シャード取得後にポールが判明したらタブを作り直す
+  // （キー・ラベルが今の表示と違う場合のみ。タブのスクロール
+  // 位置を毎描画で戻さないため）
+  function syncOtherTabs(poles) {
+    if (viewMode !== "other" || otherScreen !== "page") return;
+    const labels = otherTabLabels(poles);
+    const expected = [["summary", "まとめ"], ["all", "すべて"],
+      ...poles.map((pole) => ["pole:" + pole.id, labels[pole.id]])];
+    const current = [...$("tabs").querySelectorAll("[data-other-tab]")]
+      .map((b) => [b.getAttribute("data-other-tab"), b.textContent]);
+    if (JSON.stringify(current) !== JSON.stringify(expected)) renderTabs();
+  }
   function renderTabs() {
     const el = $("tabs");
     if (viewMode === "other") {
@@ -4451,18 +4537,13 @@ if (typeof document !== "undefined") {
       const mkOther = (key, label) =>
         `<button class="chip${key === otherTab ? " active" : ""}" data-other-tab="${escapeHtml(key)}" aria-label="${escapeHtml(label)}を表示">${escapeHtml(label)}</button>`;
       let html = mkOther("summary", "まとめ") + mkOther("all", "すべて");
-      // 桜町BT・熊本駅前ののりば別タブと同じ形で、ポールごとに
-      // タブを1つずつ出す（ポール2つ以上の停留所のみ。1つの
-      // 停留所はまとめ／すべてだけ）。以前の「乗り場別」1タブに
-      // 全ポールを縦積みする形は、のりばごとのタブではなかった。
+      // 桜町BT・熊本駅前ののりば別タブと同じ形で、ひとつの乗場に
+      // 対してタブを1つずつ出す（乗場が1つの停留所でもその乗場の
+      // タブを出す）。以前の「乗り場別」1タブに全ポールを縦積み
+      // する形は、のりばごとのタブではなかった。
       const poles = otherPoles();
-      if (poles.length >= 2) {
-        const baseLabels = poleTabLabels(poles, null);
-        const duplicated = Object.values(baseLabels)
-          .some((label, i, arr) => arr.indexOf(label) !== i);
-        const labels = duplicated
-          ? poleTabLabels(poles, otherPoleDirections(poles))
-          : baseLabels;
+      if (poles.length >= 1) {
+        const labels = otherTabLabels(poles);
         for (const pole of poles) {
           html += mkOther("pole:" + pole.id, labels[pole.id]);
         }
@@ -4554,7 +4635,7 @@ if (typeof document !== "undefined") {
     const common = "まとめタブで、{DESTS}へ降車できる次のバスと到着時刻を表示（基本は到着予測順2便。発車予測5分以内は全便。表示中より早く着く便があれば最速便を追加する場合あり。位置不明も2便に数え、発車時刻後は表示しません。予測はその停留所自身のRT予測がある場合のみ）。";
     if (viewMode === "other") {
       feat.innerHTML = "<strong>その他の停留所：</strong>" +
-        escapeHtml("まとめは乗り場（ポール）ごとに分け、記号（A・B・C…。ポール2つの停留所で桜町バスターミナル・熊本駅前方面が判定できる場合は「上」「下」、ポールごとのタブでは「上り」「下り」。両方向とも中心経由で判定できない場合は桜町バスターミナルまでのバス停数が少ない方を上りとします。判定できない郊外同士・環状／循環などはA・Bのまま）と行先から作った方向ラベルで表示します。括弧書きで区別され隣接する停留所（楠団地・熊日前など、ポール同士800m以内）は1停留所に統合し、記号は括弧内の一文字目＋その停留所内のポール記号の2文字（例: 二A・楡A。上り／下りが判定できたポールは二上・楡下のように2文字目が「上」「下」。ポールごとのタブでは括弧内そのまま＋上り／下り）で表示します。人吉IC（人吉ＩＣ乗降口と統合）・八代IC（八代ＩＣ前と統合）・宇土市役所前・新八代駅（東口の高速バス乗り場と西口の一般路線バスを統合し、記号は「東A」「西A」、ポールごとのタブでは「東口（高速バス）」「西口（一般路線バス）」で区別）も同じ2文字記号で一体表示します。駅前・駅北口・駅南口・駅入口などで隣接する原水駅・光の森駅・長陽駅・水前寺駅・一勝地駅・宇土駅・大津駅・高森駅も1停留所に統合し、記号は区別の頭1文字＋ポール記号の2文字（前A・北A・南A、上り／下りが判定できれば前上・北下など）、ポールごとのタブでは駅前・駅北口などそのまま＋上り／下りを表示します。両方に停まる路線が存在しない国立病院・再春医療センター・天草中央総合病院・南熊本・藤崎宮前・阿蘇プラザホテル・菊水IC（菊水インターチェンジと統合）・武蔵ヶ丘（熊本）（武蔵ヶ丘高速バス停前と統合。武蔵ヶ丘（菊陽）側とは別停留所）も同じ方式で統合し、記号は前／構・前／－・駅／－・玄／－・高／イ・熊／高の頭1文字＋ポール記号の2文字、ポールごとのタブでは前・構内・駅前・駅・玄関前・無印・高速バス・インターチェンジ・熊本・高速バス停前と区別します。大津駅には肥後大津駅も含みます（記号は肥Aなど）。桜町バスターミナル・熊本駅前ののりば別タブと同じように、ポール2つ以上の停留所ではポールごとにタブが1つずつあります。表示便数は統合後のポール数で変わり、発車予測5分以内の便は枠を超えて全部出します。降車専用・終点到着便は既定では出さず、件数注記の切替で「着」バッジ付きで表示できます（すべて／ポールごとのタブのみ）。");
+        escapeHtml("まとめは乗り場（ポール）ごとに分け、記号（A・B・C…。ポール2つの停留所で桜町バスターミナル・熊本駅前方面が判定できる場合は「上」「下」、ポールごとのタブでは「上り」「下り」。両方向とも中心経由で判定できない場合は桜町バスターミナルまでのバス停数が少ない方を上りとします。判定できない郊外同士・環状／循環などはA・Bのまま）と行先から作った方向ラベルで表示します。括弧書きで区別され隣接する停留所（楠団地・熊日前など、ポール同士800m以内）は1停留所に統合し、記号は括弧内の一文字目＋その停留所内のポール記号の2文字（例: 二A・楡A。上り／下りが判定できたポールは二上・楡下のように2文字目が「上」「下」。ポールごとのタブでは括弧内そのまま＋上り／下り）で表示します。人吉IC（人吉ＩＣ乗降口と統合）・八代IC（八代ＩＣ前と統合）・宇土市役所前・新八代駅（東口の高速バス乗り場と西口の一般路線バスを統合し、記号は「東A」「西A」、ポールごとのタブでは「東口（高速バス）」「西口（一般路線バス）」で区別）も同じ2文字記号で一体表示します。駅前・駅北口・駅南口・駅入口などで隣接する原水駅・光の森駅・長陽駅・水前寺駅・一勝地駅・宇土駅・大津駅・高森駅も1停留所に統合し、記号は区別の頭1文字＋ポール記号の2文字（前A・北A・南A、上り／下りが判定できれば前上・北下など）、ポールごとのタブでは駅前・駅北口などそのまま＋上り／下りを表示します。両方に停まる路線が存在しない国立病院・再春医療センター・天草中央総合病院・南熊本・藤崎宮前・阿蘇プラザホテル・菊水IC（菊水インターチェンジと統合）・武蔵ヶ丘（熊本）（武蔵ヶ丘高速バス停前と統合。武蔵ヶ丘（菊陽）側とは別停留所）も同じ方式で統合し、記号は前／構・前／－・駅／－・玄／－・高／イ・熊／高の頭1文字＋ポール記号の2文字、ポールごとのタブでは前・構内・駅前・駅・玄関前・無印・高速バス・インターチェンジ・熊本・高速バス停前と区別します。大津駅には肥後大津駅も含みます（記号は肥Aなど）。桜町バスターミナル・熊本駅前ののりば別タブと同じように、ひとつの乗場に対してタブが1つずつあります（乗場が1つの停留所でもその乗場のタブがあります）。表示便数は統合後のポール数で変わり、発車予測5分以内の便は枠を超えて全部出します。降車専用・終点到着便は既定では出さず、件数注記の切替で「着」バッジ付きで表示できます（すべて／ポールごとのタブのみ）。");
     } else if (currentStop === "100002") {
       feat.innerHTML = "<strong>主な行先への次のバス：</strong>" +
         escapeHtml(common.replace("{DESTS}", "熊本駅前・通町筋・熊本城・二の丸駐車場・阿蘇くまもと空港")) +
@@ -6286,9 +6367,10 @@ if (typeof document !== "undefined") {
     })).join("");
     return { html, anchorDep, rowCount: rows.length };
   }
-  // 04:00前に翌運行日分が先行デプロイされている間、終了画面は
-  // まとめタブのみ（README仕様）。すべて／ポールごとのタブ／のりば別は
-  // 翌運行日分の時刻表として表示し、タブを機能させる。
+  // 04:00前は前運行日分（prev/）を表示するのが通常で、この注記は
+  // prev/ が無く翌運行日分へフォールバックした場合だけ出す。
+  // その場合も終了画面はまとめタブのみで、すべて／ポールごとの
+  // タブ／のりば別は翌運行日分の時刻表としてタブを機能させる。
   function nextDayNoticeHtml(serviceDate) {
     const m = /^(\d{4})-(\d{2})-(\d{2})$/.exec(serviceDate || "");
     const label = m ? `${Number(m[2])}/${Number(m[3])}` : serviceDate;
@@ -6393,6 +6475,7 @@ if (typeof document !== "undefined") {
       poles = sortedPoles([...seen.values()]);
     }
     const poleSymbols = poleSymbolsById(poles);
+    syncOtherTabs(poles);
     detailData = {
       ...tripsAll,
       stops: { [otherStopId]: { name: stopName, platforms: [] } },
@@ -6466,7 +6549,7 @@ if (typeof document !== "undefined") {
         });
         bodyHtml = noteHtml + columnGridHtml(sections);
       }
-    } else if (otherTab.startsWith("pole:") && poles.length >= 2) {
+    } else if (otherTab.startsWith("pole:") && poles.length >= 1) {
       // ポールごとのタブ: 選んだポールの全日分だけを、桜町BT・
       // 熊本駅前ののりば別タブと同じ形で表示する（発車済み便は
       // 上スクロール、初期位置は次発、全部発車済みなら最終便
@@ -6658,9 +6741,10 @@ if (typeof document !== "undefined") {
       if (!rankingInputFocused()) replaceRankingContent(renderRanking());
     } else if (isBeforeOperatingDay(DATA.serviceDate, nowUnix) &&
         currentTab === "summary") {
-      // 翌運行日分が04:00前に先行デプロイされている間、終了画面は
-      // まとめタブのみ維持する（すべて／のりば別は翌運行日分の
-      // 時刻表を表示）。分境界の再描画で04:00に自動で切り替わる。
+      // 04:00前は前運行日分（prev/）を表示する。prev/ が無く
+      // 翌運行日分へフォールバックした場合だけ、終了画面はまとめ
+      // タブのみ維持する（すべて／のりば別は翌運行日分の時刻表を
+      // 表示）。04:00の切替は checkOperatingDayRollover が行う。
       content.innerHTML = arrivalNoteHtml(arrivalInputs.length) +
         `<div class="ended"><h2>本日の運行は終了しました</h2><p>本日の最終便は発車しました。発車案内は午前4時に翌日分へ切り替わります。</p></div>`;
     } else if (currentTab === "summary") {
@@ -6927,9 +7011,34 @@ if (typeof document !== "undefined") {
     if (b) b.onclick = closeDetail;
   }
 
+  // 04:00の運行日切替（開きっぱなし対策）。切替前は前運行日分
+  // （prev/ または先行デプロイ前の通常分）、切替後は通常分の
+  // 翌運行日分へ取り直す。先行デプロイ分を既に保持している場合は
+  // 取り直さずゲート解除だけ。サーバー側が未更新の間は5分間隔で
+  // 取り直す。
+  let lastOperatingDate = currentServiceDateStr();
+  let staticReloadAtMs = 0;
+  function checkOperatingDayRollover() {
+    const operating = currentServiceDateStr();
+    const rolled = operating !== lastOperatingDate;
+    if (rolled) lastOperatingDate = operating;
+    if (debugMode) return;
+    const dataStale = DATA && DATA.serviceDate &&
+      DATA.serviceDate < operating;
+    const otherStale = tripsAllState.data &&
+      tripsAllState.data.serviceDate < operating;
+    if (!rolled && !dataStale && !otherStale) return;
+    if (!rolled && Date.now() - staticReloadAtMs < 5 * 60 * 1000) return;
+    staticReloadAtMs = Date.now();
+    otherRefetchAtMs = 0;
+    if (!DATA || DATA.serviceDate !== operating) loadData();
+    if (viewMode === "other") ensureOtherData();
+  }
   async function loadData() {
     try {
-      const res = await fetch(DATA_URL, { cache: "no-cache" });
+      await resolveStaticBase();
+      const url = CUSTOM_DATA_URL ? DATA_URL : staticBase + DATA_URL;
+      const res = await fetch(url, { cache: "no-cache" });
       liveDATA = await res.json();
       if (!debugMode) {
         DATA = liveDATA;
@@ -7088,11 +7197,8 @@ if (typeof document !== "undefined") {
         return;
       }
       if (ev.target.closest("[data-other-retry]")) {
-        if (otherScreen === "search") ensureStopsIndex(true);
-        else if (otherStopId) {
-          ensureTripsAll(true);
-          ensureShard(otherStopId, true);
-        }
+        staticBaseDate = null; // 置き場所も判定し直す
+        ensureOtherData(true);
         render();
         return;
       }
@@ -7462,8 +7568,12 @@ if (typeof document !== "undefined") {
         document.documentElement.setAttribute("data-blink", String(blink));
       }
       updateRotations();
-      // 分境界で再描画（表示分と分単位判定をずらさない）
-      if (Math.floor(effectiveNowUnix() / 60) !== lastMinute) render();
+      // 分境界で再描画（表示分と分単位判定をずらさない）。
+      // 04:00の運行日切替もここで拾う
+      if (Math.floor(effectiveNowUnix() / 60) !== lastMinute) {
+        checkOperatingDayRollover();
+        render();
+      }
     }, 100);
   });
 }
