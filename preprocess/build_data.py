@@ -533,7 +533,9 @@ def compute_stop_merges(bases, pole_info, manual_groups):
     （一部だけ近い場合は800m範囲内の成分だけが統合される）。
     manual_groups（reference_stops.json）は名前が異なる隣接停留所の
     明示統合（人吉IC＋人吉ＩＣ乗降口、八代IC＋八代ＩＣ前（高速入口）、
-    新八代駅（東口・高速バス）＋新八代駅西口（一般路線バス））。
+    新八代駅（東口・高速バス）＋新八代駅西口（一般路線バス）、
+    駅前・駅北口・駅南口・駅入口などで隣接する原水駅・光の森駅・
+    長陽駅・水前寺駅・一勝地駅・宇土駅・大津駅の7グループ）。
 
     戻り値: [{name, members:[基礎ID], rep:代表基礎ID,
               variant:{基礎ID:括弧内}, sym:{基礎ID:短縮記号},
@@ -619,6 +621,42 @@ def compute_stop_merges(bases, pole_info, manual_groups):
         })
     out.sort(key=lambda g: min((d for _a, _b, d in g["edges"]),
                                default=0))
+    return out
+
+
+# ポール2つの停留所の上り／下り判定（ユーザー指示2026-12-27）。
+# 桜町バスターミナル（100002）・熊本駅前（100339）方面を上り、
+# 反対を下りとする。証拠は全曜日パターンの全GTFS便（運行日によら
+# ない）で、そのポール停車後に中心2停留所のどちらかを通り、停車前に
+# 通らない便を上り証拠、停車前に通って後に通らない便を下り証拠と
+# 数える（中心を前後とも通る環状・中心間等の便と、中心を通らない
+# 郊外同士等の便は証拠にしない）。ポールの証拠の8割以上が一方に
+# 偏り、2ポールが上り／下りの対になった場合だけ判定する。
+# 判定できない停留所は従来通り A・B 表示。統合停留所は2文字記号
+# （頭1文字＋ポール記号）を優先し、上り／下り判定の対象にしない
+# （ポール合計2つの統合停留所も同じ）。
+POLE_DIRECTION_PURITY = 0.8
+
+
+def compute_pole_directions(bases, merged_members, evidence):
+    """{ポールID: "上り"/"下り"} を返す（判定できた停留所分のみ）。"""
+    out = {}
+    for base, poles in bases.items():
+        if len(poles) != 2 or base in merged_members:
+            continue
+        dirs = []
+        for pole in poles:
+            up, down = evidence.get(pole, (0, 0))
+            total = up + down
+            if total and up / total >= POLE_DIRECTION_PURITY and up > down:
+                dirs.append("上り")
+            elif total and down / total >= POLE_DIRECTION_PURITY and down > up:
+                dirs.append("下り")
+            else:
+                dirs.append(None)
+        if set(dirs) == {"上り", "下り"}:
+            for pole, d in zip(poles, dirs):
+                out[pole] = d
     return out
 
 
@@ -2005,6 +2043,7 @@ def main():
     shard_departures = {}  # 基礎ID -> [departure, ...]（県内分のみ後段で絞る）
     shard_fares = {}      # 基礎ID -> {"<op>:<rid>|<pole>": {dest: 円}}
     count_by_base = {}    # 基礎ID -> 当日乗車可能便数（GTFS＋参考行）
+    pole_dir_evidence = {}  # ポール -> [上り証拠便数, 下り証拠便数]（全便）
     yamabiko_fares_by_pole = {}  # やまびこ号途中発運賃（産交 fare_rules）
 
     for op in OPERATORS:
@@ -2092,7 +2131,9 @@ def main():
         # ため、過去日の旧蓄積分は署名で照合する（2026-12-19）。
         seq = {}
         cat_info = {}  # trip_id -> [最小seq行, 最大seq行, 市内停留所あり]
-        for r in rows(files, "stop_times.txt"):
+        center_range = {}  # trip_id -> [中心停留所の最小seq, 最大seq]
+        stop_time_rows = rows(files, "stop_times.txt")
+        for r in stop_time_rows:
             tid = r["trip_id"]
             if tid in trips_all:
                 sq = int(r["stop_sequence"])
@@ -2105,10 +2146,32 @@ def main():
                     info[1] = r
                 if not info[2] and stop_in_city.get(r["stop_id"]):
                     info[2] = True
+                if parent_of(r["stop_id"]) in TARGET_PARENTS:
+                    cr = center_range.get(tid)
+                    if cr is None:
+                        center_range[tid] = [sq, sq]
+                    else:
+                        cr[0] = min(cr[0], sq)
+                        cr[1] = max(cr[1], sq)
             t = trips.get(tid)
             if t is None:
                 continue
             seq.setdefault(tid, []).append(r)
+        # 上り／下り証拠（全便）: 停車後に中心を通り前を通らない便は
+        # 上り証拠、停車前に中心を通り後を通らない便は下り証拠。
+        # 中心を前後とも通る便・通らない便は証拠にしない。
+        for r in stop_time_rows:
+            cr = center_range.get(r["trip_id"])
+            if cr is None or parent_of(r["stop_id"]) in TARGET_PARENTS:
+                continue
+            sq = int(r["stop_sequence"])
+            earlier = cr[0] < sq
+            later = cr[1] > sq
+            if earlier == later:
+                continue
+            ev = pole_dir_evidence.setdefault(r["stop_id"], [0, 0])
+            ev[0 if later else 1] += 1
+        del stop_time_rows
         for tid, trow in trips_all.items():
             info = cat_info.get(tid)
             if info is None:
@@ -2522,6 +2585,23 @@ def main():
             for m in group["members"]) + " edges=" + ", ".join(
             f"{a}-{b}:{d:.0f}m" for a, b, d in group["edges"]),
             file=sys.stderr)
+    # ポール2つの停留所の上り／下り判定（統合停留所は対象外で
+    # 2文字記号を優先。県内停留所だけ数える）
+    pole_directions = compute_pole_directions(
+        {b: bases[b] for b in in_pref_bases},
+        set(merge_by_member), pole_dir_evidence)
+    two_pole_bases = [b for b in in_pref_bases
+                      if len(bases[b]) == 2 and b not in merge_by_member]
+    two_pole_directed = sum(
+        1 for b in two_pole_bases
+        if any(p in pole_directions for p in bases[b]))
+    merged_two_pole = sum(
+        1 for g in merged_groups
+        if sum(len(bases[m]) for m in g["members"]) == 2)
+    print(f"pole directions: two-pole={len(two_pole_bases)} "
+          f"directed={two_pole_directed} "
+          f"undirected={len(two_pole_bases) - two_pole_directed} "
+          f"merged-two-pole={merged_two_pole}", file=sys.stderr)
     replica_bases = set(in_pref_bases) | set(merge_by_member)
     canonical = build_reference_canonical(target, yamabiko_gtfs_present)
     replicas = build_reference_replicas(
@@ -2553,6 +2633,9 @@ def main():
         "referenceCanonical": len(canonical),
         "referenceReplicas": len(replicas),
         "mergedStops": len(merged_groups),
+        "twoPoleStops": len(two_pole_bases),
+        "twoPoleDirected": two_pole_directed,
+        "mergedTwoPoleStops": merged_two_pole,
         "mergedMembers": sum(len(g["members"]) for g in merged_groups),
     }
     print(f"arbitrary: bases={len(bases)} inPref={len(in_pref_bases)} "
@@ -2643,6 +2726,11 @@ def main():
         # 自作停留所（益城・人吉IC・八代IC・新八代駅東口）の方面ラベル。GTFSポールには無い
         if info.get("direction"):
             obj["direction"] = info["direction"]
+        # ポール2つの停留所の上り／下り（判定できた場合のみ。
+        # まとめ／すべてでは頭1文字「上」「下」、乗り場別では
+        # 「上り」「下り」と表示する）
+        if pole in pole_directions:
+            obj["dir"] = pole_directions[pole]
         # 統合停留所のポール区別（括弧内・短縮記号・表示順・元の基礎ID）
         if variant is not None:
             obj["variant"] = variant

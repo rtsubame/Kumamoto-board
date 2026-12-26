@@ -1779,19 +1779,33 @@ function sortedPoles(poles) {
       String(a.id || "").localeCompare(String(b.id || ""));
   });
 }
-// まとめ／すべての乗場記号。通常停留所は A・B・C…、統合停留所は
-// 括弧内の一文字目（例: 楠団地は二・楡・麻、熊日前は旧・国）。
-// 括弧書きの無い統合元（重富など）は「－」、手動統合（人吉IC・
-// 八代IC・新八代駅）は前処理が付けた sym（高・乗・入・東・西）を使う。
+// まとめ／すべての乗場記号。通常停留所は A・B・C…、ポール2つで
+// 上り／下りが判定できた停留所は原則1文字の「上」「下」（乗り場別
+// では「上り」「下り」そのまま。判定できない停留所は A・B のまま）。
+// 統合停留所は
+// 「どのバス停かを示す頭1文字＋その停留所内のポール記号」の2文字
+// （例: 楠団地は二A・二B・楡A・麻A、熊日前は旧A・国A、駅統合は
+// 前A・北A・南A）。頭1文字は括弧内の一文字目で、括弧書きの無い
+// 統合元（重富など）は「－」、手動統合（人吉IC・八代IC・
+// 宇土市役所前・新八代駅・駅の7グループ）は前処理が付けた sym
+// （高・乗・入・行・東・西・前・北・南・入・終・駅）を使う。
+// ポール記号は統合元の基礎IDごとに枝番順で A・B… と振る。
+// 乗り場別タブは従来通り括弧内・区別をそのまま表示する。
 function poleSymbolsById(poles) {
   const out = {};
   const merged = (poles || []).some((p) => p && p.variant !== undefined);
+  const countByBase = {};
   sortedPoles(poles).forEach((p, i) => {
-    if (p && p.sym) out[p.id] = p.sym;
-    else if (merged) {
-      const v = String((p && p.variant) || "");
-      out[p.id] = v ? [...v][0] : "－";
-    } else out[p.id] = poleSymbol(i);
+    if (!merged) {
+      out[p.id] = p && p.dir ? [...String(p.dir)][0] : poleSymbol(i);
+      return;
+    }
+    const head = p && p.sym ? [...String(p.sym)][0]
+      : (String((p && p.variant) || "") ? [...String(p.variant)][0] : "－");
+    const base = (p && p.base) || parentOf(String((p && p.id) || ""));
+    const n = countByBase[base] || 0;
+    countByBase[base] = n + 1;
+    out[p.id] = head + poleSymbol(n);
   });
   return out;
 }
@@ -4442,7 +4456,7 @@ if (typeof document !== "undefined") {
     const common = "まとめタブで、{DESTS}へ降車できる次のバスと到着時刻を表示（基本は到着予測順2便。発車予測5分以内は全便。表示中より早く着く便があれば最速便を追加する場合あり。位置不明も2便に数え、発車時刻後は表示しません。予測はその停留所自身のRT予測がある場合のみ）。";
     if (viewMode === "other") {
       feat.innerHTML = "<strong>その他の停留所：</strong>" +
-        escapeHtml("まとめは乗り場（ポール）ごとに分け、記号（A・B・C…）と行先から作った方向ラベルで表示します。括弧書きで区別され隣接する停留所（楠団地・熊日前など、ポール同士800m以内）は1停留所に統合し、記号は括弧内の一文字目（乗り場別では括弧内そのまま）で表示します。人吉IC（人吉ＩＣ乗降口と統合）・八代IC（八代ＩＣ前と統合）・新八代駅（東口の高速バス乗り場と西口の一般路線バスを統合し、記号「東」「西」、乗り場別では「東口（高速バス）」「西口（一般路線バス）」で区別）も一体表示します。乗り場別タブはポール2つ以上の停留所にあります。表示便数は統合後のポール数で変わり、発車予測5分以内の便は枠を超えて全部出します。降車専用・終点到着便は既定では出さず、件数注記の切替で「着」バッジ付きで表示できます（すべて／乗り場別のみ）。");
+        escapeHtml("まとめは乗り場（ポール）ごとに分け、記号（A・B・C…。ポール2つの停留所で桜町バスターミナル・熊本駅前方面が判定できる場合は「上」「下」、乗り場別では「上り」「下り」。判定できない郊外同士・環状／循環などはA・Bのまま）と行先から作った方向ラベルで表示します。括弧書きで区別され隣接する停留所（楠団地・熊日前など、ポール同士800m以内）は1停留所に統合し、記号は括弧内の一文字目＋その停留所内のポール記号の2文字（例: 二A・楡A。乗り場別では括弧内そのまま）で表示します。人吉IC（人吉ＩＣ乗降口と統合）・八代IC（八代ＩＣ前と統合）・宇土市役所前・新八代駅（東口の高速バス乗り場と西口の一般路線バスを統合し、記号は「東A」「西A」、乗り場別では「東口（高速バス）」「西口（一般路線バス）」で区別）も同じ2文字記号で一体表示します。駅前・駅北口・駅南口・駅入口などで隣接する原水駅・光の森駅・長陽駅・水前寺駅・一勝地駅・宇土駅・大津駅も1停留所に統合し、記号は区別の頭1文字＋ポール記号の2文字（前A・北A・南Aなど）、乗り場別では駅前・駅北口などそのまま表示します。乗り場別タブはポール2つ以上の停留所にあります。表示便数は統合後のポール数で変わり、発車予測5分以内の便は枠を超えて全部出します。降車専用・終点到着便は既定では出さず、件数注記の切替で「着」バッジ付きで表示できます（すべて／乗り場別のみ）。");
     } else if (currentStop === "100002") {
       feat.innerHTML = "<strong>主な行先への次のバス：</strong>" +
         escapeHtml(common.replace("{DESTS}", "熊本駅前・通町筋・熊本城・二の丸駐車場・阿蘇くまもと空港")) +
@@ -6363,9 +6377,12 @@ if (typeof document !== "undefined") {
         const { html } = allRowsHtml(group, groupArr, nowUnix, dayStart, {});
         // 乗り場別では統合停留所の括弧内をそのまま表示する
         // （例: 二里木経由、旧道。括弧書きの無い統合元は「無印」）。
-        // 通常停留所は従来通り A・B・C… の記号。
-        const variantLabel = pole.variant !== undefined
-          ? (pole.variant || "無印") : null;
+        // ポール2つで上り／下りが判定できた停留所は「上り」「下り」
+        // そのまま（まとめ／すべてでは「上」「下」の1文字）。
+        // それ以外の通常停留所は従来通り A・B・C… の記号。
+        const variantLabel = pole.dir ? pole.dir
+          : pole.variant !== undefined
+            ? (pole.variant || "無印") : null;
         return `<div class="pole-block"><div class="pole-head">` +
           (variantLabel
             ? `<span class="pole-sym pole-variant">${escapeHtml(variantLabel)}</span>`
