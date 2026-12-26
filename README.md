@@ -35,7 +35,7 @@ pages deploy が同梱しなかったため、この方式に切り替え済み�
 
 | 場所 | 内容 |
 |---|---|
-| `preprocess/` | `build_data.py` — GTFS→`site/data.json` の前処理（詳細は `preprocess/README.md`）。`reference_data.json` は都市間参考行、`reference_return_data.json` / `reference_new_routes.json` は復路・B&Sみやざき号・フェニックス号の公式時刻表データ、`kumagaku_liner.json` は熊学ライナーの公式時刻表データ、`reference_stops.json` は任意停留所用の対応表・途中発運賃・自作停留所（益城・人吉IC・八代IC）・隣接停留所統合定義 |
+| `preprocess/` | `build_data.py` — GTFS→`site/data.json` の前処理（詳細は `preprocess/README.md`）。`reference_data.json` は都市間参考行、`reference_return_data.json` / `reference_new_routes.json` は復路・B&Sみやざき号・フェニックス号の公式時刻表データ、`kumagaku_liner.json` は熊学ライナーの公式時刻表データ、`reference_stops.json` は任意停留所用の対応表・途中発運賃・自作停留所（益城・人吉IC・八代IC・新八代駅東口）・隣接停留所統合定義（新八代駅は東口／西口を区別して統合） |
 | `worker/` | GTFS-RT中継専用Worker（詳細は `worker/README.md`）。将来の独自ドメイン構成用の代替で、本線は `site/_worker.js` |
 | `site/` | 静的フロント（`index.html` / `app.js` / `gtfsrt.js` / `_worker.js`）。`data.json` 等（`ranking.json`・任意停留所用 `stops-index.json` / `trips-all.json` / `stops/<基礎ID>.json`）は前処理で生成（リポジトリには含めない） |
 | `local-dev/` | ローカル開発用RTプロキシ（Workerの代替） |

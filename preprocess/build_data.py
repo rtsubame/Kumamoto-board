@@ -532,7 +532,8 @@ def compute_stop_merges(bases, pole_info, manual_groups):
     最短直線距離が800m以内なら辺を張り、連結成分を1停留所に統合する
     （一部だけ近い場合は800m範囲内の成分だけが統合される）。
     manual_groups（reference_stops.json）は名前が異なる隣接停留所の
-    明示統合（人吉IC＋人吉ＩＣ乗降口、八代IC＋八代ＩＣ前（高速入口））。
+    明示統合（人吉IC＋人吉ＩＣ乗降口、八代IC＋八代ＩＣ前（高速入口）、
+    新八代駅（東口・高速バス）＋新八代駅西口（一般路線バス））。
 
     戻り値: [{name, members:[基礎ID], rep:代表基礎ID,
               variant:{基礎ID:括弧内}, sym:{基礎ID:短縮記号},
@@ -1501,8 +1502,9 @@ def build_reference_canonical(target, yamabiko_gtfs_present=False):
              stops: [{n, t(秒|None), b, pole|None, pass?, mark?,
                       nextDay?}]}
     pole は reference_stops.json の対応表で解決した GTFS ポール
-    （益城・人吉IC は GTFS に無いため公式情報から作った自作停留所
-    ref-mashiki / ref-hitoyoshi-ic の下り側ポール。syntheticStops
+    （益城・人吉IC・八代IC・新八代駅（東口）は GTFS に無いため
+    公式情報から作った自作停留所 ref-mashiki / ref-hitoyoshi-ic /
+    ref-yatsushiro-ic / ref-shinyatsushiro のポール。syntheticStops
     参照）。
     対応表に無い停留所名は pole=None で、任意停留所表示には出ない
     （大野インターは大分県内の県外バス停、八代IC は今回対象外。
@@ -2461,12 +2463,13 @@ def main():
     print(f"reference: trips={len(ref_trips)} caution={bool(caution)}", file=sys.stderr)
 
     # --- 任意停留所: 県内判定と参考行複製 ---
-    # GTFSに無い高速バス停留所（益城・人吉IC）は、公式情報
-    # （国土数値情報 高速バス停留所データ）から作った自作停留所を
+    # GTFSに無い高速バス停留所（益城・人吉IC・八代IC・新八代駅東口）は、
+    # 公式情報（国土数値情報 高速バス停留所データ）から作った自作停留所を
     # reference_stops.json の syntheticStops で定義し、GTFSポールと
     # 同じ pole_info に混ぜる。基礎IDは GTFS と衝突しない
-    # ref-mashiki / ref-hitoyoshi-ic。座標は上下線集約の1点を
-    # 両ポールで共用する（ポール別座標は公式情報で未確定）。
+    # ref-mashiki / ref-hitoyoshi-ic / ref-yatsushiro-ic /
+    # ref-shinyatsushiro。益城の座標は上下線集約の1点を両ポールで
+    # 共用する（ポール別座標は公式情報で未確定）。
     for syn in reference_stops_data().get("syntheticStops", []):
         kana_by_name.setdefault(syn["name"], syn.get("kana", ""))
         for pole in syn["poles"]:
@@ -2637,7 +2640,7 @@ def main():
                "lat": info["lat"], "lon": info["lon"]}
         if info["platform"]:
             obj["platform"] = info["platform"]
-        # 自作停留所（益城・人吉IC・八代IC）の方面ラベル。GTFSポールには無い
+        # 自作停留所（益城・人吉IC・八代IC・新八代駅東口）の方面ラベル。GTFSポールには無い
         if info.get("direction"):
             obj["direction"] = info["direction"]
         # 統合停留所のポール区別（括弧内・短縮記号・表示順・元の基礎ID）
