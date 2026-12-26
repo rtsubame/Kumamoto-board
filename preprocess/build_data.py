@@ -7,7 +7,8 @@
 指定した運行日（サービス日）に、対象停留所（熊本駅前 親100339、
 桜町バスターミナル 親100002）へ停車する便だけを抽出し、
 ブラウザ描画用のコンパクトなJSONを出力する。あわせて、GTFSに無い
-都市間高速バスの「参考行」（公式時刻表由来、reference_data.json）を
+都市間高速バスの「参考行」（公式時刻表由来、reference_data.json）と
+熊本都市バス熊学ライナー（公式時刻表由来、kumagaku_liner.json）を
 当日の分だけ生成して混ぜ、運賃（fare_rules のうち対象便分のみ）と
 経由地・種別バッジを便ごとに解決して同梱する。
 
@@ -812,6 +813,73 @@ def is_weekend_pattern(target):
     return target.weekday() >= 5 or target.isoformat() in JP_HOLIDAYS
 
 
+def kumagaku_service_type(target, data=None):
+    """熊学ライナーの運行区分。"normal" / "special" / None（運休）。
+
+    2026年度（令和8年度）の公式PDF（熊本学園大学 R8.8.31更新版を正とし、
+    熊本都市バス R8.3.9更新版と内容が一致することを確認済み）に基づく。
+    基本は土日祝運休。特別ダイヤ期間と★印の日は土日祝でも運行する
+    （2026-08-01土曜・2027-01-30土曜の特別ダイヤ、★2026-04-29・
+    10-12・11-23の通常運行）。2026年度の期間外は運休（None）。"""
+    if data is None:
+        here = os.path.dirname(os.path.abspath(__file__))
+        with open(os.path.join(here, "kumagaku_liner.json"), encoding="utf-8") as f:
+            data = json.load(f)
+    if not (datetime.date.fromisoformat(data["validFrom"]) <= target
+            <= datetime.date.fromisoformat(data["validTo"])):
+        return None
+    cal = data["calendar"]
+
+    def in_ranges(ranges):
+        return any(datetime.date.fromisoformat(a) <= target
+                   <= datetime.date.fromisoformat(b) for a, b in ranges)
+
+    if in_ranges(cal["specialRanges"]):
+        return "special"
+    if in_ranges(cal["noServiceRanges"]):
+        return None
+    if target.isoformat() in cal["starNormalDates"]:
+        return "normal"
+    if is_weekend_pattern(target):
+        return None
+    return "normal"
+
+
+def build_kumagaku_trips(target):
+    """熊学ライナー（熊本駅前6番のりば発→熊本学園大学構内行き）の
+    時刻表読み取り便を生成する。復路（熊本学園大学構内発→水道町
+    （降車のみ）経由→熊本駅前行き）は熊本駅前では到着便のため
+    発車案内には出さず、時刻は kumagaku_liner.json に保持のみ。
+    到着時刻は公式PDFに無いため推測で作らない（終点は時刻なし）。"""
+    here = os.path.dirname(os.path.abspath(__file__))
+    with open(os.path.join(here, "kumagaku_liner.json"), encoding="utf-8") as f:
+        data = json.load(f)
+    service = kumagaku_service_type(target, data)
+    if service is None:
+        return []
+    ymd = target.strftime("%Y%m%d")
+    out = data["outbound"]
+    trips = []
+    for t in out[service]:
+        sec = hhmm_to_sec(t)
+        trips.append({
+            "id": f"ref-kumagaku-liner-{ymd}-{t.replace(':', '')}",
+            "op": data["operator"],
+            "route": data["name"],
+            "routeFull": f"{data['name']}（{data['routeCode']}）：{out['from']} → {out['to']}",
+            "dest": out["to"],
+            "headsign": out["to"],
+            "origin": sec,
+            "seq": [[out["fromStopId"], 1, sec]],
+            "ref": {"bi": 0, "stops": [
+                {"n": out["from"], "t": sec, "b": "pickup"},
+                {"n": out["to"], "t": None, "b": "dropoff",
+                 "fare": data["fareAdult"]},
+            ]},
+        })
+    return trips
+
+
 def build_reference_trips(target, yamabiko_gtfs_present=False):
     """当日の参考行（trips形式）を生成する。(trips, caution) を返す。
 
@@ -966,6 +1034,9 @@ def build_reference_trips(target, yamabiko_gtfs_present=False):
         add_ek(t, op, label, headsign, "oita-yamabiko", badge)
     add_ek("20:45", sunrise_operator(target), "サンライズ号：熊本駅前 → 京都駅八条口",
            "京都駅八条口", "sunrise", None)
+
+    # --- 熊学ライナー（熊本都市バス、熊本駅前6番のりば発のみ） ---
+    trips.extend(build_kumagaku_trips(target))
     return trips, caution
 
 
@@ -1498,7 +1569,7 @@ def main():
     print(f"loop: pairs={len(loop_pairs)} terminates={len(loop_terminates)} "
           f"candidates={len(loop_trips)}", file=sys.stderr)
 
-    # --- 参考行（都市間高速バス） ---
+    # --- 参考行（都市間高速バス・熊学ライナー） ---
     ref_trips, caution = build_reference_trips(target, yamabiko_gtfs_present)
     all_trips.extend(ref_trips)
     # 参考行のみで使われる乗車可能なのりばが一覧から消えないようにする
