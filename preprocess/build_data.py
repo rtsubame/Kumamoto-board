@@ -168,6 +168,7 @@ OPERATOR_INFO = {
     "miyakoh": {"name": "宮崎交通", "short": "宮交"},
     "kintetsu": {"name": "近鉄バス", "short": "近鉄"},
     "oitabus": {"name": "大分バス", "short": "大分"},
+    "jrkyushu": {"name": "JR九州バス", "short": "JR九州"},
 }
 GTFS_URL = "https://km.bus-vision.jp/gtfs/{op}/gtfsFeed"
 TARGET_PARENTS = {"100339": "熊本駅前", "100002": "桜町バスターミナル"}
@@ -217,6 +218,7 @@ REF_OPERATOR_NAMES = {
 }
 SUNRISE_ANCHOR = datetime.date(2026, 12, 8)  # この日は九州産交バス
 NANPU_KAKUTEI_BT = "07:50"
+NANPU_KAKUTEI_RETURN_BTS = {"06:05"}  # 復路各停（宮崎駅06:05発のみ各停、公式時刻表）
 EKIMAE_POLE = "100339_7"
 EKIMAE_STOP_NAME = "熊本駅前"
 EK_HINOKUNI_WEEKDAY_TIMES = ["07:14", "09:59", "10:59", "12:29", "14:19", "20:59", "22:09"]
@@ -487,6 +489,136 @@ def pole_suffix(stop_id):
     """ポール stop_id の枝番文字列（"100004_3" -> "3"、無ければ ""）。"""
     sid = stop_id or ""
     return sid.rsplit("_", 1)[-1] if "_" in sid else ""
+
+
+def split_paren_name(name):
+    """停留所名を（括弧書きを除いた名前, 括弧内）に分ける。
+
+    全角・半角括弧の最初の括弧書きが対象。括弧書きが無い場合は
+    （名前そのまま, ""）。例: 楠団地（二里木経由）->（楠団地, 二里木経由）、
+    熊本高専前(国道)->（熊本高専前, 国道）。"""
+    m = re.match(r"^(.*?)[（(]([^）)]*)[）)](.*)$", name or "")
+    if not m or not m.group(1):
+        return (name or ""), ""
+    return m.group(1) + m.group(3), m.group(2)
+
+
+def haversine_m(lat1, lon1, lat2, lon2):
+    """2点間の直線距離（m）。座標が無ければ None。"""
+    if None in (lat1, lon1, lat2, lon2):
+        return None
+    r = 6371000.0
+    p1, p2 = math.radians(lat1), math.radians(lat2)
+    dp = math.radians(lat2 - lat1)
+    dl = math.radians(lon2 - lon1)
+    a = (math.sin(dp / 2) ** 2
+         + math.cos(p1) * math.cos(p2) * math.sin(dl / 2) ** 2)
+    return 2 * r * math.asin(min(1.0, math.sqrt(a)))
+
+
+# 括弧書きで区別されている隣接停留所の統合距離（ポール同士の
+# 最短直線距離）。800m以内だけ統合し、範囲外の同名停留所は
+# 別停留所のままにする（ユーザー決定2026-12-27。武蔵ヶ丘は
+# （菊陽）と（菊陽コミュニティ）104mを統合し（熊本）は859m/962mで
+# 範囲外、花園（県道）-（市道）844mは統合しない）。
+MERGE_DISTANCE_M = 800
+
+
+def compute_stop_merges(bases, pole_info, manual_groups):
+    """任意停留所の統合グループを計算する。
+
+    bases: 基礎ID -> [ポールID]、pole_info: ポールID -> {name,lat,lon,...}。
+    判定は括弧書きを除いた停留所名が同じ基礎ID同士で、ポール同士の
+    最短直線距離が800m以内なら辺を張り、連結成分を1停留所に統合する
+    （一部だけ近い場合は800m範囲内の成分だけが統合される）。
+    manual_groups（reference_stops.json）は名前が異なる隣接停留所の
+    明示統合（人吉IC＋人吉ＩＣ乗降口、八代IC＋八代ＩＣ前（高速入口））。
+
+    戻り値: [{name, members:[基礎ID], rep:代表基礎ID,
+              variant:{基礎ID:括弧内}, sym:{基礎ID:短縮記号},
+              edges:[(基礎ID,基礎ID,距離m)]}]（2基礎ID以上の成分のみ）
+    """
+    name_by_base = {}
+    variant_by_base = {}
+    for base, poles in bases.items():
+        main, variant = split_paren_name(pole_info[poles[0]]["name"])
+        name_by_base[base] = main
+        variant_by_base[base] = variant
+    by_main = {}
+    for base, main in name_by_base.items():
+        by_main.setdefault(main, []).append(base)
+    parent = {base: base for base in bases}
+
+    def find(x):
+        while parent[x] != x:
+            parent[x] = parent[parent[x]]
+            x = parent[x]
+        return x
+
+    edges = []
+    for main, members in by_main.items():
+        if len(members) < 2:
+            continue
+        for i in range(len(members)):
+            for j in range(i + 1, len(members)):
+                a, b = members[i], members[j]
+                dists = [haversine_m(pole_info[p]["lat"], pole_info[p]["lon"],
+                                     pole_info[q]["lat"], pole_info[q]["lon"])
+                         for p in bases[a] for q in bases[b]]
+                dists = [d for d in dists if d is not None]
+                if dists and min(dists) <= MERGE_DISTANCE_M:
+                    edges.append((a, b, min(dists)))
+                    parent[find(a)] = find(b)
+    manual_by_member = {}
+    for group in manual_groups or []:
+        members = [m for m in group.get("members", []) if m in bases]
+        for m in members:
+            manual_by_member[m] = group
+        for m in members[1:]:
+            dists = [haversine_m(pole_info[p]["lat"], pole_info[p]["lon"],
+                                 pole_info[q]["lat"], pole_info[q]["lon"])
+                     for p in bases[members[0]] for q in bases[m]]
+            dists = [d for d in dists if d is not None]
+            if dists:
+                edges.append((members[0], m, min(dists)))
+            parent[find(members[0])] = find(m)
+    comps = {}
+    for base in bases:
+        comps.setdefault(find(base), []).append(base)
+    out = []
+    for members in comps.values():
+        if len(members) < 2:
+            continue
+        members = sorted(members,
+                         key=lambda b: (0, int(b), b) if b.isdigit()
+                         else (1, 0, b))
+        manual = next((manual_by_member[m] for m in members
+                       if m in manual_by_member), None)
+        if manual:
+            name = manual["name"]
+            rep = manual.get("rep") or members[0]
+            labels = manual.get("labels") or {}
+            variant = {m: (labels.get(m) or {}).get(
+                "variant", variant_by_base[m]) for m in members}
+            sym = {m: (labels.get(m) or {}).get("sym", "")
+                   for m in members}
+            # 手動統合の表示順は members 指定順（自作停留所を先に）
+            order = [m for m in manual.get("members", []) if m in members]
+            members = order + [m for m in members if m not in order]
+        else:
+            name = name_by_base[members[0]]
+            rep = members[0]
+            variant = {m: variant_by_base[m] for m in members}
+            sym = {}
+        out.append({
+            "name": name, "members": members, "rep": rep,
+            "variant": variant, "sym": sym,
+            "edges": [(a, b, d) for a, b, d in edges
+                      if a in members and b in members],
+        })
+    out.sort(key=lambda g: min((d for _a, _b, d in g["edges"]),
+                               default=0))
+    return out
 
 
 _prefecture_rings = None
@@ -940,12 +1072,17 @@ def service_badge_gtfs(route_long, headsign, stop_names_after, operator_name):
 
 def service_badge_reference(id_key, bt, stop_names):
     """参考行の種別バッジ（スペース版 serviceBadgeForReference 移植）。"""
-    if id_key == "nishitetsu-hinokuni":
+    if id_key in ("nishitetsu-hinokuni", "nishitetsu-hinokuni-return"):
         return "植木IC経由" if any(n == "植木IC" for n in stop_names) else "スーパーノンストップ"
     if id_key == "nanpu":
         return "各停" if bt == NANPU_KAKUTEI_BT else "ノンストップ"
-    if id_key == "oita-yamabiko":
+    if id_key == "nanpu-return":
+        return "各停" if bt in NANPU_KAKUTEI_RETURN_BTS else "ノンストップ"
+    if id_key in ("oita-yamabiko", "oita-yamabiko-return"):
         return "大野インター経由" if any(n == "大野インター" for n in stop_names) else None
+    if id_key in ("phoenix", "phoenix-return"):
+        return "スーパーフェニックス" if any(
+            "スーパーフェニックス" in str(n) for n in stop_names) else None
     return None
 
 
@@ -1284,6 +1421,62 @@ def extract_fares_for_poles(files, route_ids_by_pole, tables=None):
     return {k: v for k, v in acc.items() if v}
 
 
+def load_reference_extra_routes():
+    """復路・新規路線（B&Sみやざき号・フェニックス号）の公式時刻表データ。
+
+    reference_return_data.json（他路線の復路）と
+    reference_new_routes.json（B&Sみやざき号・フェニックス号両方向）。
+    形式: routes[{idKey, routeLabel, headsign, source, notes,
+    faresByOrigin, trips[{pattern, op, operatorRule,
+    stops[{n,t,b}]}]}]。pattern は daily / weekday / weekend /
+    friday-sunday-holiday / dates:YYYY-MM-DD,... / except:...。
+    """
+    here = os.path.dirname(os.path.abspath(__file__))
+    routes = []
+    for fname in ("reference_return_data.json",
+                  "reference_new_routes.json"):
+        path = os.path.join(here, fname)
+        if not os.path.exists(path):
+            continue
+        with open(path, encoding="utf-8") as f:
+            routes.extend(json.load(f).get("routes") or [])
+    return routes
+
+
+def extra_route_pattern_ok(pattern, target):
+    weekend = is_weekend_pattern(target)
+    if pattern in (None, "daily"):
+        return True
+    if pattern == "weekday":
+        return not weekend
+    if pattern == "weekend":
+        return weekend
+    if pattern == "friday-sunday-holiday":
+        return target.weekday() == 4 or weekend
+    if pattern.startswith("dates:"):
+        return target.isoformat() in pattern[6:].split(",")
+    if pattern.startswith("except:"):
+        return target.isoformat() not in pattern[7:].split(",")
+    return True
+
+
+def extra_route_operator(route, trip, target, bt):
+    rule = trip.get("operatorRule") or route.get("operatorRule")
+    if rule == "kirishima-return":
+        # 鹿児島本港08:45発・10:45発は月ごとに鹿児島交通／南国交通が
+        # 交替（2026年12月は08:45=南国、10:45=鹿児島。公式注記）。
+        odd_month = target.month % 2 == 1
+        kagoshima = (not odd_month) if bt == "10:45" else odd_month
+        return "kagoshima" if kagoshima else "nangoku"
+    if rule == "sunrise-return":
+        # 同日の熊本発（往路）とは反対の会社が京都・大阪発を担当
+        # （翌日折り返し）。target は出発日を渡す。
+        return "kintetsu" if sunrise_operator(target) == "sankobus" else "sankobus"
+    if rule == "sunrise":
+        return sunrise_operator(target)
+    return trip.get("op") or route.get("op") or "sankobus"
+
+
 def build_reference_canonical(target, yamabiko_gtfs_present=False):
     """任意停留所用の参考行「正本」一覧を生成する。
 
@@ -1414,6 +1607,65 @@ def build_reference_canonical(target, yamabiko_gtfs_present=False):
             "yamabikoGtfsFares": False,
             "stops": stops,
         })
+
+    # --- 復路（他路線）・B&Sみやざき号・フェニックス号 ---
+    # 任意停留所ページ用の正本のみ（ターミナル発車標には出さない）。
+    # ポール対応は復路用 stopPoleReturn（熊本方面行きポール）を優先し、
+    # 無ければ往路用 stopPole を使う。時刻が無い停留所（t=null）は
+    # 非停車として正本に含めない。
+    stop_pole_return = refstops.get("stopPoleReturn") or {}
+    for route in load_reference_extra_routes():
+        id_key = route["idKey"]
+        is_return = id_key.endswith("-return")
+        for trip in route.get("trips") or []:
+            # サンライズ号復路は前日夕方出発・当日朝到着のため、
+            # 到着日（target）の正本として前日出発分を入れる
+            dep_date = (target - datetime.timedelta(days=1)
+                        if route.get("arrivalNextDay") else target)
+            if not extra_route_pattern_ok(trip.get("pattern"), dep_date):
+                continue
+            stops_in = [st for st in trip.get("stops") or []
+                        if st.get("t")]
+            if len(stops_in) < 2:
+                continue
+            bt = stops_in[0]["t"]
+            op = extra_route_operator(route, trip, dep_date, bt)
+            label = route.get("routeLabel") or id_key
+            badge = trip.get("badge") or service_badge_reference(
+                id_key, bt, [st["n"] for st in stops_in])
+            stops = []
+            for st in stops_in:
+                if st["n"] == "熊本桜町バスターミナル":
+                    pole = "100002_5"
+                elif is_return:
+                    pole = (stop_pole_return.get(st["n"])
+                            or stop_pole.get(st["n"]))
+                else:
+                    pole = stop_pole.get(st["n"])
+                sec = hhmm_to_sec(st.get("t"))
+                if route.get("arrivalNextDay") and sec is not None \
+                        and sec >= 86400:
+                    sec -= 86400  # 翌朝到着は到着日の時刻で表示
+                stops.append({"n": st["n"], "t": sec,
+                              "b": st.get("b"), "pole": pole})
+            fares_by_origin = route.get("faresByOrigin") or {}
+            out.append({
+                "idBase": f"ref-{id_key}-{ymd}-{bt.replace(':', '')}",
+                "idKey": id_key,
+                "op": op,
+                "route": ref_short_route(label, badge),
+                "routeFull": label,
+                "dest": route.get("headsign"),
+                "headsign": route.get("headsign"),
+                "originSec": stops[0]["t"],
+                "badge": badge,
+                "faresBt": fares_by_origin.get(
+                    "熊本桜町バスターミナル") or {},
+                "faresEk": fares_by_origin.get("熊本駅前") or {},
+                "faresByOrigin": fares_by_origin,
+                "yamabikoGtfsFares": False,
+                "stops": stops,
+            })
 
     # --- 熊学ライナー（往路・復路） ---
     with open(os.path.join(here, "kumagaku_liner.json"), encoding="utf-8") as f:
@@ -2114,6 +2366,12 @@ def main():
                 arr = parse_hms(r.get("arrival_time"))
                 if arr is not None and arr != departure["depSec"]:
                     departure["arrSec"] = arr
+                # 経由地・バッジは trips-all の便辞書ではなく
+                # シャード発車レコードへ持たせる（trips-all 軽量化）
+                if via.get(sid):
+                    departure["via"] = via[sid]
+                if badge.get(sid):
+                    departure["badge"] = badge[sid]
                 shard_departures.setdefault(base, []).append(departure)
                 if pickup:
                     count_by_base[base] = count_by_base.get(base, 0) + 1
@@ -2238,11 +2496,38 @@ def main():
             in_pref_bases.add(base)
             if not all(flags):
                 mixed_bases.append(base)
+    # 隣接停留所の統合（括弧書き800m以内＋手動統合）。
+    # 統合成分のどれか1基礎IDが県内なら成分全体を県内として扱い、
+    # 参考行複製も成分内の全基礎ID分を作る。
+    stop_merges = compute_stop_merges(
+        bases, pole_info,
+        reference_stops_data().get("manualMergeGroups"))
+    merge_by_member = {}
+    for group in stop_merges:
+        if any(m in in_pref_bases for m in group["members"]):
+            for m in group["members"]:
+                merge_by_member[m] = group
+    merged_groups = []
+    seen_reps = set()
+    for group in merge_by_member.values():
+        if group["rep"] not in seen_reps:
+            seen_reps.add(group["rep"])
+            merged_groups.append(group)
+    for group in merged_groups:
+        print("merged stop: " + group["name"] + " <- " + ", ".join(
+            f"{pole_info[bases[m][0]]['name']}[{m}]"
+            for m in group["members"]) + " edges=" + ", ".join(
+            f"{a}-{b}:{d:.0f}m" for a, b, d in group["edges"]),
+            file=sys.stderr)
+    replica_bases = set(in_pref_bases) | set(merge_by_member)
     canonical = build_reference_canonical(target, yamabiko_gtfs_present)
     replicas = build_reference_replicas(
-        canonical, in_pref_bases, yamabiko_fares_by_pole)
+        canonical, replica_bases, yamabiko_fares_by_pole)
     for trip_obj, base, departure in replicas:
         departure = {"trip": len(all_trip_objs), **departure}
+        badge_dict = trip_obj.get("badge") or {}
+        if badge_dict.get(departure["stopId"]):
+            departure["badge"] = badge_dict[departure["stopId"]]
         all_trip_objs.append(trip_obj)
         shard_departures.setdefault(base, []).append(departure)
         if departure["pickup"]:
@@ -2264,6 +2549,8 @@ def main():
         "mixedBases": len(mixed_bases),
         "referenceCanonical": len(canonical),
         "referenceReplicas": len(replicas),
+        "mergedStops": len(merged_groups),
+        "mergedMembers": sum(len(g["members"]) for g in merged_groups),
     }
     print(f"arbitrary: bases={len(bases)} inPref={len(in_pref_bases)} "
           f"mixed={len(mixed_bases)} refCanonical={len(canonical)} "
@@ -2344,24 +2631,78 @@ def main():
         suffix = pole_suffix(pole)
         return (0, int(suffix), pole) if suffix.isdigit() else (1, 0, pole)
 
-    def pole_obj(pole):
+    def pole_obj(pole, variant=None, sym=None, order=None):
         info = pole_info[pole]
         obj = {"id": pole, "suffix": pole_suffix(pole),
                "lat": info["lat"], "lon": info["lon"]}
         if info["platform"]:
             obj["platform"] = info["platform"]
-        # 自作停留所（益城・人吉IC）の方面ラベル。GTFSポールには無い
+        # 自作停留所（益城・人吉IC・八代IC）の方面ラベル。GTFSポールには無い
         if info.get("direction"):
             obj["direction"] = info["direction"]
+        # 統合停留所のポール区別（括弧内・短縮記号・表示順・元の基礎ID）
+        if variant is not None:
+            obj["variant"] = variant
+            obj["base"] = parent_of(pole)
+            obj["order"] = order
+            if sym:
+                obj["sym"] = sym
         return obj
 
     def base_sort_key(base):
         return (0, int(base), base) if base.isdigit() else (1, 0, base)
 
+    manual_aliases = reference_stops_data().get("manualAliases") or {}
     index_stops = []
+    emitted_bases = set()
     for base in sorted(in_pref_bases, key=base_sort_key):
-        poles = sorted(bases[base], key=pole_sort_key)
-        name = pole_info[poles[0]]["name"]
+        if base in emitted_bases:
+            continue
+        group = merge_by_member.get(base)
+        if group:
+            members = group["members"]
+            emitted_bases.update(members)
+            # ポールは統合元の基礎ID順（手動統合は指定順）に並べ、
+            # 同じ基礎ID内では枝番順。まとめ表示便数のポール数判定は
+            # この統合後の全ポール数で行う（フロント側）。
+            pole_objs = []
+            order = 0
+            for member in members:
+                for pole in sorted(bases[member], key=pole_sort_key):
+                    pole_objs.append(pole_obj(
+                        pole, variant=group["variant"].get(member, ""),
+                        sym=group["sym"].get(member, ""), order=order))
+                    order += 1
+            poles = [o["id"] for o in pole_objs]
+            name = group["name"]
+            aliases = []
+            for member in members:
+                member_name = pole_info[bases[member][0]]["name"]
+                aliases.append({
+                    "name": member_name,
+                    "kana": kana_by_name.get(member_name, ""),
+                })
+                for alias in manual_aliases.get(member, []):
+                    aliases.append({"name": alias, "kana": ""})
+            entry_extra = {
+                "merged": True,
+                "memberIds": members,
+                "aliases": aliases,
+            }
+            count = sum(count_by_base.get(m, 0) for m in members)
+            rep = group["rep"]
+        else:
+            members = [base]
+            emitted_bases.add(base)
+            poles = sorted(bases[base], key=pole_sort_key)
+            pole_objs = [pole_obj(p) for p in poles]
+            name = pole_info[poles[0]]["name"]
+            entry_extra = {}
+            if manual_aliases.get(base):
+                entry_extra["aliases"] = [
+                    {"name": a, "kana": ""} for a in manual_aliases[base]]
+            count = count_by_base.get(base, 0)
+            rep = base
         coords = [(pole_info[p]["lat"], pole_info[p]["lon"]) for p in poles
                   if pole_info[p]["lat"] is not None
                   and pole_info[p]["lon"] is not None]
@@ -2371,16 +2712,19 @@ def main():
         # GTFS停留所の ops は従来通り4事業者のみになる
         ops = [op for op in OPERATOR_INFO
                if any(op in pole_info[p]["ops"] for p in poles)]
-        index_stops.append({
-            "id": base,
+        entry = {
+            "id": rep,
             "name": name,
             "kana": kana_by_name.get(name, ""),
             "lat": lat,
             "lon": lon,
-            "poles": [pole_obj(p) for p in poles],
+            "poles": pole_objs,
             "ops": ops,
-            "count": count_by_base.get(base, 0),
-        })
+            "count": count,
+        }
+        entry.update(entry_extra)
+        index_stops.append(entry)
+    index_stops.sort(key=lambda e: base_sort_key(e["id"]))
     stops_index_obj = {
         "serviceDate": target.isoformat(),
         "generatedAt": generated_at,
@@ -2397,15 +2741,40 @@ def main():
           f"(gzip {len(gzip.compress(stops_index_raw, 9))} bytes), "
           f"stops={len(index_stops)}")
 
+    # trips-all 軽量化（読み込み高速化）: 経由地・バッジ辞書は
+    # シャード発車レコード側へ移し、raw==route / dest==headsign は
+    # 省略、seq はポール辞書（poleIds）＋時刻差分で符号化する。
+    # フロントは読み込み時に元の形へ展開する（expandTripsAll）。
+    pole_ids_all = sorted({e[0] for t in all_trip_objs
+                           for e in t.get("seq") or []})
+    pole_index_all = {p: i for i, p in enumerate(pole_ids_all)}
+    slim_trips = []
+    for t in all_trip_objs:
+        slim = {k: v for k, v in t.items()
+                if k not in ("via", "badge", "seq")}
+        if slim.get("raw") == slim.get("route"):
+            slim.pop("raw", None)
+        if slim.get("dest") == slim.get("headsign"):
+            slim.pop("dest", None)
+        if t.get("seq"):
+            encoded = []
+            prev_sec = 0
+            for pole, seq_no, sec in t["seq"]:
+                encoded.append([pole_index_all[pole], seq_no,
+                                sec - prev_sec])
+                prev_sec = sec
+            slim["seq"] = encoded
+        slim_trips.append(slim)
     trips_all_obj = {
         "serviceDate": target.isoformat(),
         "generatedAt": generated_at,
         "operators": OPERATOR_INFO,
         "stopNames": stop_names_all,
         "stopCoords": stop_coords_all,
+        "poleIds": pole_ids_all,
         "loopPairs": loop_pairs,
         "loopTerminates": loop_terminates,
-        "trips": all_trip_objs,
+        "trips": slim_trips,
     }
     trips_all_path = os.path.join(out_dir, "trips-all.json")
     trips_all_raw = json.dumps(
@@ -2428,24 +2797,36 @@ def main():
     shard_departure_total = 0
     for entry in index_stops:
         base = entry["id"]
+        members = entry.get("memberIds") or [base]
         departures = sorted(
-            shard_departures.get(base, []),
+            [d for m in members for d in shard_departures.get(m, [])],
             key=lambda d: (d["depSec"] if d["depSec"] is not None else 0,
                            d["trip"], d["idx"]))
+        fares = {}
+        for m in members:
+            fares.update(shard_fares.get(m, {}))
+        stop_obj = {"id": base, "name": entry["name"],
+                    "poles": entry["poles"]}
+        if entry.get("merged"):
+            stop_obj["merged"] = True
+            stop_obj["memberIds"] = members
         shard_obj = {
             "serviceDate": target.isoformat(),
-            "stop": {"id": base, "name": entry["name"],
-                     "poles": entry["poles"]},
+            "stop": stop_obj,
             "departures": departures,
-            "fares": shard_fares.get(base, {}),
+            "fares": fares,
         }
         raw_shard = json.dumps(
             shard_obj, ensure_ascii=False,
             separators=(",", ":")).encode("utf-8")
-        with open(os.path.join(stops_dir, f"{base}.json"), "wb") as f:
-            f.write(raw_shard)
-        shard_sizes.append(len(raw_shard))
-        shard_gzip_total += len(gzip.compress(raw_shard, 9))
+        # 統合前の基礎IDでも同じシャードを開けるようにする
+        # （旧URL・お気に入り・最近見た停留所の互換。フロントは
+        # stop.id が代表IDと違えば代表IDへ寄せる）
+        for member in members:
+            with open(os.path.join(stops_dir, f"{member}.json"), "wb") as f:
+                f.write(raw_shard)
+            shard_sizes.append(len(raw_shard))
+            shard_gzip_total += len(gzip.compress(raw_shard, 9))
         shard_departure_total += len(departures)
     shard_sizes_sorted = sorted(shard_sizes)
     stats["arbitrary"].update({

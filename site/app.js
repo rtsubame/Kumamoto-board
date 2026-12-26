@@ -376,9 +376,9 @@ function enrichDeparture(dep, ctx) {
     rawRoute: trip.raw, dest: destLabel(trip), op: trip.op,
     schedUnix, schedTime: fmtTime(dep.depSec),
     originUnix: dayStart + trip.origin,
-    badge: (trip.badge && trip.badge[dep.stopId]) || null,
+    badge: dep.badge || (trip.badge && trip.badge[dep.stopId]) || null,
     lateNight: !!trip.lateNight, // 運賃2倍の深夜バス
-    via: (trip.via && trip.via[dep.stopId]) || [],
+    via: dep.via || (trip.via && trip.via[dep.stopId]) || [],
     reference: !!trip.ref,
     tokkai: trip.raw === "AP-1",
     continuation: false,
@@ -1736,8 +1736,15 @@ function searchStops(stops, query, limit) {
   for (const stop of stops || []) {
     const name = normalizeSearchText(stop.name);
     const kana = normalizeSearchText(stop.kana);
-    const prefix = name.startsWith(q) || (kana && kana.startsWith(q));
-    if (!prefix && !name.includes(q) && !(kana && kana.includes(q))) continue;
+    // 統合停留所の元の名前・別名（例: 楠団地（楡木経由）、
+    // 人吉ＩＣ乗降口、植木インターチェンジ前）でも検索できる
+    const aliases = (stop.aliases || []).flatMap((a) => [
+      normalizeSearchText(a && a.name), normalizeSearchText(a && a.kana),
+    ]).filter(Boolean);
+    const prefix = name.startsWith(q) || (kana && kana.startsWith(q)) ||
+      aliases.some((a) => a.startsWith(q));
+    if (!prefix && !name.includes(q) && !(kana && kana.includes(q)) &&
+        !aliases.some((a) => a.includes(q))) continue;
     hits.push({ stop, tier: prefix ? 0 : 1 });
   }
   hits.sort((a, b) => a.tier - b.tier ||
@@ -1763,13 +1770,29 @@ function poleSuffixNum(pole) {
   return Number.isFinite(n) ? n : Number.MAX_SAFE_INTEGER;
 }
 function sortedPoles(poles) {
-  return [...(poles || [])].sort((a, b) =>
-    poleSuffixNum(a) - poleSuffixNum(b) ||
-    String(a.id || "").localeCompare(String(b.id || "")));
+  return [...(poles || [])].sort((a, b) => {
+    // 統合停留所は前処理が付けた表示順（統合元の基礎ID順・枝番順）
+    const ao = a && a.order !== null && a.order !== undefined ? a.order : null;
+    const bo = b && b.order !== null && b.order !== undefined ? b.order : null;
+    if (ao !== null && bo !== null && ao !== bo) return ao - bo;
+    return poleSuffixNum(a) - poleSuffixNum(b) ||
+      String(a.id || "").localeCompare(String(b.id || ""));
+  });
 }
+// まとめ／すべての乗場記号。通常停留所は A・B・C…、統合停留所は
+// 括弧内の一文字目（例: 楠団地は二・楡・麻、熊日前は旧・国）。
+// 括弧書きの無い統合元（重富など）は「－」、手動統合（人吉IC・
+// 八代IC）は前処理が付けた sym（高・乗・入）を使う。
 function poleSymbolsById(poles) {
   const out = {};
-  sortedPoles(poles).forEach((p, i) => { out[p.id] = poleSymbol(i); });
+  const merged = (poles || []).some((p) => p && p.variant !== undefined);
+  sortedPoles(poles).forEach((p, i) => {
+    if (p && p.sym) out[p.id] = p.sym;
+    else if (merged) {
+      const v = String((p && p.variant) || "");
+      out[p.id] = v ? [...v][0] : "－";
+    } else out[p.id] = poleSymbol(i);
+  });
   return out;
 }
 // まとめ表示便数（ポール数別）。予測5分以内の便は枠を超えて全部出す。
@@ -1888,6 +1911,7 @@ function buildShardDepartures(shard, tripsAll) {
       arrSec: e.arrSec !== undefined ? e.arrSec : null,
       isOrigin: e.idx === 0 && !arrivalOnly,
       pickup: !!e.pickup, terminal: !!e.terminal, arrivalOnly,
+      via: e.via || null, badge: e.badge || null,
     };
     (arrivalOnly ? arrivals : departures).push(entry);
   }
@@ -3107,10 +3131,29 @@ if (typeof document !== "undefined") {
     }).catch(() => {
       stopsIndexState = { status: "error", data: stopsIndexState.data };
     }).finally(() => {
+      migrateStopIds();
       if (viewMode === "other" && otherScreen === "search") {
         if (!updateSearchResults()) render();
       }
     });
+  }
+  // trips-all 軽量形式（poleIds 辞書＋seq 時刻差分、raw/dest 省略）を
+  // 従来の便オブジェクト形へ展開する。旧形式はそのまま通す。
+  function expandTripsAll(json) {
+    if (!json || !Array.isArray(json.poleIds)) return json;
+    const poleIds = json.poleIds;
+    for (const trip of json.trips || []) {
+      if (trip.raw === undefined) trip.raw = trip.route;
+      if (trip.dest === undefined) trip.dest = trip.headsign;
+      if (Array.isArray(trip.seq)) {
+        let sec = 0;
+        trip.seq = trip.seq.map((e) => {
+          sec += e[2];
+          return [poleIds[e[0]], e[1], sec];
+        });
+      }
+    }
+    return json;
   }
   function ensureTripsAll(force) {
     if (!force && tripsAllState.status !== "idle") return;
@@ -3119,7 +3162,7 @@ if (typeof document !== "undefined") {
       if (!json || !Array.isArray(json.trips) || !json.serviceDate) {
         throw new Error("trips-all format");
       }
-      tripsAllState = { status: "ok", data: json };
+      tripsAllState = { status: "ok", data: expandTripsAll(json) };
     }).catch(() => {
       tripsAllState = { status: "error", data: tripsAllState.data };
     }).finally(() => {
@@ -3140,8 +3183,24 @@ if (typeof document !== "undefined") {
       const prev = shardStates.get(id);
       shardStates.set(id, { status: "error", data: prev ? prev.data : null });
     }).finally(() => {
+      // 統合前の基礎IDで開いた場合は代表IDへ寄せる
+      // （シャードは統合前のIDでも同じ内容を返す）
+      const st = shardStates.get(id);
+      const repId = st && st.data && st.data.stop && st.data.stop.id;
+      if (repId && repId !== id && otherStopId === id) {
+        if (!shardStates.has(repId)) shardStates.set(repId, st);
+        otherStopId = repId;
+        localStorage.setItem("board-other-stop", repId);
+        updateStopUrl(repId);
+        recentStops = pushRecentList(
+          recentStops.map((x) => (x === id ? repId : x)), repId, 5);
+        saveIdList("board-recent-stops", recentStops);
+        favoriteStops = [...new Set(
+          favoriteStops.map((x) => (x === id ? repId : x)))];
+        saveIdList("board-favorite-stops", favoriteStops);
+      }
       if (viewMode === "other" && otherScreen === "page" &&
-          otherStopId === id) {
+          (otherStopId === id || otherStopId === repId)) {
         renderTabs();
         render();
       }
@@ -4300,7 +4359,7 @@ if (typeof document !== "undefined") {
       const mkOther = (key, label) =>
         `<button class="chip${key === otherTab ? " active" : ""}" data-other-tab="${key}">${label}</button>`;
       let html = mkOther("summary", "まとめ") + mkOther("all", "すべて");
-      if (otherPoleCount() >= 3) html += mkOther("poles", "乗り場別");
+      if (otherPoleCount() >= 2) html += mkOther("poles", "乗り場別");
       else if (otherTab === "poles") otherTab = "summary";
       el.innerHTML = html;
       for (const b of el.querySelectorAll("button")) {
@@ -4383,7 +4442,7 @@ if (typeof document !== "undefined") {
     const common = "まとめタブで、{DESTS}へ降車できる次のバスと到着時刻を表示（基本は到着予測順2便。発車予測5分以内は全便。表示中より早く着く便があれば最速便を追加する場合あり。位置不明も2便に数え、発車時刻後は表示しません。予測はその停留所自身のRT予測がある場合のみ）。";
     if (viewMode === "other") {
       feat.innerHTML = "<strong>その他の停留所：</strong>" +
-        escapeHtml("まとめは乗り場（ポール）ごとに分け、記号（A・B・C…）と行先から作った方向ラベルで表示します。表示便数はポール数で変わり、発車予測5分以内の便は枠を超えて全部出します。降車専用・終点到着便は既定では出さず、件数注記の切替で「着」バッジ付きで表示できます（すべて／乗り場別のみ）。");
+        escapeHtml("まとめは乗り場（ポール）ごとに分け、記号（A・B・C…）と行先から作った方向ラベルで表示します。括弧書きで区別され隣接する停留所（楠団地・熊日前など、ポール同士800m以内）は1停留所に統合し、記号は括弧内の一文字目（乗り場別では括弧内そのまま）で表示します。人吉IC（人吉ＩＣ乗降口と統合）・八代IC（八代ＩＣ前と統合）も一体表示します。乗り場別タブはポール2つ以上の停留所にあります。表示便数は統合後のポール数で変わり、発車予測5分以内の便は枠を超えて全部出します。降車専用・終点到着便は既定では出さず、件数注記の切替で「着」バッジ付きで表示できます（すべて／乗り場別のみ）。");
     } else if (currentStop === "100002") {
       feat.innerHTML = "<strong>主な行先への次のバス：</strong>" +
         escapeHtml(common.replace("{DESTS}", "熊本駅前・通町筋・熊本城・二の丸駐車場・阿蘇くまもと空港")) +
@@ -5936,7 +5995,36 @@ if (typeof document !== "undefined") {
   }
   function indexStopById(id) {
     const idx = stopsIndexState.data;
-    return idx ? idx.stops.find((s) => s.id === id) || null : null;
+    if (!idx) return null;
+    return idx.stops.find((s) => s.id === id) ||
+      idx.stops.find((s) => (s.memberIds || []).includes(id)) || null;
+  }
+  // 統合前の基礎ID（旧URL・お気に入り・最近見た停留所）を
+  // 統合後の代表IDへ寄せる
+  function canonicalStopId(id) {
+    const stop = indexStopById(id);
+    return stop ? stop.id : id;
+  }
+  function migrateStopIds() {
+    const mapList = (list) => [...new Set(list.map(canonicalStopId))];
+    const fav = mapList(favoriteStops);
+    if (JSON.stringify(fav) !== JSON.stringify(favoriteStops)) {
+      favoriteStops = fav.slice(0, 10);
+      saveIdList("board-favorite-stops", favoriteStops);
+    }
+    const rec = mapList(recentStops);
+    if (JSON.stringify(rec) !== JSON.stringify(recentStops)) {
+      recentStops = rec.slice(0, 5);
+      saveIdList("board-recent-stops", recentStops);
+    }
+    if (otherStopId) {
+      const canon = canonicalStopId(otherStopId);
+      if (canon !== otherStopId) {
+        otherStopId = canon;
+        localStorage.setItem("board-other-stop", canon);
+        if (otherScreen === "page") updateStopUrl(canon);
+      }
+    }
   }
   function starButtonHtml(id) {
     const fav = favoriteStops.includes(id);
@@ -6255,15 +6343,22 @@ if (typeof document !== "undefined") {
         });
         bodyHtml = noteHtml + columnGridHtml(sections);
       }
-    } else if (otherTab === "poles" && poles.length >= 3) {
+    } else if (otherTab === "poles" && poles.length >= 2) {
       const sections = poles.map((pole) => {
         const group = deps.filter((d) => d.stopId === pole.id);
         const groupArr = arrivals.filter((d) => d.stopId === pole.id);
         const label = directionLabel(group) || pole.direction || "";
         const mapUrl = googleMapsUrl(pole.lat, pole.lon);
         const { html } = allRowsHtml(group, groupArr, nowUnix, dayStart, {});
+        // 乗り場別では統合停留所の括弧内をそのまま表示する
+        // （例: 二里木経由、旧道。括弧書きの無い統合元は「無印」）。
+        // 通常停留所は従来通り A・B・C… の記号。
+        const variantLabel = pole.variant !== undefined
+          ? (pole.variant || "無印") : null;
         return `<div class="pole-block"><div class="pole-head">` +
-          `<span class="pole-sym">${escapeHtml(poleSymbols[pole.id] || "")}</span>` +
+          (variantLabel
+            ? `<span class="pole-sym pole-variant">${escapeHtml(variantLabel)}</span>`
+            : `<span class="pole-sym">${escapeHtml(poleSymbols[pole.id] || "")}</span>`) +
           (pole.platform
             ? `<span class="pole-platform">${escapeHtml(pole.platform)}番のりば</span>` : "") +
           (label ? `<span class="pole-dir">${escapeHtml(label)}</span>` : "") +
