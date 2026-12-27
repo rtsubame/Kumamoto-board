@@ -3195,26 +3195,61 @@ if (typeof document !== "undefined") {
   const CUSTOM_DATA_URL = new URLSearchParams(location.search).has("data");
   let staticBase = "";
   let staticBaseDate = null; // staticBase を決めた現在の運行日
-  let staticBasePromise = null; // {date, promise}
+  let staticBasePromise = null; // {date, promise, startedAt}
   let staticBaseWaited = null;
-  async function fetchStaticVersionDate(base) {
+  // 静的JSON取得は必ず期限付きにする。期限が無い取得が1つでも
+  // 止まると、後段の取得が始まらないまま「読み込み中…」で
+  // 固定される（2026-12-27 停留所一覧で報告。data-version.json
+  // の判定取得に期限が無く、停留所一覧の取得自体が始まらない
+  // 経路が残っていた）。AbortController で打ち切るのに加え、
+  // 打ち切りが効かない環境でも Promise.race で必ず決着させる。
+  async function fetchJsonWithTimeout(url, timeoutMs) {
+    const ctrl = typeof AbortController !== "undefined"
+      ? new AbortController() : null;
+    let timer = null;
+    const deadline = new Promise((_, reject) => {
+      timer = setTimeout(() => {
+        if (ctrl) { try { ctrl.abort(); } catch (e) { /* ignore */ } }
+        reject(new Error(url + " timeout"));
+      }, timeoutMs);
+    });
     try {
-      const res = await fetch(base + "data-version.json",
-        { cache: "no-cache" });
-      if (!res.ok) return null;
-      const json = await res.json();
-      return json && json.serviceDate ? json.serviceDate : null;
-    } catch (e) {
-      return null;
+      return await Promise.race([(async () => {
+        const res = await fetch(url, {
+          cache: "no-cache",
+          signal: ctrl ? ctrl.signal : undefined,
+        });
+        if (!res.ok) throw new Error(url + " " + res.status);
+        return res.json();
+      })(), deadline]);
+    } finally {
+      if (timer) clearTimeout(timer);
     }
+  }
+  async function fetchStaticVersionDate(base) {
+    // 小さいファイルなので短い期限で2回まで。失敗・期限切れは
+    // null として通常分へフォールバックし、表示を止めない。
+    for (let attempt = 0; attempt < 2; attempt++) {
+      try {
+        const json = await fetchJsonWithTimeout(
+          base + "data-version.json", 5000);
+        return json && json.serviceDate ? json.serviceDate : null;
+      } catch (e) { /* 次の試行へ */ }
+    }
+    return null;
   }
   function resolveStaticBase() {
     const operating = currentServiceDateStr();
     if (staticBaseDate === operating) return Promise.resolve(staticBase);
-    if (staticBasePromise && staticBasePromise.date === operating) {
+    if (staticBasePromise && staticBasePromise.date === operating &&
+        Date.now() - staticBasePromise.startedAt < 12000) {
       return staticBasePromise.promise;
     }
-    const promise = (async () => {
+    // 期限を過ぎても決着しない判定は捨ててやり直す
+    // （古い判定が後から staticBase を上書きしないよう、
+    // 完了時に自分が現行かどうかを確認する）
+    let promise;
+    promise = (async () => {
       let base = "";
       if (!CUSTOM_DATA_URL) {
         const legacyDate = await fetchStaticVersionDate("");
@@ -3223,11 +3258,13 @@ if (typeof document !== "undefined") {
           if (prevDate === operating) base = "prev/";
         }
       }
-      staticBase = base;
-      staticBaseDate = operating;
+      if (staticBasePromise && staticBasePromise.promise === promise) {
+        staticBase = base;
+        staticBaseDate = operating;
+      }
       return base;
     })();
-    staticBasePromise = { date: operating, promise };
+    staticBasePromise = { date: operating, promise, startedAt: Date.now() };
     return promise;
   }
   // URLパラメータ ?stop=基礎ID で直接開く
@@ -3264,28 +3301,18 @@ if (typeof document !== "undefined") {
   // 接続が止まったまま返らないと、状態が loading のまま固定され
   // 「発車情報を読み込み中…」から進まなくなるため（2026-12-27
   // 八反田入口で報告。本番の trips-all／シャード自体は正常で
-  // どちらも200で取得できた）。失敗が続く場合は下の自動再取得
+  // どちらも200で取得できた）。1回10秒で打ち切り、失敗が続く場合は下の自動再取得
   // （10秒間隔・最大5回）でも回復を試みる。
   async function fetchStaticJson(url) {
     let lastErr = null;
     for (let attempt = 0; attempt < 3; attempt++) {
       if (attempt) {
-        await new Promise((resolve) => setTimeout(resolve, attempt * 1500));
+        await new Promise((resolve) => setTimeout(resolve, attempt * 1000));
       }
-      const ctrl = typeof AbortController !== "undefined"
-        ? new AbortController() : null;
-      const timer = ctrl ? setTimeout(() => ctrl.abort(), 20000) : null;
       try {
-        const res = await fetch(url, {
-          cache: "no-cache",
-          signal: ctrl ? ctrl.signal : undefined,
-        });
-        if (!res.ok) throw new Error(url + " " + res.status);
-        return await res.json();
+        return await fetchJsonWithTimeout(url, 10000);
       } catch (e) {
         lastErr = e;
-      } finally {
-        if (timer) clearTimeout(timer);
       }
     }
     throw lastErr || new Error(url);
@@ -3310,7 +3337,7 @@ if (typeof document !== "undefined") {
   function ensureStopsIndex(force) {
     if (!force && stopsIndexState.status !== "idle") return;
     const token = {};
-    stopsIndexState = { status: "loading", data: stopsIndexState.data, token };
+    stopsIndexState = { status: "loading", data: stopsIndexState.data, token, startedAt: Date.now() };
     fetchStaticJson(staticBase + "stops-index.json").then((json) => {
       if (stopsIndexState.token !== token) return;
       if (!json || !Array.isArray(json.stops)) throw new Error("stops-index format");
@@ -3333,6 +3360,9 @@ if (typeof document !== "undefined") {
       migrateStopIds();
       if (viewMode === "other" && otherScreen === "search") {
         if (!updateSearchResults()) render();
+        // 一覧が出た後に trips-all を先読みする（同時取得で
+        // 一覧側の帯域を奪わない。停留所選択直後の待ちは減らす）
+        if (stopsIndexState.status === "ok") ensureTripsAll(false);
       }
     });
   }
@@ -3357,7 +3387,7 @@ if (typeof document !== "undefined") {
   function ensureTripsAll(force) {
     if (!force && tripsAllState.status !== "idle") return;
     const token = {};
-    tripsAllState = { status: "loading", data: tripsAllState.data, token };
+    tripsAllState = { status: "loading", data: tripsAllState.data, token, startedAt: Date.now() };
     fetchStaticJson(staticBase + "trips-all.json").then((json) => {
       if (tripsAllState.token !== token) return;
       if (!json || !Array.isArray(json.trips) || !json.serviceDate) {
@@ -3381,6 +3411,7 @@ if (typeof document !== "undefined") {
     const token = {};
     shardStates.set(id, {
       status: "loading", data: cur ? cur.data : null, token,
+      startedAt: Date.now(),
     });
     fetchStaticJson(staticBase + "stops/" + encodeURIComponent(id) + ".json").then((json) => {
       const prev = shardStates.get(id);
@@ -3427,11 +3458,13 @@ if (typeof document !== "undefined") {
     if (staticBaseDate !== today) {
       // 置き場所（通常分／prev/）が決まるまで取得を始めない
       // （04:00前は前運行日分、04:00以降は通常分）
-      if (otherScreen === "search" && !stopsIndexState.data) {
-        stopsIndexState = { status: "loading", data: null };
+      if (otherScreen === "search" && !stopsIndexState.data &&
+          stopsIndexState.status !== "loading") {
+        stopsIndexState = { status: "loading", data: null, startedAt: Date.now() };
       }
-      if (otherScreen === "page" && !tripsAllState.data) {
-        tripsAllState = { status: "loading", data: null };
+      if (otherScreen === "page" && !tripsAllState.data &&
+          tripsAllState.status !== "loading") {
+        tripsAllState = { status: "loading", data: null, startedAt: Date.now() };
       }
       const promise = resolveStaticBase();
       if (staticBaseWaited !== promise) {
@@ -3456,12 +3489,24 @@ if (typeof document !== "undefined") {
         if (otherStopId) ensureShard(otherStopId, true);
       }
     }
+    // 読み込み中のまま期限を過ぎた取得は捨てて取り直す
+    // （どの経路で止まっても「読み込み中…」で固定されないため。
+    // 15秒ごとの再描画でここを通る）
+    const stuck = (st) => st && st.status === "loading" && st.startedAt &&
+      Date.now() - st.startedAt > 35000;
+    if (stuck(stopsIndexState)) ensureStopsIndex(true);
+    if (stuck(tripsAllState)) ensureTripsAll(true);
+    if (otherStopId && stuck(shardStates.get(otherStopId))) {
+      ensureShard(otherStopId, true);
+    }
     if (otherScreen === "search") {
       ensureStopsIndex(!!force);
-      // 停留所を選んだ直後に trips-all の取得待ちで止まらないよう、
-      // 検索画面のうちに先読みしておく（その他の停留所を開いた
-      // 場合のみ。初期表示の桜町BT等では取得しない）
-      if (viewMode === "other") ensureTripsAll(!!force);
+      // trips-all の先読みは停留所一覧の取得が終わってから
+      // （同時取得だとモバイル回線で一覧表示が遅れるため。
+      // 一覧取得完了時にも先読みを開始する）
+      if (viewMode === "other" && stopsIndexState.status === "ok") {
+        ensureTripsAll(!!force);
+      }
     }
     else if (otherStopId) {
       ensureTripsAll(!!force);
@@ -6345,7 +6390,7 @@ if (typeof document !== "undefined") {
     const query = stopQuery.trim();
     if (query) {
       if (stopsIndexState.status === "loading" && !stopsIndexState.data) {
-        return html + `<div class="loading">停留所一覧を読み込み中…</div>`;
+        return html + `<div class="loading">停留所一覧を読み込み中…<button class="chip" type="button" data-other-retry="1">再取得</button></div>`;
       }
       if (stopsIndexState.status === "error" && !stopsIndexState.data) {
         return html + `<div class="empty">停留所一覧を取得できませんでした。<button class="chip" type="button" data-other-retry="1">再取得</button></div>`;
@@ -7262,11 +7307,12 @@ if (typeof document !== "undefined") {
       loadRt();
       if (debugMode) loadDebugSnapshot();
       if (viewMode === "other") {
-        if (otherScreen === "search") ensureStopsIndex(true);
-        else if (otherStopId) {
-          ensureTripsAll(true);
-          ensureShard(otherStopId, true);
+        // 置き場所判定で止まっている場合も含め、判定からやり直す
+        if (staticBaseDate !== currentServiceDateStr()) {
+          staticBasePromise = null;
+          staticBaseWaited = null;
         }
+        ensureOtherData(true);
         render();
       }
       if (viewMode === "ranking") {
@@ -7300,6 +7346,8 @@ if (typeof document !== "undefined") {
       }
       if (ev.target.closest("[data-other-retry]")) {
         staticBaseDate = null; // 置き場所も判定し直す
+        staticBasePromise = null;
+        staticBaseWaited = null;
         otherRetryCounts.index = 0;
         otherRetryCounts.trips = 0;
         otherRetryCounts.shard = 0;
