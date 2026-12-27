@@ -3260,15 +3260,59 @@ if (typeof document !== "undefined") {
       history.replaceState(null, "", url);
     } catch (e) { /* URL更新失敗でも表示は続ける */ }
   }
+  // 静的JSON取得はタイムアウト付きで再試行する。モバイル回線で
+  // 接続が止まったまま返らないと、状態が loading のまま固定され
+  // 「発車情報を読み込み中…」から進まなくなるため（2026-12-27
+  // 八反田入口で報告。本番の trips-all／シャード自体は正常で
+  // どちらも200で取得できた）。失敗が続く場合は下の自動再取得
+  // （10秒間隔・最大5回）でも回復を試みる。
   async function fetchStaticJson(url) {
-    const res = await fetch(url, { cache: "no-cache" });
-    if (!res.ok) throw new Error(url + " " + res.status);
-    return res.json();
+    let lastErr = null;
+    for (let attempt = 0; attempt < 3; attempt++) {
+      if (attempt) {
+        await new Promise((resolve) => setTimeout(resolve, attempt * 1500));
+      }
+      const ctrl = typeof AbortController !== "undefined"
+        ? new AbortController() : null;
+      const timer = ctrl ? setTimeout(() => ctrl.abort(), 20000) : null;
+      try {
+        const res = await fetch(url, {
+          cache: "no-cache",
+          signal: ctrl ? ctrl.signal : undefined,
+        });
+        if (!res.ok) throw new Error(url + " " + res.status);
+        return await res.json();
+      } catch (e) {
+        lastErr = e;
+      } finally {
+        if (timer) clearTimeout(timer);
+      }
+    }
+    throw lastErr || new Error(url);
+  }
+  const otherRetryCounts = { index: 0, trips: 0, shard: 0 };
+  function scheduleOtherRetry(kind, id) {
+    if (otherRetryCounts[kind] >= 5) return;
+    otherRetryCounts[kind]++;
+    setTimeout(() => {
+      if (viewMode !== "other") return;
+      if (kind === "index" && stopsIndexState.status === "error") {
+        ensureStopsIndex(true);
+      } else if (kind === "trips" && tripsAllState.status === "error") {
+        ensureTripsAll(true);
+      } else if (kind === "shard" && otherScreen === "page" &&
+          otherStopId === id) {
+        const st = shardStates.get(id);
+        if (st && st.status === "error") ensureShard(id, true);
+      }
+    }, 10000);
   }
   function ensureStopsIndex(force) {
     if (!force && stopsIndexState.status !== "idle") return;
-    stopsIndexState = { status: "loading", data: stopsIndexState.data };
+    const token = {};
+    stopsIndexState = { status: "loading", data: stopsIndexState.data, token };
     fetchStaticJson(staticBase + "stops-index.json").then((json) => {
+      if (stopsIndexState.token !== token) return;
       if (!json || !Array.isArray(json.stops)) throw new Error("stops-index format");
       prepareStopSearch(json.stops);
       json._byId = new Map();
@@ -3278,10 +3322,14 @@ if (typeof document !== "undefined") {
           if (!json._byId.has(memberId)) json._byId.set(memberId, stop);
         }
       }
+      otherRetryCounts.index = 0;
       stopsIndexState = { status: "ok", data: json };
     }).catch(() => {
+      if (stopsIndexState.token !== token) return;
       stopsIndexState = { status: "error", data: stopsIndexState.data };
+      scheduleOtherRetry("index");
     }).finally(() => {
+      if (stopsIndexState.token && stopsIndexState.token !== token) return;
       migrateStopIds();
       if (viewMode === "other" && otherScreen === "search") {
         if (!updateSearchResults()) render();
@@ -3308,15 +3356,21 @@ if (typeof document !== "undefined") {
   }
   function ensureTripsAll(force) {
     if (!force && tripsAllState.status !== "idle") return;
-    tripsAllState = { status: "loading", data: tripsAllState.data };
+    const token = {};
+    tripsAllState = { status: "loading", data: tripsAllState.data, token };
     fetchStaticJson(staticBase + "trips-all.json").then((json) => {
+      if (tripsAllState.token !== token) return;
       if (!json || !Array.isArray(json.trips) || !json.serviceDate) {
         throw new Error("trips-all format");
       }
+      otherRetryCounts.trips = 0;
       tripsAllState = { status: "ok", data: expandTripsAll(json) };
     }).catch(() => {
+      if (tripsAllState.token !== token) return;
       tripsAllState = { status: "error", data: tripsAllState.data };
+      scheduleOtherRetry("trips");
     }).finally(() => {
+      if (tripsAllState.token && tripsAllState.token !== token) return;
       if (viewMode === "other" && otherScreen === "page") render();
     });
   }
@@ -3324,16 +3378,26 @@ if (typeof document !== "undefined") {
     if (!id) return;
     const cur = shardStates.get(id);
     if (!force && cur && cur.status !== "idle") return;
-    shardStates.set(id, { status: "loading", data: cur ? cur.data : null });
+    const token = {};
+    shardStates.set(id, {
+      status: "loading", data: cur ? cur.data : null, token,
+    });
     fetchStaticJson(staticBase + "stops/" + encodeURIComponent(id) + ".json").then((json) => {
+      const prev = shardStates.get(id);
+      if (!prev || prev.token !== token) return;
       if (!json || !json.stop || !Array.isArray(json.departures)) {
         throw new Error("shard format");
       }
+      otherRetryCounts.shard = 0;
       shardStates.set(id, { status: "ok", data: json });
     }).catch(() => {
       const prev = shardStates.get(id);
+      if (!prev || prev.token !== token) return;
       shardStates.set(id, { status: "error", data: prev ? prev.data : null });
+      scheduleOtherRetry("shard", id);
     }).finally(() => {
+      const curState = shardStates.get(id);
+      if (curState && curState.token && curState.token !== token) return;
       // 統合前の基礎IDで開いた場合は代表IDへ寄せる
       // （シャードは統合前のIDでも同じ内容を返す）
       const st = shardStates.get(id);
@@ -3392,7 +3456,13 @@ if (typeof document !== "undefined") {
         if (otherStopId) ensureShard(otherStopId, true);
       }
     }
-    if (otherScreen === "search") ensureStopsIndex(!!force);
+    if (otherScreen === "search") {
+      ensureStopsIndex(!!force);
+      // 停留所を選んだ直後に trips-all の取得待ちで止まらないよう、
+      // 検索画面のうちに先読みしておく（その他の停留所を開いた
+      // 場合のみ。初期表示の桜町BT等では取得しない）
+      if (viewMode === "other") ensureTripsAll(!!force);
+    }
     else if (otherStopId) {
       ensureTripsAll(!!force);
       // 運行日切替後に前運行日分のシャードが残っていたら取り直す
@@ -6470,7 +6540,7 @@ if (typeof document !== "undefined") {
       (shardState && shardState.status === "loading");
     if (!tripsAll || !shard) {
       bodyHtml = loading
-        ? `<div class="loading">発車情報を読み込み中…</div>`
+        ? `<div class="loading">発車情報を読み込み中…<button class="chip" type="button" data-other-retry="1">再取得</button></div>`
         : `<div class="empty">この停留所の発車情報を取得できませんでした。既存の表示には影響ありません。<button class="chip" type="button" data-other-retry="1">再取得</button></div>`;
       content.innerHTML = headHtml + bodyHtml;
       renderAlerts();
@@ -7230,6 +7300,9 @@ if (typeof document !== "undefined") {
       }
       if (ev.target.closest("[data-other-retry]")) {
         staticBaseDate = null; // 置き場所も判定し直す
+        otherRetryCounts.index = 0;
+        otherRetryCounts.trips = 0;
+        otherRetryCounts.shard = 0;
         ensureOtherData(true);
         render();
         return;
