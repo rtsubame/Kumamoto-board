@@ -477,7 +477,10 @@ function enrichDeparture(dep, ctx) {
     origin: dep.isOrigin,
     position: progress ? null
       : positionLabelFromFurthest(furthest, dep.isOrigin, dep.idx),
-    vehicleLabel: vehicle ? vehicle.label : null,
+    // 車両番号は現在の車両位置を正とし、フィードから消えた後
+    // （終点到着済み等）は観測ストア／サーバー蓄積に残った番号で補う
+    // （2026-12-27 ユーザー指摘: 終点到着済みの便だけ番号が消えていた）。
+    vehicleLabel: (vehicle && vehicle.label) || (obs && obs.vehLabel) || null,
     vehicleIndex: vehicle ? vehicle.index : null,
     vehicleStatus: vehicle ? vehicle.status : null,
     progress, departureConfirmed, actualUnix,
@@ -510,7 +513,7 @@ function saveObservations(obs) {
 // RTの1スナップショットを観測ストアへ蓄積する。
 // - 各停留所の発車実績（最初に観測した値。始発停留所は車両が先行するか
 //   表示分の終了後でなければ固定しない）
-// - 最後の車両位置 / 終点到着（直接観測・消失推定）
+// - 最後の車両位置・車両番号 / 終点到着（直接観測・消失推定）
 // - 対象ターミナル乗車停留所ごとの最後の捕捉発車予測
 function accumulateObservations(data, obs, rtByOp, dayStart, nowUnix) {
   const changedTrips = new Set();
@@ -522,7 +525,7 @@ function accumulateObservations(data, obs, rtByOp, dayStart, nowUnix) {
     const hasStu = hasTripUpdate(rt, rawId);
     const vehicle = vehicleFor(rt, rawId, trip);
     const prev = obs.trips[trip.id] || null;
-    if (!prev && !hasStu && !(rt.vehicles && rt.vehicles[rawId])) continue;
+    if (!prev && !hasStu && !vehicle) continue;
     const firstStop = trip.seq[0];
     const originSched = firstStop ? dayStart + firstStop[2] : null;
     const originUpd = firstStop
@@ -539,6 +542,7 @@ function accumulateObservations(data, obs, rtByOp, dayStart, nowUnix) {
     let entry = prev ? { ...prev } : null;
     const ensure = () => {
       if (!entry) entry = { actuals: {}, arrivals: {}, vehIndex: null, vehStatus: null,
+        vehLabel: null,
         terminus: false, terminusInferred: false, terminusEta: null, predDeps: {} };
       if (!entry.actuals) entry.actuals = {};
       if (!entry.arrivals) entry.arrivals = {};
@@ -581,6 +585,10 @@ function accumulateObservations(data, obs, rtByOp, dayStart, nowUnix) {
           }
         }
       }
+    }
+    if (vehicle && vehicle.label) {
+      const e = ensure();
+      if (e.vehLabel !== vehicle.label) { e.vehLabel = vehicle.label; touched = true; }
     }
     if (vehicle && vehicle.index !== null) {
       const e = ensure();
@@ -651,6 +659,7 @@ function mergeServerActuals(obs, server, data) {
     let e = obs.trips[id];
     if (!e) {
       e = { actuals: {}, arrivals: {}, vehIndex: null, vehStatus: null,
+        vehLabel: null,
         terminus: false, terminusInferred: false, terminusEta: null, predDeps: {} };
       obs.trips[id] = e;
       changed = true;
@@ -662,6 +671,14 @@ function mergeServerActuals(obs, server, data) {
     }
     for (const [seq, t] of Object.entries(s.arrivals || {})) {
       if (e.arrivals[seq] === undefined) { e.arrivals[seq] = t; changed = true; }
+    }
+    // 車両番号も取り込む（/api/actuals のブロブには蓄積済み vehLabel が
+    // 既に含まれている。終点到着後にフィードから消えた便や、ページを
+    // 開く前に終わった便の番号表示に使う。車両差し替えに追随するため
+    // サーバー側の最新値で上書きし、現在の車両位置があれば表示側で
+    // そちらを優先する）。
+    if (s.vehLabel && e.vehLabel !== s.vehLabel) {
+      e.vehLabel = s.vehLabel; changed = true;
     }
     if (s.terminus && !e.terminus) {
       e.terminus = true;
