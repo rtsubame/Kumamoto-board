@@ -2858,6 +2858,27 @@ def main():
     # daily.yml の変更なしで一緒に公開される（DO は読まない）。
     out_dir = os.path.dirname(os.path.abspath(args.out))
 
+    # 降車専用の乗り場判定（2026-12-27 ユーザー指示）: その運行日に
+    # そのポールへ停まる便が1便以上あり、全て降車専用・終点到着
+    # （シャード発車レコードの pickup=False。GTFSは pickup_type=1
+    # または終点、参考行は時刻表の降車のみ・終点）で、乗車できる
+    # 発車便が1便も無いポール。当日便が無いだけのポールや発車便が
+    # 一部でもあるポールは含めない。フロントは着便OFFでこの
+    # ポールのまとめセクション・タブを出さない。
+    pole_pickup_counts = {}
+    pole_arrival_counts = {}
+    for departures in shard_departures.values():
+        for d in departures:
+            counts = (pole_pickup_counts if d["pickup"]
+                      else pole_arrival_counts)
+            counts[d["stopId"]] = counts.get(d["stopId"], 0) + 1
+    arrival_only_poles = {
+        pole for pole, n in pole_arrival_counts.items()
+        if n > 0 and pole_pickup_counts.get(pole, 0) == 0}
+    stats["arbitrary"]["arrivalOnlyPoles"] = len(arrival_only_poles)
+    print(f"arbitrary: arrivalOnlyPoles={len(arrival_only_poles)}",
+          file=sys.stderr)
+
     def pole_sort_key(pole):
         suffix = pole_suffix(pole)
         return (0, int(suffix), pole) if suffix.isdigit() else (1, 0, pole)
@@ -2867,7 +2888,11 @@ def main():
         obj = {"id": pole, "suffix": pole_suffix(pole),
                "lat": info["lat"], "lon": info["lon"]}
         if info["platform"]:
+            # GTFS stops.txt の platform_code。フロントはタブ・
+            # 見出しを「○番のりば」に統一する
             obj["platform"] = info["platform"]
+        if pole in arrival_only_poles:
+            obj["arrivalOnly"] = True
         # 自作停留所（益城・人吉IC・八代IC・新八代駅東口）の方面ラベル。GTFSポールには無い
         if info.get("direction"):
             obj["direction"] = info["direction"]
