@@ -3818,8 +3818,22 @@ function rankingEntryCategory(e, catSig) {
 //   厳しい近接を要求する。連鎖でも近接（+3分以内）が過半数かつ
 //   2便以上あることを要求する。
 // - 当日運行中で吸収境界がまだ確定していない場合は、3便以上の
-//   連鎖だけを暫定修正として適用する（後続便の観測で連鎖が伸びる
+//   連鎖を暫定修正として適用する（後続便の観測で連鎖が伸びる
 //   か、吸収境界が確定するか、通常便が現れて取り消される）。
+// - 単発ずれも、当日分で正確な定刻一覧（メタ）があり、厳しい近接
+//   を満たし、吸収便の始発定刻から60分以上経っても未観測で、
+//   該当事業者の TripUpdate フィードが鮮度正常な場合は暫定修正
+//   として適用する（2026-12-28 ユーザー決定。実例: 同日ひのくに号
+//   熊本駅前08:49発の実績が次便09:09発スロットに秒単位で一致し、
+//   09:09発が未観測だったが、次の同便群11:59発の観測まで確定
+//   せず最大遅れ28分が残った）。60分は運行間隔の上限（60分）と
+//   同じで、観測間隔1分・鮮度異常判定180秒より十分長く、吸収便が
+//   通常どおり走っていればフィードに現れているはずの保守側の値。
+//   読み出し時判定のため、吸収便が後から観測されれば暫定修正は
+//   自然に取り消され、後続便の観測・確定で通常の確定修正になる。
+//   便が丸ごと欠ける事例（同日08:09発未観測）があるため、暫定の
+//   間だけ誤修正になる可能性は残る。確定日・過去日の判定は変え
+//   ない（暫定は当日・未確定・正確な定刻一覧がある場合だけ）。
 // - 始発実績が実績異常区間（始発刻印等）で除外されている便は候補に
 //   しない。2026-12-19 の07:19発は桜町実績が自便スロットに一致し、
 //   始発だけが次停留所時刻で汚染されていたため付け替えない。
@@ -3832,6 +3846,9 @@ function rankingEntryCategory(e, catSig) {
 // （過小評価した値を出さない）。
 const TRIP_SHIFT_MIN_HEADWAY_SEC = 8 * 60;
 const TRIP_SHIFT_MAX_HEADWAY_SEC = 60 * 60;
+// 単発ずれの暫定修正: 吸収便の始発定刻からこの秒数以上経っても
+// 未観測なら、吸収境界の確定を待たず暫定として付け替える。
+const TRIP_SHIFT_SINGLE_PROVISIONAL_AFTER_SEC = 60 * 60;
 function tripShiftGroupKey(op, raw, origin, dest, durationSec) {
   return [op || "", raw || "", origin || "", dest || "",
     Number.isFinite(durationSec) ? durationSec : ""].join("\u001f");
@@ -3926,6 +3943,8 @@ function tripShiftCatSigCandidates(ctx, groupKey) {
 // ctx: { finalized, nowSec（運行日00:00からの秒。当日分のみ）,
 //        schedule（当日の正確な定刻一覧。メタ由来）,
 //        catSig（区分署名。過去日の吸収境界候補用）,
+//        freshOps（TripUpdate フィードが鮮度正常な事業者コード一覧。
+//          単発ずれの暫定修正の前提。無ければ暫定修正しない）,
 //        actuals（便ID→始発・次停留所実績。各停記録由来） }
 // 戻り値: { byId: Map<便ID, 修正情報>, chains: [...], count }
 function detectTripShifts(state, ctx = {}) {
@@ -4030,14 +4049,33 @@ function detectTripShifts(state, ctx = {}) {
       const nextAfterAbsorber = wraps[end + 1] || null;
       const absorberConfirmed = !last.targetObserved &&
         (finalized || !!nextAfterAbsorber);
-      const provisional = !last.targetObserved && !absorberConfirmed &&
-        length >= 3 && end === wraps.length - 1;
+      const chainProvisional = !last.targetObserved &&
+        !absorberConfirmed && length >= 3 &&
+        end === wraps.length - 1;
+      // 単発ずれの暫定修正（2026-12-28）: 当日分で正確な定刻一覧が
+      // あり（exactSchedule）、厳しい近接を満たし、吸収便の始発定刻
+      // から60分以上経っても未観測で、該当事業者のフィードが鮮度
+      // 正常な場合だけ。吸収便が後から観測されれば targetObserved
+      // 側の候補に変わるか候補自体が消えるため、読み出しのたびに
+      // 判定し直すことで暫定修正は自然に取り消される。
+      const singleProvisional = !last.targetObserved &&
+        !absorberConfirmed && length === 1 &&
+        end === wraps.length - 1 && !!last.exactSchedule &&
+        last.tight && (!last.summaryOnly || last.diff <= 60) &&
+        Number.isFinite(ctx.nowSec) &&
+        ctx.nowSec >= last.targetOt +
+          TRIP_SHIFT_SINGLE_PROVISIONAL_AFTER_SEC &&
+        Array.isArray(ctx.freshOps) &&
+        ctx.freshOps.includes(wraps[i].e.op);
+      const provisional = chainProvisional || singleProvisional;
       let accept = false;
       if (!last.targetObserved && (absorberConfirmed || provisional)) {
         if (length === 1) {
-          // 単発ずれは吸収境界確定＋厳しい近接の場合だけ
-          accept = absorberConfirmed && last.tight &&
-            (!last.summaryOnly || last.diff <= 60);
+          // 単発ずれは吸収境界確定＋厳しい近接、または上記の
+          // 暫定条件を満たす場合だけ
+          accept = (absorberConfirmed && last.tight &&
+            (!last.summaryOnly || last.diff <= 60)) ||
+            singleProvisional;
         } else {
           accept = tightCount >= 2 &&
             tightCount >= Math.ceil(length / 2);
@@ -6415,9 +6453,31 @@ export class ActualsStore {
         // ブロブのメモリ内処理のみ）
         const segmentTravelMin = buildSegmentTravelMin(
           meta, blob, state.entries, dayStart);
+        // 単発ずれ暫定修正の前提用に、TripUpdate フィードが鮮度
+        // 正常な事業者を挙げる。直近の観測（blob.feedHealth）で
+        // 鮮度異常（STALE_FEED_SEC 超）でなく、ヘッダー時刻が
+        // 読み出し時点でも古くない事業者だけ。観測自体が止まって
+        // いる間（checkedAt が古い）は全事業者を対象外にする。
+        const fh = blob.feedHealth || null;
+        const freshOps = [];
+        if (fh && Number.isFinite(fh.checkedAt) &&
+            nowUnix - fh.checkedAt <= 300 &&
+            fh.checkedAt <= nowUnix + 60) {
+          for (const op of OPERATORS) {
+            const tuTs = fh.headerTs && fh.headerTs[op]
+              ? fh.headerTs[op].tu : null;
+            const tuStale = Array.isArray(fh.stale) &&
+              fh.stale.some((s) => s && s.op === op &&
+                s.kind === "trip_update");
+            if (!tuStale && Number.isFinite(tuTs) &&
+                nowUnix - tuTs <= 300) {
+              freshOps.push(op);
+            }
+          }
+        }
         return { finalized: !!state.finalized,
           nowSec: nowUnix - dayStart, schedule, actuals, catSig,
-          segmentTravelMin,
+          freshOps, segmentTravelMin,
           detailStopsFor: (id) => {
             const mt = meta.trips[id];
             const rawEntry = state.entries ? state.entries[id] : null;
@@ -6498,8 +6558,12 @@ export class ActualsStore {
     const state = work && work.serviceDate === dateStr
       ? work : this.loadArchive(dateStr);
     if (!state) return { byId: new Map(), chains: [], count: 0 };
+    // 単発ずれ暫定修正は時刻経過だけで有効化されるため、観測が
+    // 止まって updatedAt が凍結していても1分ごとに判定し直す
+    // （DO メモリ内の再計算のみで rows_read は増えない）。
     const cacheKey = [dateStr, state.updatedAt || "",
       state.finalizedAt || "", state.finalized ? 1 : 0,
+      Math.floor(nowUnix / 60),
       preloaded ? `${preloaded.archivedAt || ""}:${preloaded.records.size}`
         : ""].join("|");
     if (this.shiftResultCache &&
