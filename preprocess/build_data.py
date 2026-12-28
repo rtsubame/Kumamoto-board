@@ -2902,10 +2902,15 @@ def main():
         # 「下り」が分かる形で表示する）
         if pole in pole_directions:
             obj["dir"] = pole_directions[pole]
-        # 統合停留所のポール区別（括弧内・短縮記号・表示順・元の基礎ID）
+        # 統合停留所のポール区別（括弧内・短縮記号・表示順・元の基礎ID・
+        # 統合元のバス停名）。異なるバス停名で統合している場合は
+        # フロントがまとめセクション・のりばごとのタブに統合元の
+        # バス停名と、選んだバス停からの距離を表示する
+        # （2026-12-28 ユーザー指示）。
         if variant is not None:
             obj["variant"] = variant
             obj["base"] = parent_of(pole)
+            obj["baseName"] = info["name"]
             obj["order"] = order
             if sym:
                 obj["sym"] = sym
@@ -2938,6 +2943,14 @@ def main():
             poles = [o["id"] for o in pole_objs]
             name = group["name"]
             aliases = []
+            # 統合元のバス停ごとの情報（2026-12-28 ユーザー指示）:
+            # 異なるバス停名で統合している場合は検索画面に統合元の
+            # バス停ごとに出し、当日便数・事業者も統合元分で表示する。
+            # 「異なるバス停名」は括弧書きを除いた名前が統合元同士で
+            # 一致しない場合（例: 原水駅前・原水駅北口・原水駅（終点））。
+            # 括弧書きだけが違う同名統合（楠団地（楡木経由）等）は
+            # 従来どおり検索1件で、区別はポールごとのタブの括弧内表示。
+            members_info = []
             for member in members:
                 member_name = pole_info[bases[member][0]]["name"]
                 aliases.append({
@@ -2946,9 +2959,24 @@ def main():
                 })
                 for alias in manual_aliases.get(member, []):
                     aliases.append({"name": alias, "kana": ""})
+                members_info.append({
+                    "id": member,
+                    "name": member_name,
+                    "kana": kana_by_name.get(member_name, ""),
+                    "count": count_by_base.get(member, 0),
+                    "ops": [op for op in OPERATOR_INFO
+                            if any(op in pole_info[p]["ops"]
+                                   for p in bases[member])],
+                    "aliases": [{"name": alias, "kana": ""}
+                                for alias in manual_aliases.get(member, [])],
+                })
+            distinct_names = len({
+                split_paren_name(m["name"])[0] for m in members_info}) > 1
             entry_extra = {
                 "merged": True,
                 "memberIds": members,
+                "members": members_info,
+                "distinctNames": distinct_names,
                 "aliases": aliases,
             }
             count = sum(count_by_base.get(m, 0) for m in members)
@@ -3072,6 +3100,11 @@ def main():
         if entry.get("merged"):
             stop_obj["merged"] = True
             stop_obj["memberIds"] = members
+            # 停留所ページは索引未取得でも、選んだ統合元バス停を
+            # 先頭にし、異なる名称のバス停名・距離を表示できるよう
+            # 統合元情報をシャードにも持たせる
+            stop_obj["members"] = entry.get("members") or []
+            stop_obj["distinctNames"] = bool(entry.get("distinctNames"))
         shard_obj = {
             "serviceDate": target.isoformat(),
             "stop": stop_obj,
@@ -3082,8 +3115,9 @@ def main():
             shard_obj, ensure_ascii=False,
             separators=(",", ":")).encode("utf-8")
         # 統合前の基礎IDでも同じシャードを開けるようにする
-        # （旧URL・お気に入り・最近見た停留所の互換。フロントは
-        # stop.id が代表IDと違えば代表IDへ寄せる）
+        # （検索で選んだ統合元バス停・旧URL・お気に入り・最近見た
+        # 停留所。フロントは開いた基礎IDを選んだバス停として保持し、
+        # そのバス停の乗り場をまとめ・タブの先頭に出す）
         for member in members:
             with open(os.path.join(stops_dir, f"{member}.json"), "wb") as f:
                 f.write(raw_shard)

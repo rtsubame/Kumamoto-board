@@ -1747,27 +1747,92 @@ function normalizeSearchText(s) {
     .replace(/[ぁぃぅぇぉっゃゅょゎ]/g, (c) => small[c] || c)
     .replace(/[\s　・･\-ー]/g, "");
 }
-// 停留所検索: 漢字部分一致＋かな読み。前方一致優先、その中では
-// 当日便数の多い順。当日便が無い停留所も候補に含める。
-// 検索キーの事前計算（索引読み込み時に1回だけ）。入力のたびに
-// 全停留所の名前・読み・別名を正規化し直すと、候補表示まで
-// 体感で重くなるため、正規化済みキーと並び順をキャッシュする。
-function prepareStopSearch(stops) {
-  const list = stops || [];
-  for (const stop of list) {
+// 統合停留所の「異なるバス停名」判定（2026-12-28 ユーザー指示）。
+// 括弧書きを除いた名前が統合元同士で一致しない場合だけ、検索画面に
+// 統合元のバス停ごとに出す（例: 原水駅前・原水駅北口・
+// 原水駅（終点））。括弧書きだけが違う同名統合（楠団地（楡木経由）
+// 等）は検索1件のまま、区別はポールごとのタブの括弧内表示で示す。
+// 前処理が distinctNames を付けるが、無い旧データでも統合元情報
+// （members）があれば同じ判定をする。
+function isDistinctNameGroup(stop) {
+  if (!stop || !stop.merged) return false;
+  if (typeof stop.distinctNames === "boolean") return stop.distinctNames;
+  const members = stop.members || [];
+  if (members.length < 2) return false;
+  const mains = new Set(members.map((m) =>
+    splitParenName(m && m.name).main + (splitParenName(m && m.name).rest || "")));
+  return mains.size > 1;
+}
+// 検索候補への展開。異なるバス停名の統合は統合元ごとに候補を作り、
+// 当日便数・事業者は統合元分（統合全体の便数を重複表示しない）。
+// 検索キーは統合元の名前・読み・別名に加え、統合名・その読みでも
+// 全統合元が候補に出るようにする（例: 「原水駅」「菊水IC」で
+// それぞれのバス停が出る）。他の統合元の名前はキーにしないので、
+// 「原水駅前」で原水駅北口は出ない。
+function expandStopCandidates(stop) {
+  if (isDistinctNameGroup(stop) && (stop.members || []).length > 1) {
+    return stop.members.map((member) => ({
+      id: member.id,
+      name: member.name,
+      kana: member.kana || "",
+      count: member.count || 0,
+      ops: member.ops || [],
+      groupId: stop.id,
+      groupName: stop.name,
+      memberId: member.id,
+      _searchKeys: [
+        normalizeSearchText(member.name),
+        normalizeSearchText(member.kana),
+        normalizeSearchText(stop.name),
+        normalizeSearchText(stop.kana),
+        ...((member.aliases) || []).flatMap((a) => [
+          normalizeSearchText(a && a.name),
+          normalizeSearchText(a && a.kana),
+        ]),
+      ].filter(Boolean),
+    }));
+  }
+  return [{
+    id: stop.id,
+    name: stop.name,
+    kana: stop.kana || "",
+    count: stop.count || 0,
+    ops: stop.ops || [],
+    groupId: stop.id,
+    groupName: stop.name,
+    memberId: null,
     // 統合停留所の元の名前・別名（例: 楠団地（楡木経由）、
-    // 人吉ＩＣ乗降口、植木インターチェンジ前）でも検索できる
-    stop._searchKeys = [
+    // 植木インターチェンジ前）でも検索できる
+    _searchKeys: [
       normalizeSearchText(stop.name),
       normalizeSearchText(stop.kana),
       ...(stop.aliases || []).flatMap((a) => [
         normalizeSearchText(a && a.name), normalizeSearchText(a && a.kana),
       ]),
-    ].filter(Boolean);
+    ].filter(Boolean),
+  }];
+}
+// 停留所検索: 漢字部分一致＋かな読み。前方一致優先、その中では
+// 当日便数の多い順。当日便が無い停留所も候補に含める。
+// 検索キーの事前計算（索引読み込み時に1回だけ）。入力のたびに
+// 全停留所の名前・読み・別名を正規化し直すと、候補表示まで
+// 体感で重くなるため、正規化済みキーと並び順をキャッシュする。
+// 並び順の当日便数は候補分（異なるバス停名の統合は統合元分）。
+function prepareStopSearch(stops) {
+  const list = stops || [];
+  const candidates = [];
+  for (const stop of list) {
+    stop._candidates = expandStopCandidates(stop);
+    stop._searchKeys = stop._candidates[0]
+      ? stop._candidates[0]._searchKeys : [];
+    candidates.push(...stop._candidates);
   }
   // 候補の並び（当日便数の多い順、同数は名前順）を先に決めておき、
   // 検索時は前方一致かどうかだけで安定ソートする
   const collator = new Intl.Collator("ja");
+  candidates.sort((a, b) => (b.count || 0) - (a.count || 0) ||
+    collator.compare(a.name || "", b.name || ""));
+  candidates.forEach((candidate, i) => { candidate._searchRank = i; });
   list.sort((a, b) => (b.count || 0) - (a.count || 0) ||
     collator.compare(a.name || "", b.name || ""));
   list.forEach((stop, i) => { stop._searchRank = i; });
@@ -1778,15 +1843,17 @@ function searchStops(stops, query, limit) {
   if (!q) return [];
   const hits = [];
   for (const stop of stops || []) {
-    const keys = stop._searchKeys || prepareStopSearch([stop])[0]._searchKeys;
-    let prefix = false;
-    let hit = false;
-    for (const key of keys) {
-      if (key.startsWith(q)) { prefix = true; hit = true; break; }
-      if (key.includes(q)) hit = true;
+    const candidates = stop._candidates || expandStopCandidates(stop);
+    for (const candidate of candidates) {
+      let prefix = false;
+      let hit = false;
+      for (const key of candidate._searchKeys || []) {
+        if (key.startsWith(q)) { prefix = true; hit = true; break; }
+        if (key.includes(q)) hit = true;
+      }
+      if (!hit) continue;
+      hits.push({ stop: candidate, tier: prefix ? 0 : 1 });
     }
-    if (!hit) continue;
-    hits.push({ stop, tier: prefix ? 0 : 1 });
   }
   hits.sort((a, b) => a.tier - b.tier ||
     (a.stop._searchRank ?? Number.MAX_SAFE_INTEGER) -
@@ -1822,6 +1889,63 @@ function sortedPoles(poles) {
       String(a.id || "").localeCompare(String(b.id || ""));
   });
 }
+// 選んだバス停（統合元の基礎ID）の乗り場を先頭にする
+// （2026-12-28 ユーザー指示）。まとめセクションとのりばごとの
+// タブの両方に効かせる。選んだバス停内・他のバス停同士の並びは
+// 従来の表示順（sortedPoles）のまま安定に保つ。2文字記号・
+// 上り／下り・○番のりば・降車専用乗り場の非表示は変えない。
+function orderPolesBySelectedBase(poles, selectedBaseId) {
+  const sorted = sortedPoles(poles);
+  if (!selectedBaseId) return sorted;
+  const selected = sorted.filter((p) => p && p.base === selectedBaseId);
+  if (!selected.length) return sorted;
+  return [...selected,
+    ...sorted.filter((p) => !p || p.base !== selectedBaseId)];
+}
+// 2点間の直線距離（m）。座標が無ければ null。
+function haversineM(lat1, lon1, lat2, lon2) {
+  if (![lat1, lon1, lat2, lon2].every(Number.isFinite)) return null;
+  const r = 6371000;
+  const p1 = lat1 * Math.PI / 180;
+  const p2 = lat2 * Math.PI / 180;
+  const dp = (lat2 - lat1) * Math.PI / 180;
+  const dl = (lon2 - lon1) * Math.PI / 180;
+  const a = Math.sin(dp / 2) ** 2 +
+    Math.cos(p1) * Math.cos(p2) * Math.sin(dl / 2) ** 2;
+  return 2 * r * Math.asin(Math.min(1, Math.sqrt(a)));
+}
+// 統合元バス停同士の距離: 両バス停のポール同士の最短直線距離。
+// 表示は「約○m」（1m単位に四捨五入。1m未満は「1m未満」）。
+// 選んだバス停自体には距離を出さない（呼び出し側で除外する）。
+function memberDistanceM(poles, fromBaseId, toBaseId) {
+  if (!fromBaseId || !toBaseId || fromBaseId === toBaseId) return null;
+  let best = null;
+  for (const p of poles || []) {
+    if (!p || p.base !== fromBaseId) continue;
+    for (const q of poles || []) {
+      if (!q || q.base !== toBaseId) continue;
+      const d = haversineM(p.lat, p.lon, q.lat, q.lon);
+      if (d !== null && (best === null || d < best)) best = d;
+    }
+  }
+  return best;
+}
+function formatDistanceM(distanceM) {
+  if (distanceM === null || distanceM === undefined ||
+      !Number.isFinite(distanceM)) return "";
+  const rounded = Math.round(distanceM);
+  return rounded < 1 ? "約1m未満" : `約${rounded}m`;
+}
+// 統合元バス停名の表示名。区別（variant）がバス停名に含まれて
+// いない場合だけ添える（例: 菊水ＩＣ・高速バス、新八代駅・
+// 東口（高速バス）。原水駅前は区別「駅前」が名前内にあるので
+// 添えない）。
+function memberDisplayName(pole) {
+  const name = String((pole && pole.baseName) || "");
+  if (!name) return "";
+  const variant = String((pole && pole.variant) || "");
+  return variant && !name.includes(variant) ? `${name}・${variant}` : name;
+}
 // GTFS stops.txt の platform_code（前処理が pole.platform へ
 // 収録）が設定された乗り場の表記。番号がある乗り場はタブ・見出し
 // とも「○番のりば」に統一し、Aポール等の記号は使わない
@@ -1855,9 +1979,11 @@ function isArrivalOnlyPole(pole, arrivalOnlyIds) {
     (arrivalOnlyIds && arrivalOnlyIds.has(pole.id))));
 }
 // 着便OFFでは降車専用の乗り場をまとめセクション・タブとも
-// 出さない。ONでは両方出す。
-function visiblePoles(poles, showArr, arrivalOnlyIds) {
-  const sorted = sortedPoles(poles);
+// 出さない。ONでは両方出す。並びは選んだバス停を先頭にする
+// （selectedBaseId 指定時。まとめ表示便数のポール数判定は
+// 表示する乗り場数で決まるため並び替えでは変わらない）。
+function visiblePoles(poles, showArr, arrivalOnlyIds, selectedBaseId) {
+  const sorted = orderPolesBySelectedBase(poles, selectedBaseId);
   if (showArr) return sorted;
   return sorted.filter((p) => !isArrivalOnlyPole(p, arrivalOnlyIds));
 }
@@ -1917,9 +2043,30 @@ function poleSymbolsById(poles) {
 // 通常停留所は「Aポール」「Bポール」…。同じラベルのポールが
 // 複数ある場合（旧道が2ポール等）は方向ラベルで区別し、方向が
 // 分からなければまとめ／すべての2文字記号で区別する。
-function poleFullLabel(pole, symbol) {
+// 異なるバス停名で統合している場合（opts.distinctNames）は、
+// 違う名称のバス停が分かるよう統合元のバス停名を出し、選んだ
+// バス停（opts.selectedBaseId）以外のバス停には選んだバス停から
+// の距離（ポール同士の最短直線距離「約○m」）も付ける
+// （2026-12-28 ユーザー指示。例: 原水駅前を選ぶとタブは
+// 原水駅前（上り）・原水駅前（下り）・原水駅北口（約63m）…）。
+function poleFullLabel(pole, symbol, opts) {
+  const options = opts || {};
   const platformLabel = polePlatformLabel(pole);
   if (pole && pole.variant !== undefined) {
+    if (options.distinctNames && pole.baseName) {
+      const parts = [];
+      if (platformLabel) parts.push(platformLabel);
+      if (pole.dir) parts.push(String(pole.dir));
+      const distance = formatDistanceM(options.distanceM);
+      if (distance) parts.push(distance);
+      const name = memberDisplayName(pole);
+      if (!parts.length) return name;
+      // 原水駅（終点）（約63m）のような二重括弧を避ける
+      if (name.endsWith("）")) {
+        return `${name.slice(0, -1)}・${parts.join("・")}）`;
+      }
+      return `${name}（${parts.join("・")}）`;
+    }
     const variant = String(pole.variant || "無印");
     // 統合停留所のポールごとのタブは括弧内・区別＋上り／下りが
     // 分かる形（例: 二里木経由（上り）、駅前（下り））。
@@ -1933,13 +2080,21 @@ function poleFullLabel(pole, symbol) {
   if (pole && pole.dir) return String(pole.dir);
   return `${symbol || "A"}ポール`;
 }
-function poleTabLabels(poles, directionByPoleId) {
+function poleTabLabels(poles, directionByPoleId, opts) {
+  const options = opts || {};
   const sorted = sortedPoles(poles);
   const symbols = poleSymbolsById(sorted);
   const base = {};
   const counts = {};
   sorted.forEach((p, i) => {
-    const label = poleFullLabel(p, poleSymbol(i));
+    const distanceM = options.distinctNames && options.selectedBaseId &&
+        p.base && p.base !== options.selectedBaseId
+      ? memberDistanceM(sorted, options.selectedBaseId, p.base) : null;
+    const label = poleFullLabel(p, poleSymbol(i), {
+      distinctNames: !!options.distinctNames,
+      selectedBaseId: options.selectedBaseId || null,
+      distanceM,
+    });
     base[p.id] = label;
     counts[label] = (counts[label] || 0) + 1;
   });
@@ -3197,7 +3352,9 @@ if (typeof module !== "undefined" && module.exports) {
     dayStartUnix, operatingDayStartUnix, isBeforeOperatingDay,
     fmtTime, fmtDayTime, FEATURED_DESTINATIONS,
     normalizeSearchText, searchStops, prepareStopSearch, poleSymbol, sortedPoles,
-    poleSymbolsById, poleFullLabel, poleTabLabels,
+    isDistinctNameGroup, expandStopCandidates, orderPolesBySelectedBase,
+    haversineM, memberDistanceM, formatDistanceM, memberDisplayName,
+    visiblePoles, poleSymbolsById, poleFullLabel, poleTabLabels,
     summaryLimitForPoleCount, pickStopSummary,
     directionDests, directionLabel, toggleFavoriteList, pushRecentList,
     splitParenName, googleMapsUrl, buildArrivals, buildShardDepartures,
@@ -3500,24 +3657,23 @@ if (typeof document !== "undefined") {
     }).finally(() => {
       const curState = shardStates.get(id);
       if (curState && curState.token && curState.token !== token) return;
-      // 統合前の基礎IDで開いた場合は代表IDへ寄せる
-      // （シャードは統合前のIDでも同じ内容を返す）
+      // 統合停留所は統合前の基礎IDでも同じシャードを返す。開いた
+      // 基礎IDは「選んだバス停」として保持し、代表IDへ寄せない
+      // （2026-12-28 ユーザー指示。選んだバス停の乗り場をまとめ・
+      // タブの先頭に出し、違う名称のバス停には名前と距離を出す）。
+      // 同じ統合グループの他IDで開き直した時に再取得しないよう、
+      // 代表ID・統合元IDにも同じシャードをキャッシュする。
       const st = shardStates.get(id);
-      const repId = st && st.data && st.data.stop && st.data.stop.id;
-      if (repId && repId !== id && otherStopId === id) {
-        if (!shardStates.has(repId)) shardStates.set(repId, st);
-        otherStopId = repId;
-        localStorage.setItem("board-other-stop", repId);
-        updateStopUrl(repId);
-        recentStops = pushRecentList(
-          recentStops.map((x) => (x === id ? repId : x)), repId, 5);
-        saveIdList("board-recent-stops", recentStops);
-        favoriteStops = [...new Set(
-          favoriteStops.map((x) => (x === id ? repId : x)))];
-        saveIdList("board-favorite-stops", favoriteStops);
+      const stop = st && st.data && st.data.stop;
+      if (stop && st.status === "ok") {
+        for (const memberId of [stop.id, ...(stop.memberIds || [])]) {
+          if (memberId && !shardStates.has(memberId)) {
+            shardStates.set(memberId, st);
+          }
+        }
       }
       if (viewMode === "other" && otherScreen === "page" &&
-          (otherStopId === id || otherStopId === repId)) {
+          otherStopId === id) {
         renderTabs();
         render();
       }
@@ -4702,15 +4858,51 @@ if (typeof document !== "undefined") {
     }
   }
   let suppressTabClickUntil = 0;
+  // 表示中の停留所の統合グループ情報（シャード優先、無ければ索引）。
+  // シャード・索引とも members / distinctNames を持つ。
+  function otherGroupStop() {
+    const shard = otherStopId ? shardStates.get(otherStopId) : null;
+    const shardStop = shard && shard.data && shard.data.stop
+      ? shard.data.stop : null;
+    const indexStop = otherStopId ? indexStopById(otherStopId) : null;
+    if (!shardStop) return indexStop;
+    // 版のずれた旧シャードに統合元情報が無ければ索引分で補う
+    if (!shardStop.members && indexStop && indexStop.members) {
+      return { ...shardStop, members: indexStop.members,
+        distinctNames: indexStop.distinctNames };
+    }
+    return shardStop;
+  }
+  function otherDistinctNames() {
+    const group = otherGroupStop();
+    return !!(group && isDistinctNameGroup(group));
+  }
+  // 選んだバス停（統合元の基礎ID）。検索候補・URL（?stop=）・
+  // お気に入り・最近見た停留所で開いた基礎IDをそのまま使う。
+  // 代表IDで開いた場合（旧お気に入り等）は代表の統合元バス停を
+  // 選んだものとして先頭に出す（従来の並びと同じ）。
+  function otherSelectedBaseId(poles) {
+    const bases = [...new Set((poles || [])
+      .map((p) => p && p.base).filter(Boolean))];
+    if (!bases.length) return null;
+    if (otherStopId && bases.includes(otherStopId)) return otherStopId;
+    const group = otherGroupStop();
+    if (group && bases.includes(group.id)) return group.id;
+    return bases[0];
+  }
   function otherPoles() {
     const shard = otherStopId ? shardStates.get(otherStopId) : null;
+    let poles = [];
     if (shard && shard.data && shard.data.stop &&
         Array.isArray(shard.data.stop.poles) &&
         shard.data.stop.poles.length) {
-      return sortedPoles(shard.data.stop.poles);
+      poles = shard.data.stop.poles;
+    } else {
+      const stop = otherStopId ? indexStopById(otherStopId) : null;
+      poles = stop && Array.isArray(stop.poles) ? stop.poles : [];
     }
-    const stop = otherStopId ? indexStopById(otherStopId) : null;
-    return stop && Array.isArray(stop.poles) ? sortedPoles(stop.poles) : [];
+    // 選んだバス停の乗り場を先頭にする（タブの並び）
+    return orderPolesBySelectedBase(poles, otherSelectedBaseId(poles));
   }
   // 降車専用ポール（当日便が全て降車専用・終点到着）のID集合。
   // 前処理の arrivalOnly フラグに加え、シャード取得後は当日便
@@ -4732,8 +4924,9 @@ if (typeof document !== "undefined") {
     return ids;
   }
   function otherVisiblePoles() {
-    return visiblePoles(otherPoles(), showArrivals,
-      otherArrivalOnlyIds());
+    const poles = otherPoles();
+    return visiblePoles(poles, showArrivals,
+      otherArrivalOnlyIds(), otherSelectedBaseId(poles));
   }
   // 同じタブラベルのポールが複数ある場合だけ、シャードの当日便の
   // 行先から方向ラベルを作って区別する（スペース版と同じ区別）。
@@ -4754,11 +4947,15 @@ if (typeof document !== "undefined") {
     return out;
   }
   function otherTabLabels(poles) {
-    const baseLabels = poleTabLabels(poles, null);
+    const opts = {
+      distinctNames: otherDistinctNames(),
+      selectedBaseId: otherSelectedBaseId(poles),
+    };
+    const baseLabels = poleTabLabels(poles, null, opts);
     const duplicated = Object.values(baseLabels)
       .some((label, i, arr) => arr.indexOf(label) !== i);
     return duplicated
-      ? poleTabLabels(poles, otherPoleDirections(poles))
+      ? poleTabLabels(poles, otherPoleDirections(poles), opts)
       : baseLabels;
   }
   // シャード取得後にポールが判明したらタブを作り直す
@@ -4767,9 +4964,10 @@ if (typeof document !== "undefined") {
   function syncOtherTabs(poles) {
     if (viewMode !== "other" || otherScreen !== "page") return;
     const labels = otherTabLabels(poles);
-    // 着便OFFでは降車専用の乗り場のタブ自体を出さない
+    // 着便OFFでは降車専用の乗り場のタブ自体を出さない。
+    // 並びは選んだバス停を先頭にする
     const visible = visiblePoles(poles, showArrivals,
-      otherArrivalOnlyIds());
+      otherArrivalOnlyIds(), otherSelectedBaseId(poles));
     const expected = [["summary", "まとめ"], ["all", "すべて"],
       ...visible.map((pole) => ["pole:" + pole.id, labels[pole.id]])];
     const current = [...$("tabs").querySelectorAll("[data-other-tab]")]
@@ -6500,31 +6698,33 @@ if (typeof document !== "undefined") {
     return idx.stops.find((s) => s.id === id) ||
       idx.stops.find((s) => (s.memberIds || []).includes(id)) || null;
   }
-  // 統合前の基礎ID（旧URL・お気に入り・最近見た停留所）を
-  // 統合後の代表IDへ寄せる
-  function canonicalStopId(id) {
-    const stop = indexStopById(id);
-    return stop ? stop.id : id;
+  // 基礎IDから検索候補表示用オブジェクトを引く。異なるバス停名の
+  // 統合は統合元バス停の候補（名前・当日便数・事業者は統合元分）、
+  // それ以外は停留所そのものの候補。お気に入り・最近見た停留所の
+  // 表示に使う。括弧書き同名統合の統合元IDは、候補表示は統合名の
+  // まま開くIDだけ統合元を保持する（選んだバス停を先頭に出すため）。
+  function candidateForId(id) {
+    const group = indexStopById(id);
+    if (!group) return { id, name: id };
+    const candidates = group._candidates || expandStopCandidates(group);
+    const found = candidates.find((c) => c.id === id);
+    if (found) return found;
+    return { ...candidates[0], id, memberId: id };
   }
+  // 統合前の基礎ID（検索で選んだ統合元・旧URL・お気に入り・最近
+  // 見た停留所）は代表IDへ寄せず、そのまま保持する
+  // （2026-12-28 ユーザー指示。選んだバス停を先頭に出すため）。
+  // ここでは重複だけを取り除く。
   function migrateStopIds() {
-    const mapList = (list) => [...new Set(list.map(canonicalStopId))];
-    const fav = mapList(favoriteStops);
+    const fav = [...new Set(favoriteStops)].slice(0, 10);
     if (JSON.stringify(fav) !== JSON.stringify(favoriteStops)) {
-      favoriteStops = fav.slice(0, 10);
+      favoriteStops = fav;
       saveIdList("board-favorite-stops", favoriteStops);
     }
-    const rec = mapList(recentStops);
+    const rec = [...new Set(recentStops)].slice(0, 5);
     if (JSON.stringify(rec) !== JSON.stringify(recentStops)) {
-      recentStops = rec.slice(0, 5);
+      recentStops = rec;
       saveIdList("board-recent-stops", recentStops);
-    }
-    if (otherStopId) {
-      const canon = canonicalStopId(otherStopId);
-      if (canon !== otherStopId) {
-        otherStopId = canon;
-        localStorage.setItem("board-other-stop", canon);
-        if (otherScreen === "page") updateStopUrl(canon);
-      }
     }
   }
   function starButtonHtml(id) {
@@ -6568,7 +6768,7 @@ if (typeof document !== "undefined") {
       }
       return html;
     }
-    const rowFor = (id) => stopCandidateHtml(indexStopById(id) || { id, name: id });
+    const rowFor = (id) => stopCandidateHtml(candidateForId(id));
     html += `<div class="stop-section-head">お気に入り（${favoriteStops.length}/10）</div>`;
     html += favoriteStops.length
       ? favoriteStops.map(rowFor).join("")
@@ -6733,8 +6933,17 @@ if (typeof document !== "undefined") {
     const shard = shardState ? shardState.data : null;
     const tripsAll = tripsAllState.data;
     const indexStop = otherStopId ? indexStopById(otherStopId) : null;
-    const stopName = (shard && shard.stop && shard.stop.name) ||
-      (indexStop && indexStop.name) || otherStopId || "";
+    const groupStop = otherGroupStop() || indexStop;
+    // 異なるバス停名の統合は、選んだバス停名を見出しにする
+    // （例: 原水駅前を選ぶと見出しは「原水駅前」。代表IDで開いた
+    // 場合は代表の統合元バス停名）。括弧書き同名統合は従来どおり
+    // 統合名（例: 楠団地）。
+    const selectedMember = groupStop && isDistinctNameGroup(groupStop)
+      ? (groupStop.members || []).find((m) => m.id === otherStopId) ||
+        (groupStop.members || []).find((m) => m.id === groupStop.id)
+      : null;
+    const stopName = (selectedMember && selectedMember.name) ||
+      (groupStop && groupStop.name) || otherStopId || "";
     const nameParts = splitParenName(stopName);
     const headHtml = `<div class="stop-page-head">` +
       `<button class="chip" type="button" data-other-back="1">← 停留所検索</button>` +
@@ -6769,10 +6978,13 @@ if (typeof document !== "undefined") {
       lastMinute = Math.floor(nowUnix / 60);
       return;
     }
-    // 便詳細・運賃用に trips-all へシャードの運賃表を合成する
-    let poles = sortedPoles((shard.stop && shard.stop.poles) ||
-      (indexStop && indexStop.poles) || []);
-    if (!poles.length) {
+    // 便詳細・運賃用に trips-all へシャードの運賃表を合成する。
+    // 並びは選んだバス停の乗り場を先頭にする（まとめセクション・
+    // のりばごとのタブ共通。2文字記号は従来の表示順で決まるため
+    // 並び替えでは変わらない）
+    let rawPoles = (shard.stop && shard.stop.poles) ||
+      (indexStop && indexStop.poles) || [];
+    if (!rawPoles.length) {
       // ポール一覧が無いシャードでも発車一覧の停車ポールから組み立てる
       const seen = new Map();
       for (const e of shard.departures || []) {
@@ -6780,8 +6992,11 @@ if (typeof document !== "undefined") {
           seen.set(e.stopId, { id: e.stopId, suffix: platformOf(e.stopId) });
         }
       }
-      poles = sortedPoles([...seen.values()]);
+      rawPoles = [...seen.values()];
     }
+    const selectedBaseId = otherSelectedBaseId(rawPoles);
+    const distinctNames = !!(groupStop && isDistinctNameGroup(groupStop));
+    const poles = orderPolesBySelectedBase(rawPoles, selectedBaseId);
     const poleSymbols = poleSymbolsById(poles);
     syncOtherTabs(poles);
     detailData = {
@@ -6823,7 +7038,7 @@ if (typeof document !== "undefined") {
       ...arrivalOnlyPoleIds(departures, arrivalInputs),
     ]);
     const visiblePoleList = visiblePoles(
-      poles, showArrivals, arrivalOnlyIds);
+      poles, showArrivals, arrivalOnlyIds, selectedBaseId);
     if (otherTab.startsWith("pole:") &&
         !visiblePoleList.some((p) => "pole:" + p.id === otherTab)) {
       otherTab = "summary";
@@ -6868,6 +7083,14 @@ if (typeof document !== "undefined") {
             : directionLabel(group) || pole.direction || "";
           const mapUrl = googleMapsUrl(pole.lat, pole.lon);
           const platformLabel = polePlatformLabel(pole);
+          // 異なるバス停名の統合は、違う名称のバス停が分かるよう
+          // 統合元のバス停名を出し、選んだバス停以外には選んだ
+          // バス停からの距離（ポール同士の最短直線距離）も出す
+          const memberName = distinctNames ? memberDisplayName(pole) : "";
+          const memberDistance = distinctNames && selectedBaseId &&
+              pole.base && pole.base !== selectedBaseId
+            ? formatDistanceM(
+                memberDistanceM(poles, selectedBaseId, pole.base)) : "";
           const rowsHtml = picked.length
             ? picked.map((d) => compactRowHtml(d, nowUnix, dayStart)).join("")
             : `<div class="group-end">${group.length ? "本日分は終了しました" : "本日の運行はありません"}</div>`;
@@ -6878,6 +7101,10 @@ if (typeof document !== "undefined") {
               ? `<span class="pole-sym">${escapeHtml(poleSymbols[pole.id] || "")}</span>` : "") +
             (platformLabel
               ? `<span class="pole-platform">${escapeHtml(platformLabel)}</span>` : "") +
+            (memberName
+              ? `<span class="pole-name">${escapeHtml(memberName)}${pole.dir ? `（${escapeHtml(pole.dir)}）` : ""}</span>` : "") +
+            (memberDistance
+              ? `<span class="pole-distance">${escapeHtml(memberDistance)}</span>` : "") +
             (label ? `<span class="pole-dir">${escapeHtml(label)}</span>` : "") +
             (mapUrl
               ? `<a class="pole-map" href="${escapeHtml(mapUrl)}" target="_blank" rel="noopener">地図</a>` : "") +
@@ -6906,7 +7133,9 @@ if (typeof document !== "undefined") {
         const mapUrl = googleMapsUrl(pole.lat, pole.lon);
         const { html, anchorDep } = allRowsHtml(
           group, groupArr, nowUnix, dayStart, {});
-        const tabLabels = poleTabLabels(poles, { [pole.id]: label });
+        const tabLabels = poleTabLabels(poles, { [pole.id]: label }, {
+          distinctNames, selectedBaseId,
+        });
         const allDone = group.length > 0 &&
           group.every((d) => d.departed || d.cancelled || d.skipped) &&
           group.some((d) => d.departed && !d.cancelled && !d.skipped);
