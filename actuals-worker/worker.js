@@ -5061,6 +5061,10 @@ function rankingDetailArchiveRecord(header, core) {
     // 名前辞書 index 列。区間フィルターの経路表記の最重要の
     // 重み付け用。無い旧レコードは保持中メタの一致便から補う）
     vp: Array.isArray(header.vp) && header.vp.length ? header.vp : null,
+    // 経由地表示の道路名・地区名（前処理メタ vw 由来。
+    // [[言葉, 種別, [必須停留所名...]?], ...]。無い旧レコードは
+    // 保持中メタの一致便から補う）
+    vw: Array.isArray(header.vw) && header.vw.length ? header.vw : null,
     veh: core.vehicleLabel || null,
     maxSeq: core.maxSeq ?? null, maxDelayMin: core.maxDelayMin ?? null,
     incMin: core.incMin ?? null, incCount: core.incCount ?? 0,
@@ -5459,43 +5463,71 @@ function rankingSectionStopImportance(tripStopNameLists, wantedNames) {
   return counts;
 }
 // 路線名の経由地表示に載っている停留所（前処理メタ vp。省略表記も
-// 解決済み。2026-12-20 ユーザー要望で経路表記の最重要の重み付け）。
-// vp が無い過去日（詳細アーカイブ導入前）は、保持中メタ（当日分）
-// の便から「事業者・系統表示名・停留所名列」が一致する便の vp で
-// 補う。同じキーで vp が食い違う場合は誤判定を避けて補わない。
+// 解決済み。2026-12-20 ユーザー要望で経路表記の最重要の重み付け）と
+// 道路名・地区名の言葉（前処理メタ vw。2026-12-30 整理で言葉その
+// ものを経路表記候補にする。K5-1東バイパス例外含む）。
+// vp/vw が無い過去日（詳細アーカイブ導入前・vw導入前）は、保持中
+// メタ（当日分）の便から「事業者・系統表示名・停留所名列」が一致
+// する便の vp/vw で補う。同じキーで食い違う場合は誤判定を避けて
+// 補わない。戻り値は {stops, words}（words は
+// [{label, kind, req}]）。
+function rankingSectionViaWordsOf(vw) {
+  const out = [];
+  const seen = new Set();
+  for (const x of Array.isArray(vw) ? vw : []) {
+    const label = Array.isArray(x) ? x[0]
+      : x && typeof x === "object" ? x.label : null;
+    const kind = Array.isArray(x) ? x[1]
+      : x && typeof x === "object" ? x.kind : null;
+    const req = Array.isArray(x) ? x[2]
+      : x && typeof x === "object" ? x.req : null;
+    if (!label || (kind !== "road" && kind !== "area")) continue;
+    const reqList = Array.isArray(req) ? req.filter(Boolean) : [];
+    const key = [label, kind, reqList.join("\u001f")].join("\u001f");
+    if (seen.has(key)) continue;
+    seen.add(key);
+    out.push({ label, kind, req: reqList });
+  }
+  return out;
+}
 function rankingSectionViaPointFallbackMap(meta) {
   const map = new Map();
   if (!meta || !Array.isArray(meta.names) || !meta.trips) return map;
   for (const [id, mt] of Object.entries(meta.trips)) {
-    if (!mt || !Array.isArray(mt.vp) || !mt.vp.length) continue;
+    if (!mt) continue;
+    const stops = [...new Set((Array.isArray(mt.vp) ? mt.vp : [])
+      .map((idx) => meta.names[idx]).filter(Boolean))].sort();
+    const words = rankingSectionViaWordsOf(mt.vw);
+    if (!stops.length && !words.length) continue;
     const op = id.includes(":") ? id.split(":")[0] : "";
     const seq = (mt.s || []).map((st) => meta.names[st[1]] || "");
     const key = [op, mt.r || "", seq.join("\u001f")].join("\u001f");
-    const stops = [...new Set(mt.vp.map((idx) => meta.names[idx])
-      .filter(Boolean))].sort();
+    const value = { stops, words };
     const prev = map.get(key);
     if (prev === undefined) {
-      map.set(key, stops);
+      map.set(key, value);
     } else if (prev !== null &&
-        JSON.stringify(prev) !== JSON.stringify(stops)) {
+        JSON.stringify(prev) !== JSON.stringify(value)) {
       map.set(key, null); // 食い違う場合は補わない
     }
   }
   return map;
 }
 function rankingSectionViaPointFallback(map, op, routeLabel, stopNames) {
-  if (!map || !map.size) return [];
+  if (!map || !map.size) return { stops: [], words: [] };
   const key = [op || "", routeLabel || "",
     (stopNames || []).join("\u001f")].join("\u001f");
-  return map.get(key) || [];
+  return map.get(key) || { stops: [], words: [] };
 }
 // 便ごとの区間実績（metric.viaNames 付き）に経路IDを付け、経路一覧を
 // 集計する。items は [{id, metric, op, routeLabel, badge,
-// viaPointStops}]。trips は便ID→指標（viaNames を落とし routeId を
-// 付けたもの）、routes は便数降順の経路一覧（種別バッジの代表
-// badges と、路線名の経由地表示に載っている停留所の便数
-// viaPoints 付き。経路内に種別の違う便が混在する場合はバッジが
-// 複数入る）。区間実績が無い便も経路には数える。
+// viaPointStops, viaWords}]。trips は便ID→指標（viaNames を落とし
+// routeId を付けたもの）、routes は便数降順の経路一覧（種別バッジの
+// 代表 badges と、路線名の経由地表示に載っている停留所の便数
+// viaPoints、道路名・地区名の言葉の便数 viaWords 付き。経路内に
+// 種別の違う便が混在する場合はバッジが複数入る）。区間実績が無い
+// 便も経路には数える。既存の読み出し範囲内での集計のみで、
+// rows_read への追加影響は無い。
 function rankingSectionRoutes(items) {
   const trips = {};
   const byKey = new Map(); // 経由並びJSON -> 集計
@@ -5527,6 +5559,7 @@ function rankingSectionRoutes(items) {
         routeLabelCounts: new Map(),
         badgeCounts: new Map(),
         viaPointCounts: new Map(),
+        viaWordCounts: new Map(),
       };
       byKey.set(key, agg);
     }
@@ -5558,6 +5591,15 @@ function rankingSectionRoutes(items) {
             (agg.viaPointCounts.get(stop) || 0) + 1);
         }
       }
+    }
+    // 経由地表示の道路名・地区名（言葉そのものが表記候補。
+    // 必須停留所 req の有無で区別して数える）
+    for (const word of rankingSectionViaWordsOf(item.viaWords)) {
+      const key = [word.label, word.kind,
+        word.req.join("\u001f")].join("\u001f");
+      const prev = agg.viaWordCounts.get(key);
+      if (prev) prev.count += 1;
+      else agg.viaWordCounts.set(key, { ...word, count: 1 });
     }
     const { viaNames, ...rest } = metric;
     trips[item.id] = { ...rest, routeId: agg.id };
@@ -5595,6 +5637,12 @@ function rankingSectionRoutes(items) {
         .sort((a, b) => b[1] - a[1] ||
           String(a[0]).localeCompare(String(b[0]), "ja"))
         .map(([label, count]) => ({ label, count })),
+      // 経由地表示の道路名・地区名と、その言葉が載っている便数
+      // （言葉そのものを経路表記候補にする用。req は区間内で
+      // 必須の停留所名）
+      // 同数は経由地表示の並び順（手前の区間の言葉が先）を保つ
+      viaWords: [...agg.viaWordCounts.values()]
+        .sort((a, b) => b.count - a.count),
     }));
   return { trips, routes };
 }
@@ -6351,7 +6399,8 @@ export class ActualsStore {
         e, true, dayStart,
         { id, label: e.veh || null, posCtx, segmentTravelMin });
       const record = rankingDetailArchiveRecord(
-        { ...e, bd: mt.bd ?? e.bd ?? null, vp: mt.vp ?? null }, core);
+        { ...e, bd: mt.bd ?? e.bd ?? null, vp: mt.vp ?? null,
+          vw: mt.vw ?? null }, core);
       if (record) rows.push([this.detailKey(dateStr, id), record]);
     }
     const write = () => {
@@ -6829,7 +6878,8 @@ export class ActualsStore {
                 badge: rankingSectionServiceBadge(routeLabel, mt.rr,
                   core.stops.map((st) => st.name), mt.bd),
                 viaPointStops: (Array.isArray(mt.vp) ? mt.vp : [])
-                  .map((idx) => meta.names[idx]).filter(Boolean) });
+                  .map((idx) => meta.names[idx]).filter(Boolean),
+                viaWords: rankingSectionViaWordsOf(mt.vw) });
             }
           }
         }
@@ -6903,14 +6953,18 @@ export class ActualsStore {
         }
         if (metric) {
           const stopNames = detail.stops.map((st) => st.name);
+          const fallback = rankingSectionViaPointFallback(vpFallback,
+            detail.op || "", record.r || detail.route, stopNames);
           items.push({ id, metric, op: detail.op || "",
             routeLabel: detail.route || null,
             badge: rankingSectionServiceBadge(detail.route,
               detail.routeRaw, stopNames, record.bd),
             viaPointStops: Array.isArray(record.vp) && record.vp.length
               ? record.vp.map((idx) => names[idx]).filter(Boolean)
-              : rankingSectionViaPointFallback(vpFallback,
-                  detail.op || "", record.r || detail.route, stopNames) });
+              : fallback.stops,
+            viaWords: Array.isArray(record.vw) && record.vw.length
+              ? rankingSectionViaWordsOf(record.vw)
+              : fallback.words });
         }
       }
     }

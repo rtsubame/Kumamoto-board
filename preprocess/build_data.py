@@ -118,6 +118,12 @@
             「二里木」=楠団地（二里木経由）の括弧内等）も解決済み。
             区間フィルターの経路表記で最重要の重み付けにする用。
             無ければ省略）,
+      "vw": [[言葉, "road"|"area", [必須停留所名...]?], ...]
+            （経由地表示のうち道路名・地区名で、言葉そのものを
+            区間フィルターの経路表記候補にする用。言葉リストは
+            VIA_WORD_KINDS に埋め込み。必須停留所名がある場合は
+            区間の経由停留所にそのいずれかを含む時だけ候補になる。
+            無ければ省略）,
       "cat": 便の区分（遅延ランキングの区分フィルター用）。
             "intercity"（都市間バス）/ "airport"（空港リムジンバス）/
             "city"（熊本市内を通る一般路線バス）/
@@ -948,6 +954,71 @@ def is_anchor_point(point, anchor):
 
 NON_PLACE_POINTS = {"高速道路", "SNS", "各停", "急行", "快速", "直行", "ノンストップ", "深夜"}
 
+# 経由地表示の表記ゆれ正規化（2026-12-30 整理）。「北バイパス入」は
+# K5-2復路の路線名が途中で切れたもの、「託麻原本通り」は同じ道路の
+# 別表記。発車表示の経由表示（compute_via）でも正規化後の言葉を出す。
+VIA_POINT_ALIASES = {
+    "北バイパス入": "北バイパス",
+    "託麻原本通り": "託麻原本通",
+}
+
+# 経由地表示のうち、停留所名ではなく道路名・地区名として言葉そのもの
+# を区間フィルターの経路表記候補にする言葉（2026-12-30 ユーザー整理。
+# 4事業者GTFS全件調査で同名停留所が無い純粋な道路名は下記11語＋
+# 東バイパス、地区名はセイラタウン。接尾辞「橋」「入口」「線」「筋」は
+# ほぼ停留所名なので判定に使わず、言葉リストで持つ）。
+# セイラタウンはセイラタウン北・南を通る地区名で、重富（セイラタウン）
+# 等の括弧内短縮とは意味が違う。
+VIA_WORD_KINDS = {
+    "川尻市道": "road",
+    "託麻原本通": "road",
+    "来民バイパス": "road",
+    "川尻バイパス": "road",
+    "上津浦旧道": "road",
+    "大浦旧道": "road",
+    "泗水バイパス": "road",
+    "上津浦新道": "road",
+    "大浦新道": "road",
+    "菊陽バイパス": "road",
+    "北バイパス": "road",
+    "東バイパス": "road",
+    "セイラタウン": "area",
+}
+
+# 言葉候補が区間内で有効になるために経由停留所へ含む必要がある
+# 停留所（いずれか1つ）。菊陽バイパスはE3-1系統単独区間
+# （東ヶ丘団地・石坂・廣街道。菊陽町コミュニティバス＝キャロッピー号
+# と共用する区間で、それ以外の一般路線は通らない）を通る時だけ
+# 「菊陽バイパス経由」と表示する（2026-12-30 ユーザー指示。他経路の
+# 菊陽バイパス入口停留所の有無で一律に軸から外さない）。
+# 東バイパスはK5-1例外（下記）で、バイパス区間の停留所を通る区間
+# だけ有効にする。
+VIA_WORD_REQUIRED_STOPS = {
+    "菊陽バイパス": ["東ヶ丘団地", "石坂", "廣街道"],
+}
+K51_HIGASHI_BYPASS_STOPS = [
+    "帯山中学前（バイパス）", "神園（バイパス）", "石原（バイパス）"]
+
+
+def is_k51_higashi_bypass(route_long, stop_names_seq):
+    """K5-1系統の東バイパス例外判定（2026-12-30 ユーザー決定）。
+
+    GTFS route_long_name は「K5-1：光の森産交→松の本～県庁前→
+    桜町バスターミナル」で東バイパスを含まないが、実際のバスの
+    行先表示には東バイパス経由と表示されるため、例外的に
+    東バイパス経由と表示する。現行GTFSでは両方向とも
+    光の森産交↔桜町バスターミナルの単一停車パターン（各16便）で、
+    全便に適用する。将来の系統変更で別パターンが混ざっても誤って
+    付けないよう、停車パターン（光の森産交・松の本（熊本）・
+    熊本県庁前・桜町バスターミナルとバイパス区間停留所を含む）
+    でも条件付ける。"""
+    if not (route_long or "").startswith("K5-1："):
+        return False
+    names = set(stop_names_seq or [])
+    return ({"光の森産交", "松の本（熊本）", "熊本県庁前",
+             "桜町バスターミナル"} <= names
+            and bool(names & set(K51_HIGASHI_BYPASS_STOPS)))
+
 
 _route_points_cache = {}
 
@@ -960,22 +1031,52 @@ def route_points(route_long):
     summary = route_long[idx + 1:] if 0 < idx <= 14 else route_long
     points = []
     for seg in summary.split("→"):
-        for p in re.split(r"[～・]", seg):
-            t = p.strip()
+        # 半角チルダ区切り（G2-1「熊本整形~託麻原本通」）も分割する
+        for p in re.split(r"[～~・]", seg):
+            t = VIA_POINT_ALIASES.get(p.strip(), p.strip())
             if t and t not in NON_PLACE_POINTS:
                 points.append(t)
     _route_points_cache[route_long] = tuple(points)
     return points
 
 
-def compute_via(route_long, headsign, stop_names_seq, boarding_idx, anchor):
-    """乗車停留所〜行先間に絞った経由地（スペース版 computeViaPoints 移植）。
-    stop_names_seq: 便の全停留所名（停車順）。boarding_idx: 乗車停留所の位置。"""
+def ranking_via_words(route_long, stop_names_seq):
+    """便メタ vw 用。経由地表示の道路名・地区名を
+    [[言葉, 種別, [必須停留所名...]?], ...] で返す（重複なし）。
+    K5-1東バイパス例外はGTFS経由地表示に無いためここで足す。"""
+    out = []
+    seen = set()
+    for p in route_points(route_long or ""):
+        kind = VIA_WORD_KINDS.get(p)
+        if not kind or p in seen:
+            continue
+        seen.add(p)
+        req = VIA_WORD_REQUIRED_STOPS.get(p)
+        out.append([p, kind, list(req)] if req else [p, kind])
+    if "東バイパス" not in seen and is_k51_higashi_bypass(
+            route_long, stop_names_seq):
+        out.append(["東バイパス", "road", list(K51_HIGASHI_BYPASS_STOPS)])
+    return out
+
+
+def compute_via_pairs(route_long, headsign, stop_names_seq, boarding_idx,
+                      anchor):
+    """乗車停留所〜行先間に絞った経由地と、乗車停留所からその
+    経由地の停留所までの停留所数（方面表示の分岐距離判定用。
+    対応付けできない経由地は None）の組を返す。"""
     if not stop_names_seq:
         return []
     names = stop_names_seq
     last_idx = len(names) - 1
     points = route_points(route_long)
+    # K5-1東バイパス例外（is_k51_higashi_bypass 参照）: その他
+    # 停留所発車表示の経由表示でも「松の本」ではなく実際の行先表示
+    # どおり「東バイパス」と出す。対応付けはバイパス区間の停留所
+    # （帯山中学前（バイパス）・神園（バイパス）・石原（バイパス））
+    # の位置で行い、乗車停留所より後ろに区間が残る場合だけ出す。
+    k51 = is_k51_higashi_bypass(route_long, names)
+    if k51:
+        points = ["東バイパス" if p == "松の本" else p for p in points]
     matched = []
     cls = []
     for p in points:
@@ -983,7 +1084,12 @@ def compute_via(route_long, headsign, stop_names_seq, boarding_idx, anchor):
             matched.append(None)
             cls.append("station")
             continue
-        m = [i for i, n in enumerate(names) if n and place_matches(p, n)]
+        if k51 and p == "東バイパス":
+            m = [i for i, n in enumerate(names)
+                 if n in K51_HIGASHI_BYPASS_STOPS]
+        else:
+            m = [i for i, n in enumerate(names)
+                 if n and place_matches(p, n)]
         matched.append(m if m else None)
         if not m:
             cls.append(None)
@@ -1042,8 +1148,17 @@ def compute_via(route_long, headsign, stop_names_seq, boarding_idx, anchor):
         p = points[i]
         if p not in seen:
             seen.add(p)
-            out.append(p)
+            m = matched[i] or []
+            after = [x - boarding_idx for x in m if x > boarding_idx]
+            out.append((p, min(after) if after else None))
     return out
+
+
+def compute_via(route_long, headsign, stop_names_seq, boarding_idx, anchor):
+    """乗車停留所〜行先間に絞った経由地（スペース版 computeViaPoints 移植）。
+    stop_names_seq: 便の全停留所名（停車順）。boarding_idx: 乗車停留所の位置。"""
+    return [p for p, _ in compute_via_pairs(
+        route_long, headsign, stop_names_seq, boarding_idx, anchor)]
 
 
 # 経由地・種別バッジは乗車ポールごとに解決するが、同じ停車パターンの
@@ -1057,10 +1172,20 @@ def compute_via_cached(route_long, headsign, names_seq_tuple, boarding_idx, anch
     key = (route_long, headsign, names_seq_tuple, boarding_idx, anchor)
     hit = _via_cache.get(key)
     if hit is None:
-        hit = tuple(compute_via(route_long, headsign,
-                                list(names_seq_tuple), boarding_idx, anchor))
+        hit = tuple(compute_via_pairs(
+            route_long, headsign, list(names_seq_tuple), boarding_idx,
+            anchor))
         _via_cache[key] = hit
-    return list(hit)
+    return [p for p, _ in hit]
+
+
+def compute_via_at_cached(route_long, headsign, names_seq_tuple,
+                          boarding_idx, anchor):
+    """compute_via_cached と同じ経由地列に対応する停留所数列。"""
+    compute_via_cached(route_long, headsign, names_seq_tuple,
+                       boarding_idx, anchor)
+    key = (route_long, headsign, names_seq_tuple, boarding_idx, anchor)
+    return [d for _, d in _via_cache[key]]
 
 
 def service_badge_cached(route_long, headsign, names_seq_tuple, boarding_idx,
@@ -1082,24 +1207,30 @@ def service_badge_cached(route_long, headsign, names_seq_tuple, boarding_idx,
 # 一致度を点数化する。地点の並びと停車順の対応付け（DP）で、
 # 同名・類似名が複数ある場合も前後の地点との位置関係で選ぶ。
 # 停車しない地点（経由地表示だけの地名）は対応付けない。
+# 優先度（2026-12-30 整理）: 本体完全一致 → 本体前方一致の省略形
+# （熊本整形→熊本整形外科病院前、セイラタウン→セイラタウン北・南）
+# → 部分一致＋「前」「駅前」（県庁→熊本県庁前）→ 括弧内完全一致
+# （二里木→楠団地（二里木経由））→ その他部分一致。括弧内は経路
+# 区別用の表記であり、地区名そのものが本体の停留所より優先しない。
 
 def _place_variants(s):
-    """地名表記の異形一覧 [(正規化文字列, 括弧内か)]。本体・括弧内
-    （末尾「経由」は落とす）・括弧を外した全体を返す。"""
+    """地名表記の異形一覧 [(正規化文字列, 種別)]。種別は本体
+    "body"・括弧内 "paren"（末尾「経由」は落とす）・括弧を外した
+    全体 "whole"。"""
     raw = re.sub(r"\s+", "", s or "")
     out = []
 
-    def add(t, paren):
+    def add(t, kind):
         t = unicodedata.normalize("NFKC", t or "")
         t = (t.replace("ッ", "ツ").replace("っ", "つ")
              .replace("ヶ", "ケ").replace("ヵ", "カ"))
-        if t and (t, paren) not in out:
-            out.append((t, paren))
+        if t and (t, kind) not in out:
+            out.append((t, kind))
 
-    add(re.sub(r"[（(][^）)]*[）)]", "", raw), False)
+    add(re.sub(r"[（(][^）)]*[）)]", "", raw), "body")
     for inner in re.findall(r"[（(]([^）)]*)[）)]", raw):
-        add(re.sub(r"経由$", "", inner), True)
-    add(re.sub(r"[（()）]", "", raw), False)
+        add(re.sub(r"経由$", "", inner), "paren")
+    add(re.sub(r"[（()）]", "", raw), "whole")
     return out
 
 
@@ -1113,29 +1244,46 @@ def via_point_match_score(point, stop_name):
     if cached is not None:
         return cached
     best = 0.0
-    for p, p_paren in _place_variants(point):
+    for p, p_kind in _place_variants(point):
         if len(p) < 2:
             continue
-        for s, s_paren in _place_variants(stop_name):
+        for s, s_kind in _place_variants(stop_name):
             if len(s) < 2:
                 continue
-            if p == s:
-                score = 100.0
-            elif (p + "前") in s or (p + "駅前") in s:
-                # 「県庁」=熊本県庁前 のような前後省略
-                score = 92.0
-            elif s.startswith(p):
-                score = 80.0 + 10.0 * len(p) / len(s)
-            elif p.startswith(s):
-                score = 75.0 + 10.0 * len(s) / len(p)
-            elif p in s:
-                score = 65.0 + 10.0 * len(p) / len(s)
-            elif s in p:
-                score = 60.0 + 10.0 * len(s) / len(p)
-            else:
-                continue
-            if p_paren or s_paren:
-                score -= 5.0  # 本体一致を括弧内一致より優先
+            if p_kind == "body" and s_kind == "body":
+                if p == s:
+                    score = 100.0
+                elif s.startswith(p):
+                    # 本体前方一致の省略形（熊本整形・セイラタウン等）
+                    score = 90.0 + 9.0 * len(p) / len(s)
+                elif (p + "前") in s or (p + "駅前") in s:
+                    # 「県庁」=熊本県庁前 のような前後省略
+                    score = 85.0
+                elif p in s:
+                    score = 70.0 + 9.0 * len(p) / len(s)
+                elif p.startswith(s):
+                    score = 65.0 + 9.0 * len(s) / len(p)
+                elif s in p:
+                    score = 60.0 + 9.0 * len(s) / len(p)
+                else:
+                    continue
+            elif s_kind == "paren" or p_kind == "paren":
+                # 括弧内一致は本体側に候補が無い場合の受け皿
+                if p == s:
+                    score = 80.0
+                elif s.startswith(p):
+                    score = 76.0 + 3.0 * len(p) / len(s)
+                elif p in s:
+                    score = 68.0 + 3.0 * len(p) / len(s)
+                else:
+                    continue
+            else:  # 全体（括弧を外した表記）
+                if p == s:
+                    score = 95.0
+                elif p in s:
+                    score = 66.0 + 8.0 * len(p) / len(s)
+                else:
+                    continue
             if score > best:
                 best = score
     _via_point_score_cache[key] = best
@@ -2436,14 +2584,20 @@ def main():
                 ranking_badge = "SNS" if b == "スーパーノンストップ" else b
             # 路線名の経由地表示に載っている停留所（省略表記も解決。
             # 区間フィルターの経路表記の最重要の重み付け用）
+            ranking_stop_names = [stops.get(r["stop_id"], "")
+                                  for r in entries]
             ranking_vp = [r_stops[j][1] for j in ranking_via_stop_indices(
-                route_long.get(trow["route_id"], ""),
-                [stops.get(r["stop_id"], "") for r in entries])]
+                route_long.get(trow["route_id"], ""), ranking_stop_names)]
+            # 経由地表示の道路名・地区名（言葉そのものを経路表記
+            # 候補にする用。K5-1東バイパス例外含む）
+            ranking_vw = ranking_via_words(
+                route_long.get(trow["route_id"], ""), ranking_stop_names)
             ranking_trips[f"{op}:{tid}"] = {
                 "r": ranking_label,
                 "rr": route_code.get(trow["route_id"], ""),
                 **({"bd": ranking_badge} if ranking_badge else {}),
                 **({"vp": ranking_vp} if ranking_vp else {}),
+                **({"vw": ranking_vw} if ranking_vw else {}),
                 "cat": ranking_category(
                     ranking_label, route_code.get(trow["route_id"], ""),
                     route_long.get(trow["route_id"], ""),
@@ -2559,6 +2713,7 @@ def main():
             headsign = trow.get("trip_headsign", "")
             names_seq = tuple(stops.get(r["stop_id"], "") for r in entries)
             via = {}
+            via_at = {}
             badge = {}
             for i, r in enumerate(entries):
                 sid = r["stop_id"]
@@ -2570,6 +2725,8 @@ def main():
                 v = compute_via_cached(long_name, headsign, names_seq, i, anchor)
                 if v:
                     via[sid] = v
+                    via_at[sid] = compute_via_at_cached(
+                        long_name, headsign, names_seq, i, anchor)
                 b = service_badge_cached(long_name, headsign, names_seq, i, op_name)
                 if b:
                     badge[sid] = b
@@ -2602,6 +2759,9 @@ def main():
                 # シャード発車レコードへ持たせる（trips-all 軽量化）
                 if via.get(sid):
                     departure["via"] = via[sid]
+                    # 方面表示の分岐距離判定用（経由地までの
+                    # 停留所数。対応付けできない経由地は null）
+                    departure["viaAt"] = via_at[sid]
                 if badge.get(sid):
                     departure["badge"] = badge[sid]
                 shard_departures.setdefault(base, []).append(departure)
