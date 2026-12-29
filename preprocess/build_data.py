@@ -265,6 +265,22 @@ EK_YAMABIKO_TRIPS = [
 # GTFS便が無い日（平日等）だけ参考行で補い、重複表示を避ける。
 REVIVAL_DATE = datetime.date(2026, 12, 25)
 
+# 産交バス深夜バス（2026年12月限定）の公式運行日。
+# 出典: https://www.sankobus.jp/busportal/wp-content/uploads/tt-midnightbus-kiyama.pdf
+# ほか各方面の深夜バス時刻表（運行日は全方面共通で下記8日間）。
+# GTFSでは深夜バス便が土曜ダイヤのserviceに含まれ、2026-12-29
+# （土曜ダイヤ割り当て日）にも運行日として入ってしまうため、
+# 2026年12月中で公式運行日でない日は産交の深夜バス便だけを
+# 抑制する（表示・ランキング・任意停留所とも）。
+# 電鉄バス・熊本バスの深夜バスは通年の金曜・土曜運行で、
+# 熊本バスは公式に2026-12-29を「深夜バス含む土曜ダイヤ」と
+# 案内しているため、他社の深夜バス便は抑制しない。
+# 2026年12月以外は公式運行日が未確認のため触らない。
+SANKO_LATE_NIGHT_DATES_202612 = {
+    datetime.date(2026, 12, d)
+    for d in (4, 5, 11, 12, 18, 19, 25, 26)
+}
+
 
 def parse_hms(s):
     """'HH:MM:SS' (HHは24以上もあり) を秒へ。空なら None。"""
@@ -2357,6 +2373,16 @@ def main():
             if not entries:
                 continue
             entries.sort(key=lambda r: int(r["stop_sequence"]))
+            # 産交深夜バス（2026年12月限定）は公式運行日8日間のみ。
+            # GTFSの土曜ダイヤ割り当て（2026-12-29等）で運行日に
+            # 入ってしまう分は、表示・ランキング・任意停留所とも
+            # 抑制する（SANKO_LATE_NIGHT_DATES_202612 参照）。
+            if (op == "sankobus"
+                    and target.year == 2026 and target.month == 12
+                    and target not in SANKO_LATE_NIGHT_DATES_202612
+                    and is_late_night_route(
+                        route_long.get(trow["route_id"], ""))):
+                continue
             # やまびこ号復便（熊本駅前10:39発→大分県庁正門前）は
             # 2026-12-25復便だがGTFSには土日祝サービスのみ先行存在する。
             # 復便日より前は表示・ランキングとも抑制し、復便日以降は
