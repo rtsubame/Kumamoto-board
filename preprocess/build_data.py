@@ -581,9 +581,8 @@ def dest_label_segments(op, raw_code, parent_route, stop_ids,
       は通常表示のまま。
     - 島崎保田窪線（jp_parent_route_id で判定。H1-1/W1-1・
       H2-1/W2-1・W1-1・W11H11・W21H21 等）: 荒尾橋を通る便は
-      始発から、荒尾橋を過ぎて戻ってくる三軒屋の手前まで
-      「荒尾橋方面」。三軒屋（荒尾橋の後の方）からは通常表示。
-      荒尾橋の後に三軒屋が無い便は荒尾橋までとする。
+      始発から1回目の三軒屋まで「荒尾橋方面」。
+      三賢堂前からは終点の行先（通常表示）。
     - 八王寺環状線 P0-0: 桜町バスターミナルから八王寺公園前
       までは「八王寺・出水中学方面」、出水中学前までは
       「画図道・桜町BT」、あとは「桜町バスターミナル」。
@@ -640,9 +639,17 @@ def dest_label_segments(op, raw_code, parent_route, stop_ids,
 
     if parent_route == "島崎保田窪線" and "100457" in bases:
         arao = bases.index("100457")  # 荒尾橋
-        boundary = next(
-            (i for i in range(arao + 1, n) if bases[i] == "100568"),
-            arao + 1)  # 三軒屋（荒尾橋の後の方）
+        first_sankenya = next(
+            (i for i in range(arao) if bases[i] == "100568"), None)
+        if first_sankenya is None:
+            boundary = arao + 1
+        else:
+            # 1回目の三軒屋まで「荒尾橋方面」、三賢堂前からは
+            # 終点の行先。三賢堂前が無い便は三軒屋の次から通常表示。
+            boundary = next(
+                (i for i in range(first_sankenya + 1, n)
+                 if bases[i] == "100567"),
+                first_sankenya + 1)  # 三賢堂前
         labels = ["荒尾橋方面" if i < boundary else default_label
                   for i in range(n)]
         return _compress_dest_segments(labels, default_label)
