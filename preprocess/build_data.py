@@ -553,15 +553,18 @@ def haversine_m(lat1, lon1, lat2, lon2):
     return 2 * r * math.asin(min(1.0, math.sqrt(a)))
 
 
-# 近接乗り場を併せて表示する道のり距離（ユーザー指示2026-12-30）。
+# 近接バス停を併せて表示する道のり距離（ユーザー指示2026-12-30）。
 # 固定統合グループという考えはやめ、同一名称でも路線単位の
 # 乗り場（ポール）の距離で考慮する。調べたバス停（中心）の
-# 乗り場から道のり500m以内にある他バス停の乗り場のうち、
-# 中心を通らない路線がある乗り場を併せて表示する非推移的な
+# 乗り場から道のり500m以内にある乗り場を持ち、その近接乗り場に
+# 中心を通らない路線がある他バス停を併せて表示する非推移的な
 # 方式（AB間300m・BC間400m・AC間650mなら、B中心ではAとC、
-# A中心ではBのみ、C中心ではBのみ）。道のりは
-# OpenStreetMap道路網で事前計算した walk_distances.json を
-# 参照する（© OpenStreetMap contributors、ODbL 1.0）。
+# A中心ではBのみ、C中心ではBのみ）。相手バス停が表示対象に
+# なったら、そのバス停の全ての乗り場を出す（500mを超える
+# 乗り場も含む。例: 春日五丁目中心で熊本駅前の全8乗り場）。
+# 道のりは OpenStreetMap道路網で事前計算した
+# walk_distances.json を参照する
+# （© OpenStreetMap contributors、ODbL 1.0）。
 NEARBY_WALK_DISTANCE_M = 500
 
 _walk_distances = None
@@ -609,7 +612,7 @@ def pole_walk_distance(pole_a, pole_b, pole_info, cache=None):
 def compute_nearby_poles(bases, pole_info, pole_route_codes=None,
                          in_pref_bases=None, exclusions=None,
                          walk_cache=None):
-    """中心バス停ごとに併せて表示する近接乗り場を計算する。
+    """中心バス停ごとに併せて表示する近接バス停の全乗り場を計算する。
 
     bases: 基礎ID -> [ポールID]、pole_info: ポールID ->
     {name,lat,lon,...}。pole_route_codes: ポールID ->
@@ -622,32 +625,47 @@ def compute_nearby_poles(bases, pole_info, pole_route_codes=None,
 
     固定統合グループは作らない（ユーザー指示2026-12-30）。
     同一名称（括弧書き違い・駅前／駅北口等）でも、中心の
-    乗り場から道のり500m以内にある乗り場だけを対象にし、
-    500mを超える乗り場は一緒に出ない。駅・施設・手動統合
-    だった組み合わせも同じ原則で、検索・URL・お気に入り・
-    最近見た停留所は基礎ID単位のまま（各バス停が検索候補に
-    なる）。桜町バスターミナル・熊本駅前も中心・相手の両方で
-    対象にする（ユーザー指示2026-12-30。専用タブとは別に、
-    その他停留所で調べた場合も近接乗り場として併記する）。
-    自作停留所（益城・人吉IC・八代IC・新八代駅東口）は
-    中心・相手とも対象外。
+    乗り場から道のり500m以内にある乗り場を持つバス停だけを
+    表示対象の候補にし、表示対象になった相手バス停は全ての
+    乗り場を出す（500mを超える乗り場も含む。ユーザー指示
+    2026-12-30。例: 春日五丁目中心では熊本駅前1〜4番のりばが
+    500m以内で対象になるため、5〜8番のりばも含めた全8乗り場が
+    出る。桜町バスターミナルも同じ一般ルールで全乗り場が出る）。
+    駅・施設・手動統合だった組み合わせも同じ原則で、検索・
+    URL・お気に入り・最近見た停留所は基礎ID単位のまま（各
+    バス停が検索候補になる）。桜町バスターミナル・熊本駅前も
+    中心・相手の両方で対象にする（ユーザー指示2026-12-30。
+    専用タブとは別に、その他停留所で調べた場合も近接バス停
+    として併記する）。自作停留所（益城・人吉IC・八代IC・
+    新八代駅東口）は中心・相手とも対象外。中心バス停自体の
+    全乗り場は呼び出し側で常に出すため、相手側も全乗り場で
+    揃える。
 
-    候補乗り場の条件は、中心バス停の全乗り場を通る系統集合に
-    含まれない系統（中心を通らない路線）が1つ以上あること
-    （ユーザー追加指示2026-12-30。大津町役場中心で大津中央は
-    大津町役場発便が通る共通系統があるが、別路線も通るため
-    表示対象にする）。候補の系統が全て中心を通る場合
-    （同じ系統の隣接乗り場だけ）は出さない。系統は
-    事業者＋系統コードで判定する。
+    候補バス停の条件は、中心から道のり500m以内にあるその
+    バス停の乗り場（近接乗り場）の系統集合に、中心バス停の
+    全乗り場を通る系統集合に含まれない系統（中心を通らない
+    路線）が1つ以上あること（ユーザー追加指示2026-12-30。
+    大津町役場中心で大津中央は大津町役場発便が通る共通系統が
+    あるが、別路線も通るため表示対象にする）。近接乗り場の
+    系統が全て中心を通る場合（同じ系統の隣接乗り場だけ）は
+    そのバス停を出さない。系統は事業者＋系統コードで判定する。
 
-    候補同士で、中心を通らない系統集合が部分集合関係
-    （完全一致含む。例: Eを通る系統は全てFも通る）にある
-    場合は、中心に道のりが近い方だけを表示する（ユーザー指示
-    2026-12-30）。同じバス停の乗り場同士（上り／下り等）は
-    この条件で落とさない。
+    部分集合条件は近接乗り場ごとの中心を通らない系統集合で
+    判定し、既に表示するバス停の近接乗り場と部分集合関係
+    （完全一致含む。例: Eを通る系統は全てFも通る）にない
+    近接乗り場が1つでもある候補バス停を表示する（ユーザー指示
+    2026-12-30）。バス停の全近接乗り場分を合算した系統集合で
+    判定すると、方向ごとの乗り場を合わせた集合が近いバス停の
+    集合の上位集合になるだけで候補バス停が落ちる場合がある
+    （例: 大津町役場中心の大津中央）ため、合算はしない。
 
-    戻り値: (中心基礎ID -> [(相手ポールID, 道のりm, 直線仮判定)],
-             統計dict)
+    戻り値: (中心基礎ID -> [(相手ポールID, 道のりm or None,
+                              直線仮判定)], 統計dict)。
+    相手ポールの道のりは中心の乗り場からの最短値で、500mを
+    超える乗り場も実値を入れる。経路なし（キャッシュ None）や
+    キャッシュに無い遠い乗り場は None（見出しの距離表示は
+    フロントがバス停内の最短 walkM を使うため、対象判定に
+    使った近接乗り場の最短値が表示される）。
     """
     pole_route_codes = pole_route_codes or {}
     in_pref_bases = in_pref_bases or set()
@@ -681,6 +699,17 @@ def compute_nearby_poles(bases, pole_info, pole_route_codes=None,
                    int(info["lon"] / cell_lon))
             grid.setdefault(key, []).append(pole)
 
+    def best_walk_distance(center, other):
+        """中心の全乗り場から相手乗り場への最短道のり。"""
+        best = None
+        best_fallback = False
+        for center_pole in bases[center]:
+            d, fallback = pole_walk_distance(
+                center_pole, other, pole_info, cache)
+            if d is not None and (best is None or d < best):
+                best, best_fallback = d, fallback
+        return best, best_fallback
+
     nearby_by_center = {}
     fallback_pairs = 0
     for center in bases:
@@ -689,7 +718,8 @@ def compute_nearby_poles(bases, pole_info, pole_route_codes=None,
         center_codes = set()
         for pole in bases[center]:
             center_codes |= pole_route_codes.get(pole, set())
-        candidates = {}
+        # 中心の乗り場の周囲（直線600m目安）にある相手乗り場を集める
+        nearby_poles = set()
         for pole in bases[center]:
             info = pole_info[pole]
             if info["lat"] is None or info["lon"] is None:
@@ -698,52 +728,69 @@ def compute_nearby_poles(bases, pole_info, pole_route_codes=None,
             gy = int(info["lon"] / cell_lon)
             for dx in (-1, 0, 1):
                 for dy in (-1, 0, 1):
-                    for other in grid.get((gx + dx, gy + dy), []):
-                        other_base = parent_of(other)
-                        if (other_base == center
-                                or other in candidates
-                                or frozenset((center, other_base))
-                                in excluded):
-                            continue
-                        extra = (pole_route_codes.get(other, set())
-                                 - center_codes)
-                        if not extra:
-                            continue
-                        straight = haversine_m(
-                            info["lat"], info["lon"],
+                    nearby_poles.update(grid.get((gx + dx, gy + dy), []))
+        # 候補はバス停単位。道のり500m以内の乗り場（近接乗り場）
+        # ごとに中心を通らない系統を持ち、最短道のりをその
+        # バス停までの距離とする。
+        candidates = {}
+        for other in nearby_poles:
+            other_base = parent_of(other)
+            if (other_base == center
+                    or frozenset((center, other_base)) in excluded):
+                continue
+            straight_values = [
+                haversine_m(pole_info[center_pole]["lat"],
+                            pole_info[center_pole]["lon"],
                             pole_info[other]["lat"],
                             pole_info[other]["lon"])
-                        if straight is None or straight > 600:
-                            continue
-                        # 中心の乗り場のうち最も道のりが短いもの
-                        best = None
-                        best_fallback = False
-                        for center_pole in bases[center]:
-                            d, fallback = pole_walk_distance(
-                                center_pole, other, pole_info, cache)
-                            if d is not None and (best is None
-                                                  or d < best):
-                                best, best_fallback = d, fallback
-                        if (best is not None
-                                and best <= NEARBY_WALK_DISTANCE_M):
-                            candidates[other] = (best, best_fallback,
-                                                 extra)
+                for center_pole in bases[center]
+                if pole_info[center_pole]["lat"] is not None
+                and pole_info[center_pole]["lon"] is not None]
+            straight_values = [d for d in straight_values
+                               if d is not None]
+            if not straight_values or min(straight_values) > 600:
+                continue
+            best, best_fallback = best_walk_distance(center, other)
+            if best is None or best > NEARBY_WALK_DISTANCE_M:
+                continue
+            entry = candidates.setdefault(other_base, {
+                "distance": best,
+                "fallback": best_fallback,
+                "near_extras": [],
+            })
+            if best < entry["distance"]:
+                entry["distance"] = best
+                entry["fallback"] = best_fallback
+            extra = (pole_route_codes.get(other, set())
+                     - center_codes)
+            if extra:
+                entry["near_extras"].append(extra)
+        candidates = {base: entry for base, entry in candidates.items()
+                      if entry["near_extras"]}
         if not candidates:
             continue
         kept = []
-        kept_extra = []  # (基礎ID, 中心を通らない系統集合)
-        for other, (d, fallback, extra) in sorted(
+        kept_extra = []  # 表示するバス停の近接乗り場分の系統集合
+        for other_base, entry in sorted(
                 candidates.items(),
-                key=lambda kv: (kv[1][0], parent_of(kv[0]), kv[0])):
-            other_base = parent_of(other)
-            if any(base != other_base
-                   and (extra <= kept_set or kept_set <= extra)
-                   for base, kept_set in kept_extra):
+                key=lambda kv: (kv[1]["distance"], kv[0])):
+            if all(any(extra <= kept_set or kept_set <= extra
+                       for kept_set in kept_extra)
+                   for extra in entry["near_extras"]):
                 continue
-            kept.append((other, d, fallback))
-            kept_extra.append((other_base, extra))
-            if fallback:
+            kept_extra.extend(entry["near_extras"])
+            if entry["fallback"]:
                 fallback_pairs += 1
+            # 表示対象になった相手バス停は全ての乗り場を出す
+            # （500mを超える乗り場も含む）。各乗り場の道のりは
+            # 実値を入れ、経路なし・キャッシュに無い遠い乗り場は
+            # None（見出し距離は最短の近接乗り場分で表示される）。
+            for other in bases[other_base]:
+                d, fallback = best_walk_distance(center, other)
+                if fallback and (d is None
+                                 or d > NEARBY_WALK_DISTANCE_M):
+                    d, fallback = None, False
+                kept.append((other, d, fallback))
         if kept:
             nearby_by_center[center] = kept
     counts = [len(v) for v in nearby_by_center.values()]
@@ -2997,10 +3044,11 @@ def main():
             elif pole == "100004":
                 # 熊学ライナー復路の水道町（ポール未確定・座標なし）
                 stop_names_all[pole] = "水道町"
-    # 近接乗り場の併記（2026-12-30ユーザー指示）。固定統合
+    # 近接バス停の併記（2026-12-30ユーザー指示）。固定統合
     # グループは作らず、同一名称でも路線単位の乗り場の道のり
-    # 500mで考慮する。候補乗り場に中心を通らない路線があれば
-    # 共通系統があっても表示対象にする。
+    # 500mで考慮する。近接乗り場に中心を通らない路線があれば
+    # 共通系統があってもそのバス停を表示対象にし、表示対象に
+    # なった相手バス停は全ての乗り場を出す。
     nearby_by_center, nearby_stats = compute_nearby_poles(
         bases, pole_info,
         pole_route_codes=pole_route_codes,
@@ -3017,7 +3065,9 @@ def main():
         if center in bases:
             print(f"nearby center {pole_info[bases[center][0]]['name']}"
                   f"[{center}]: " + ", ".join(
-                      f"{pole_info[p]['name']}[{p}]:{d:.0f}m"
+                      f"{pole_info[p]['name']}[{p}]:"
+                      f"{d:.0f}m" if d is not None else
+                      f"{pole_info[p]['name']}[{p}]:-m"
                       for p, d, _f in nearby_by_center.get(center, [])),
                   file=sys.stderr)
     # 上り／下り判定（県内停留所だけ数える。証拠判定できない
@@ -3302,9 +3352,9 @@ def main():
 
     # シャード（中心バス停ごとに1ファイル。当日便が無い停留所も
     # 空の発車一覧で出す）。表示範囲は中心バス停で決まる:
-    # 中心バス停の全乗り場＋中心の乗り場から道のり500m以内で
-    # 中心を通らない路線がある他バス停の乗り場（乗り場単位。
-    # 同一名称でも500mを超える乗り場は出ない）。固定グループ
+    # 中心バス停の全乗り場＋、中心の乗り場から道のり500m以内に
+    # 乗り場があり近接乗り場に中心を通らない路線がある他バス停
+    # の全乗り場（500mを超える乗り場も含む）。固定グループ
     # ではないため、A中心とB中心で表示範囲が違う（非推移的。
     # ユーザー指示2026-12-30）。古い stops/ が残らないよう
     # 生成時に掃除する。
@@ -3335,9 +3385,9 @@ def main():
     def display_poles_for(center):
         """表示乗り場 [(ポール, 道のりm or None)] を表示順で返す。
 
-        先頭は中心バス停の全乗り場（枝番順）、続いて近接乗り場を
+        先頭は中心バス停の全乗り場（枝番順）、続いて近接バス停を
         バス停ごとにまとめ（バス停の最短道のり順）、バス停内は
-        枝番順。中心乗り場の道のりは None。
+        全乗り場を枝番順。中心乗り場の道のりは None。
         """
         center_poles = sorted(bases[center], key=pole_sort_key)
         nearby = nearby_by_center.get(center, [])
@@ -3345,7 +3395,10 @@ def main():
         for pole, d, _fallback in nearby:
             by_base.setdefault(parent_of(pole), []).append((pole, d))
         ordered_bases = sorted(
-            by_base, key=lambda b: (min(d for _p, d in by_base[b]), b))
+            by_base,
+            key=lambda b: (min((d for _p, d in by_base[b]
+                                if d is not None), default=float("inf")),
+                           b))
         out = [(pole, None) for pole in center_poles]
         for base in ordered_bases:
             for pole, d in sorted(by_base[base],
