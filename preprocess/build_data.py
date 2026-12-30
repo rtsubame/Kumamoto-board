@@ -419,60 +419,64 @@ def display_route(raw_code, long_name, dest_name, boarding_parent):
     return code
 
 
-# 系統番号の頭文字が表す方面（桜町バスターミナルから見た方位角。
-# A・C=北、E=北東、F・G・H・L・Y=東、K=東南、M=南、R・S=南西、
-# T・W=西）。スラッシュ併記便の区間判定用。
-ROUTE_CODE_SECTOR = {
-    "A": 0, "C": 0, "E": 45, "F": 90, "G": 90, "H": 90, "K": 110,
-    "L": 90, "M": 180, "R": 225, "S": 225, "T": 270, "W": 270,
-    "Y": 90,
+# 系統番号が途中で変わる便（スラッシュ併記）の変更地点
+# （ユーザー指示2026-12-31）。産交バスは変化前の系統番号の
+# 頭文字で変更地点が決まる。値は停留所の基礎ID集合。
+SANKO_ROUTE_CHANGE_POINTS = {
+    "A": {"100590"},          # 市役所前・日本郵政横
+    "E": {"100004"},          # 水道町
+    "F": {"100497"},          # 大江渡鹿
+    "G": {"100497"},          # 大江渡鹿
+    "K": {"100572", "100372"},  # 水前寺公園前（電車通り／ふれあい通り）
+    "L": {"100572", "100372"},  # 水前寺公園前（電車通り／ふれあい通り）
+    "T": {"100613"},          # 田崎橋
+    "S": {"100613"},          # 田崎橋
+    "R": {"100002"},          # 桜町バスターミナル
 }
-SAKURAMACHI_COORD = (32.8025, 130.7083)
+# 産交バスの例外（頭文字ルールより優先）
+SANKO_ROUTE_CHANGE_EXCEPTIONS = [
+    ("T4", {"100341", "100519"}),  # 祇園橋（市道／県道）
+    ("K1-5", {"103012"}),          # 高江町
+]
 
 
-def _segment_bearing(stop_ids, stop_coords):
-    """区間内停留所の桜町BTからの方位（単位ベクトル平均）。"""
-    vx = vy = 0.0
-    cos_lat = math.cos(math.radians(SAKURAMACHI_COORD[0]))
-    for sid in stop_ids:
-        lat, lon = stop_coords.get(sid, (None, None))
-        try:
-            dy = float(lat) - SAKURAMACHI_COORD[0]
-            dx = (float(lon) - SAKURAMACHI_COORD[1]) * cos_lat
-        except (TypeError, ValueError):
-            continue
-        dist = math.hypot(dx, dy)
-        if dist < 0.01:  # 桜町BT近傍は方位を決めない
-            continue
-        vx += dx / dist
-        vy += dy / dist
-    if vx == 0 and vy == 0:
-        return None
-    return math.degrees(math.atan2(vx, vy)) % 360
+def _sanko_change_points(code):
+    for prefix, bases in SANKO_ROUTE_CHANGE_EXCEPTIONS:
+        if code.startswith(prefix):
+            return bases
+    return SANKO_ROUTE_CHANGE_POINTS.get(code[:1])
 
 
-def slash_route_segments(raw_code, stop_ids, stop_names, stop_coords,
-                         single_code_bases=None):
+def slash_route_segments(op, raw_code, stop_ids):
     """スラッシュ併記便の区間ごとの系統コード [[開始index, コード], ...]。
 
-    系統番号が途中で変わる便（例: K3-3/T1-1 小島〜桜町BTは T1-1、
-    桜町BT〜木山は K3-3）は、乗車停留所の区間で有効なコードを
-    表示する（ユーザー指摘2026-12-31。その他停留所では熊本駅前
-    以外の西側停留所でも東側コードが出ていた）。
+    系統番号が途中で変わる便は、乗車停留所の区間で有効なコードを
+    表示する（ユーザー指摘2026-12-31）。変更地点はユーザーの
+    指示（2026-12-31）による:
 
-    区間の境界は桜町バスターミナル（基礎ID 100002）。桜町BTを
-    通らない便（A1-1/K6-0 等、通町筋経由で中心を抜ける）は
-    通町筋を境界にする。各区間のコードは、区間内停留所の
-    桜町BTからの方位と系統番号の頭文字の方面（ROUTE_CODE_SECTOR）
-    が最も近い方を選ぶ（H1-1/W1-1 のような桜町BTを2回通る便は
-    区間ごとに判定する）。境界停留所自体は発車後の区間のコード
-    （境界で系統番号が変わり、新しい番号で発車する）。
+    - 産交バス: 変化前の系統番号の頭文字で変更地点が決まる
+      （A→市役所前・日本郵政横、E→水道町、F・G→大江渡鹿、
+      K・L→水前寺公園前、T・S→田崎橋、R→桜町バスターミナル。
+      例外 T4→祇園橋、K1-5→高江町）。便が先に通る方の
+      変更地点のコードが変化前で、その停留所からもう一方の
+      コードに変わる（例: 木山→小島は K3-3 が水前寺公園前で
+      T1-1 に、小島→木山は T1-1 が田崎橋で K3-3 になる）。
+      始発停留所にある変更地点は数えない（K1-5/R2-1 は
+      桜町バスターミナル発だが変化前は K1-5 で、高江町で
+      R2-1 になる）。変更は1回だけとし、変更後にもう一方の
+      変更地点を通っても戻らない。
+    - 電鉄バス: C7-1/C7-7 は GTFS の不備として全区間 C7-7。
+    - 熊本バス: 桜町バスターミナルで M 系から K 系に変わる
+      （K2-4/M4-1 甲佐→桜町バスターミナル→甲佐）。
+    - 都市バス: 三賢堂前で H 系から W 系に変わる
+      （H1-1/W1-1・H2-1/W2-1。桜町バスターミナル発の西行きも
+      三賢堂前までは H 系）。
 
-    境界が始発・終点にしか無い便（K1-5/R2-1 桜町BT発等）は
-    区間が1つになるため、単独コード便が停車する基礎ID集合
-    （single_code_bases）で証拠のある停留所から切り替え位置を
-    推定する。証拠が足りない便（C7-1/C7-7 等）は先頭コードの
-    ままにする。スラッシュ併記でなければ None。
+    変更地点の停留所では発車後のコードを表示し、降車専用・
+    終点到着として表示する場合は到着側（変化前）のコードを
+    使う（フロント側で判定）。変更地点を通らない便・頭文字が
+    ルールに無い便は先頭コードのままにする。スラッシュ併記で
+    なければ None。
     """
     code = (raw_code or "").strip()
     if "/" not in code:
@@ -480,58 +484,40 @@ def slash_route_segments(raw_code, stop_ids, stop_names, stop_coords,
     parts = [p.strip() for p in code.split("/") if p.strip()]
     if len(parts) != 2 or not stop_ids:
         return None
-    anchors = [i for i, sid in enumerate(stop_ids)
-               if parent_of(sid) == "100002"]
-    if not anchors:
-        anchors = [i for i, sid in enumerate(stop_ids)
-                   if stop_names.get(sid) == "通町筋"]
-    bounds = [0] + [a for a in anchors if 0 < a < len(stop_ids)] \
-        + [len(stop_ids)]
-    segments = [(bounds[k], bounds[k + 1])
-                for k in range(len(bounds) - 1)
-                if bounds[k + 1] > bounds[k]]
-    if len(segments) <= 1:
-        # 単独コード便の停車証拠で切り替え位置を推定する
-        single_code_bases = single_code_bases or {}
-        evidence = []
-        for sid in stop_ids:
-            base = parent_of(sid)
-            in_a = base in single_code_bases.get(parts[0], set())
-            in_b = base in single_code_bases.get(parts[1], set())
-            evidence.append(parts[0] if in_a and not in_b
-                            else parts[1] if in_b and not in_a else None)
-        supported = sum(1 for e in evidence if e)
-        best = None
-        for split in range(1, len(stop_ids)):
-            for first, second in ((parts[0], parts[1]),
-                                  (parts[1], parts[0])):
-                violations = sum(
-                    1 for i, e in enumerate(evidence)
-                    if e and e != (first if i < split else second))
-                if best is None or violations < best[0]:
-                    best = (violations, split, first, second)
-        if best and supported >= 4 \
-                and best[0] <= max(1, supported // 10):
-            return [[0, best[2]], [best[1], best[3]]]
-        return [[0, parts[0]]]
-
-    def angle_diff(a, b):
-        diff = abs(a - b) % 360
-        return min(diff, 360 - diff)
-
-    out = []
-    for lo, hi in segments:
-        bearing = _segment_bearing(stop_ids[lo:hi], stop_coords)
-        if bearing is None:
-            chosen = out[-1][1] if out else parts[0]
+    if op == "dentetsu":
+        # GTFS の不備として全区間 C7-7 扱い（ユーザー指示）
+        return [[0, "C7-7"]]
+    if op in ("kumabus", "toshibus"):
+        # 変更地点は事業者で1つ。変化前は熊本バスが M 系、
+        # 都市バスが H 系（該当が無ければ先頭コード）。
+        if op == "kumabus":
+            point, head = "100002", "M"  # 桜町バスターミナル
         else:
-            chosen = min(
-                parts,
-                key=lambda p: angle_diff(
-                    bearing, ROUTE_CODE_SECTOR.get(p[0], 0)))
-        if not out or out[-1][1] != chosen:
-            out.append([lo, chosen])
-    return out
+            point, head = "100567", "H"  # 三賢堂前
+        initial = next((p for p in parts if p.startswith(head)),
+                       parts[0])
+        other = next(p for p in parts if p != initial)
+        for i, sid in enumerate(stop_ids):
+            if i > 0 and parent_of(sid) == point:
+                return [[0, initial], [i, other]]
+        return [[0, initial]]
+    if op != "sankobus":
+        return [[0, parts[0]]]
+    candidates = []
+    for part in parts:
+        bases = _sanko_change_points(part)
+        if bases is None:
+            # 頭文字がルールに無い系統は解決できない
+            return [[0, parts[0]]]
+        for i, sid in enumerate(stop_ids):
+            if i > 0 and parent_of(sid) in bases:
+                candidates.append((i, part))
+    if not candidates:
+        return [[0, parts[0]]]
+    candidates.sort()
+    index, initial = candidates[0]
+    other = next(p for p in parts if p != initial)
+    return [[0, initial], [index, other]]
 
 
 def ranking_route_label(raw_code, long_name, dest_name):
@@ -2849,9 +2835,8 @@ def main():
         cat_info = {}  # trip_id -> [最小seq行, 最大seq行, 市内停留所あり]
         center_range = {}  # trip_id -> [中心停留所の最小seq, 最大seq]
         sakura_seqs = {}  # trip_id -> [桜町BTのseq]（上り／下り判定用）
-        # スラッシュ併記便の区間解決用: 単独コード便の停車基礎ID集合と
-        # スラッシュ便の停車列（系統集合は区間コードで集めるため後段処理）
-        single_code_bases = {}
+        # スラッシュ併記便の停車列（系統集合は区間コードで
+        # 集めるため後段処理）
         slash_seq = {}
         stop_time_rows = rows(files, "stop_times.txt")
         for r in stop_time_rows:
@@ -2869,9 +2854,6 @@ def main():
                 code = route_code.get(trips_all[tid]["route_id"], "")
                 if "/" in code:
                     slash_seq.setdefault(tid, []).append(r)
-                elif code:
-                    single_code_bases.setdefault(code, set()).add(
-                        parent_of(r["stop_id"]))
                 if ("/" not in code
                         and parent_of(r["stop_id"])
                         not in RECONSTRUCTED_BASES
@@ -2974,8 +2956,7 @@ def main():
                 continue
             srows.sort(key=lambda r: int(r["stop_sequence"]))
             stop_ids = [r["stop_id"] for r in srows]
-            segments = slash_route_segments(
-                code, stop_ids, stops, stop_coords, single_code_bases)
+            segments = slash_route_segments(op, code, stop_ids)
             if not segments:
                 continue
             for i, r in enumerate(srows):
@@ -3205,8 +3186,7 @@ def main():
             if route_west != route_other:
                 trip_obj["routeWest"] = route_west
             route_split = slash_route_segments(
-                raw, [e[0] for e in built], stops, stop_coords,
-                single_code_bases)
+                op, raw, [e[0] for e in built])
             if route_split and (len(route_split) > 1
                                  or route_split[0][1] != route_other):
                 trip_obj["routeSplit"] = route_split
