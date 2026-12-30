@@ -553,311 +553,224 @@ def haversine_m(lat1, lon1, lat2, lon2):
     return 2 * r * math.asin(min(1.0, math.sqrt(a)))
 
 
-# 括弧書きで区別されている隣接停留所の統合距離（ポール同士の
-# 最短直線距離）。800m以内だけ統合し、範囲外の同名停留所は
-# 別停留所のままにする（ユーザー決定2026-12-27。武蔵ヶ丘は
-# （菊陽）と（菊陽コミュニティ）104mを統合し（熊本）は859m/962mで
-# 範囲外、花園（県道）-（市道）844mは統合しない）。
-MERGE_DISTANCE_M = 800
-# 500m以内で両方を通る系統が無いバス停を併せて表示する距離
-# （ユーザー指示2026-12-30）。固定グループにはせず、調べた
-# バス停を中心に、そこから500m以内のバス停だけを併せて表示する
-# 非推移的な方式（AB間300m・BC間400m・AC間650mなら、B中心では
-# AとC、A中心ではBのみ、C中心ではBのみ）。
-NEARBY_MERGE_DISTANCE_M = 500
+# 近接乗り場を併せて表示する道のり距離（ユーザー指示2026-12-30）。
+# 固定統合グループという考えはやめ、同一名称でも路線単位の
+# 乗り場（ポール）の距離で考慮する。調べたバス停（中心）の
+# 乗り場から道のり500m以内にある他バス停の乗り場のうち、
+# 中心を通らない路線がある乗り場を併せて表示する非推移的な
+# 方式（AB間300m・BC間400m・AC間650mなら、B中心ではAとC、
+# A中心ではBのみ、C中心ではBのみ）。道のりは
+# OpenStreetMap道路網で事前計算した walk_distances.json を
+# 参照する（© OpenStreetMap contributors、ODbL 1.0）。
+NEARBY_WALK_DISTANCE_M = 500
+
+_walk_distances = None
 
 
-def compute_stop_merges(bases, pole_info, manual_groups,
-                        route_codes=None, in_pref_bases=None,
-                        exclusions=None, count_by_base=None):
-    """任意停留所の統合グループを計算する。
+def walk_distances():
+    """道のり距離キャッシュ（ポールペア -> m または None）。
 
-    bases: 基礎ID -> [ポールID]、pole_info: ポールID -> {name,lat,lon,...}。
-    route_codes: 基礎ID -> {(事業者, 系統コード)}（全便分）。
-    in_pref_bases: 県内基礎ID集合（500m中心表示の対象範囲）。
-    exclusions: 統合しない基礎IDペアのリスト（reference_stops.json
-    mergeExclusions。石原（県道側）と石原（バイパス）は位置関係の
-    都合で統合せず、石原（バイパス）と神園入口を統合する
-    ユーザー指示2026-12-30）。
-    count_by_base: 基礎ID -> 当日乗車可能便数（代表バス停の選定用）。
-
-    固定統合は次の2層で、500m分は固定グループにしない。
-    1. 括弧書きを除いた停留所名が同じ基礎ID同士で、ポール同士の
-       最短直線距離が800m以内なら辺を張り、連結成分を統合する
-       （一部だけ近い場合は800m範囲内の成分だけが統合される）。
-    2. manual_groups（reference_stops.json）の明示統合
-       （人吉IC＋人吉ＩＣ乗降口、八代IC＋八代ＩＣ前（高速入口）、
-       宇土市役所前＋行長しゃん専用、新八代駅（東口・高速バス）＋
-       新八代駅西口（一般路線バス）、駅前・駅北口・駅南口・駅入口
-       などで隣接する原水駅・光の森駅・長陽駅・水前寺駅・一勝地駅・
-       宇土駅・大津駅（肥後大津駅含む）・高森駅の8グループ、両方に
-       停まる路線が存在しない国立病院・再春医療センター・
-       天草中央総合病院・南熊本・藤崎宮前・阿蘇プラザホテル・
-       菊水IC（菊水ＩＣ＋菊水インターチェンジ）・武蔵ヶ丘（熊本）
-       （＋武蔵ヶ丘高速バス停前）の8グループ。熊本高専前(国道)・
-       (市道)は半角括弧の括弧書き統合（81m）で既に統合される）。
-    3. 500m以内で両方を通る系統が無いバス停（ユーザー指示
-       2026-12-30）。固定グループにはせず、調べたバス停（中心）
-       から500m以内のバス停を併せて表示する中心方式にする
-       （AB間300m・BC間400m・AC間650mなら、B中心ではAとC、
-       A中心ではBのみ、C中心ではBのみという非推移的な表示）。
-       中心・相手とも県内の基礎IDで、桜町バスターミナル・
-       熊本駅前（専用タブを持つ中心停留所）と自作停留所
-       （益城・人吉IC・八代IC・新八代駅東口。手動統合済み）は
-       除外する。相手は系統が1つも無い基礎ID（運行なし）を
-       対象にしない。「系統」は事業者＋系統コードで判定し、
-       中心・相手それぞれの固定統合グループ全体の系統集合が
-       重ならない場合だけ対象にするため、同じ系統の隣接バス停
-       （方向・パターン違いの route_id でも系統コードが同じ
-       もの）は併せて表示しない。相手が固定統合グループの
-       一員なら、そのグループ全体を併せて表示する（同じ停留所
-       として統合済みのため）。石原（バイパス）と神園入口は
-       約91m・共通系統なしなので、互いを中心にすると相手が
-       出る。石原（県道側）と石原（バイパス）は除外ペアのため
-       互いに出ない。候補同士で、一方の系統集合が他方の部分集合
-       （完全一致含む。例: Eを通る系統は全てFも通る）場合は、
-       中心に近い方だけを表示する（ユーザー指示2026-12-30。
-       近い順に採用し、採用済み候補と部分集合関係にある遠い
-       候補は出さない）。
-
-    戻り値: (固定統合グループのリスト,
-             中心基礎ID -> [(相手基礎ID, 距離m)] 距離順)
-    固定統合グループは [{name, members:[基礎ID], rep:代表基礎ID,
-              variant:{基礎ID:括弧内}, sym:{基礎ID:短縮記号},
-              edges:[(基礎ID,基礎ID,距離m)]}]（2基礎ID以上の成分のみ）
+    walk_distances.json は build_walk_distances.py が
+    OpenStreetMap（ODbL 1.0）道路網から生成する。値が None の
+    ペアは経路が無い／打ち切り超過で、直線距離では代用しない。
+    キャッシュに無いペア（新しいバス停等）は呼び出し側で
+    直線距離により仮判定する。
     """
-    route_codes = route_codes or {}
-    count_by_base = count_by_base or {}
+    global _walk_distances
+    if _walk_distances is None:
+        here = os.path.dirname(os.path.abspath(__file__))
+        path = os.path.join(here, "walk_distances.json")
+        _walk_distances = {}
+        if os.path.exists(path):
+            with open(path, encoding="utf-8") as f:
+                data = json.load(f)
+            for key, value in (data.get("pairs") or {}).items():
+                a, sep, b = key.partition("|")
+                if sep:
+                    _walk_distances[(a, b) if a < b else (b, a)] = value
+    return _walk_distances
+
+
+def pole_walk_distance(pole_a, pole_b, pole_info, cache=None):
+    """2乗り場間の道のり（m）と直線仮判定かどうかを返す。
+
+    キャッシュにあればその値（None は経路なしで対象外）。
+    無ければ直線距離で仮判定し、第二戻り値を True にする。
+    """
+    cache = walk_distances() if cache is None else cache
+    key = (pole_a, pole_b) if pole_a < pole_b else (pole_b, pole_a)
+    if key in cache:
+        return cache[key], False
+    info_a, info_b = pole_info[pole_a], pole_info[pole_b]
+    return (haversine_m(info_a["lat"], info_a["lon"],
+                        info_b["lat"], info_b["lon"]), True)
+
+
+def compute_nearby_poles(bases, pole_info, pole_route_codes=None,
+                         in_pref_bases=None, exclusions=None,
+                         walk_cache=None):
+    """中心バス停ごとに併せて表示する近接乗り場を計算する。
+
+    bases: 基礎ID -> [ポールID]、pole_info: ポールID ->
+    {name,lat,lon,...}。pole_route_codes: ポールID ->
+    {(事業者, 系統コード)}（全便分。参考行含む）。
+    in_pref_bases: 県内基礎ID集合。exclusions: 併せて表示しない
+    基礎IDペア（reference_stops.json mergeExclusions。石原
+    （県道側）と石原（バイパス）は位置関係の都合で互いに出さず、
+    石原（バイパス）と神園入口は道のり約91m級の近接で互いに
+    出る。ユーザー指示2026-12-30）。
+
+    固定統合グループは作らない（ユーザー指示2026-12-30）。
+    同一名称（括弧書き違い・駅前／駅北口等）でも、中心の
+    乗り場から道のり500m以内にある乗り場だけを対象にし、
+    500mを超える乗り場は一緒に出ない。駅・施設・手動統合
+    だった組み合わせも同じ原則で、検索・URL・お気に入り・
+    最近見た停留所は基礎ID単位のまま（各バス停が検索候補に
+    なる）。自作停留所（益城・人吉IC・八代IC・新八代駅東口）と
+    桜町バスターミナル・熊本駅前は中心・相手とも対象外。
+
+    候補乗り場の条件は、中心バス停の全乗り場を通る系統集合に
+    含まれない系統（中心を通らない路線）が1つ以上あること
+    （ユーザー追加指示2026-12-30。大津町役場中心で大津中央は
+    大津町役場発便が通る共通系統があるが、別路線も通るため
+    表示対象にする）。候補の系統が全て中心を通る場合
+    （同じ系統の隣接乗り場だけ）は出さない。系統は
+    事業者＋系統コードで判定する。
+
+    候補同士で、中心を通らない系統集合が部分集合関係
+    （完全一致含む。例: Eを通る系統は全てFも通る）にある
+    場合は、中心に道のりが近い方だけを表示する（ユーザー指示
+    2026-12-30）。同じバス停の乗り場同士（上り／下り等）は
+    この条件で落とさない。
+
+    戻り値: (中心基礎ID -> [(相手ポールID, 道のりm, 直線仮判定)],
+             統計dict)
+    """
+    pole_route_codes = pole_route_codes or {}
+    in_pref_bases = in_pref_bases or set()
     excluded = {frozenset(pair) for pair in (exclusions or [])
                 if len(pair) == 2}
-    name_by_base = {}
-    variant_by_base = {}
-    for base, poles in bases.items():
-        main, variant = split_paren_name(pole_info[poles[0]]["name"])
-        name_by_base[base] = main
-        variant_by_base[base] = variant
-    by_main = {}
-    for base, main in name_by_base.items():
-        by_main.setdefault(main, []).append(base)
-    parent = {base: base for base in bases}
-    members_of = {base: [base] for base in bases}
+    cache = walk_distances() if walk_cache is None else walk_cache
 
-    def find(x):
-        while parent[x] != x:
-            parent[x] = parent[parent[x]]
-            x = parent[x]
-        return x
+    def synthetic_base(base):
+        return any(pole_info[p].get("synthetic") for p in bases[base])
 
-    def union(a, b):
-        ra, rb = find(a), find(b)
-        if ra == rb:
-            return ra
-        parent[rb] = ra
-        members_of[ra] = members_of[ra] + members_of[rb]
-        return ra
+    def eligible_base(base):
+        return (base in in_pref_bases
+                and base not in TARGET_PARENTS
+                and not synthetic_base(base))
 
-    dist_cache = {}
-
-    def base_dist(a, b):
-        key = (a, b) if a < b else (b, a)
-        if key not in dist_cache:
-            dists = [haversine_m(pole_info[p]["lat"], pole_info[p]["lon"],
-                                 pole_info[q]["lat"], pole_info[q]["lon"])
-                     for p in bases[a] for q in bases[b]]
-            dists = [d for d in dists if d is not None]
-            dist_cache[key] = min(dists) if dists else None
-        return dist_cache[key]
-
-    edges = []
-    # 1. 括弧書き同名800m以内
-    for main, members in by_main.items():
-        if len(members) < 2:
-            continue
-        for i in range(len(members)):
-            for j in range(i + 1, len(members)):
-                a, b = members[i], members[j]
-                if frozenset((a, b)) in excluded:
-                    continue
-                d = base_dist(a, b)
-                if d is not None and d <= MERGE_DISTANCE_M:
-                    edges.append((a, b, d))
-                    union(a, b)
-    # 2. 手動統合
-    manual_by_member = {}
-    for group in manual_groups or []:
-        members = [m for m in group.get("members", []) if m in bases]
-        for m in members:
-            manual_by_member[m] = group
-        for m in members[1:]:
-            d = base_dist(members[0], m)
-            if d is not None:
-                edges.append((members[0], m, d))
-            union(members[0], m)
-    # 3. 500m以内・共通系統なし（中心方式。固定グループにしない）
-    nearby_by_center = {}
-    if in_pref_bases is not None:
-        def synthetic_base(base):
-            return any(pole_info[p].get("synthetic")
-                       for p in bases[base])
-        # 相手側の対象（系統が無い基礎IDは併せて表示しない）
-        targets = [
-            base for base in bases
-            if base in in_pref_bases
-            and base not in TARGET_PARENTS
-            and route_codes.get(base)
-            and not synthetic_base(base)]
-        target_set = set(targets)
-        # 固定統合グループ全体の系統集合（中心・相手とも）
-        unit_routes = {}
-        for base in bases:
-            root = find(base)
-            if root not in unit_routes:
-                codes = set()
-                for m in members_of[root]:
-                    codes |= route_codes.get(m, set())
-                unit_routes[root] = codes
-        # ポール座標の格子索引で500m以内の相手だけ拾う
-        cell_lat, cell_lon = 0.005, 0.006
-        grid = {}
-        for base in targets:
-            for pole in bases[base]:
-                info = pole_info[pole]
-                if info["lat"] is None or info["lon"] is None:
-                    continue
-                key = (int(info["lat"] / cell_lat),
-                       int(info["lon"] / cell_lon))
-                grid.setdefault(key, []).append(pole)
-        for center in bases:
-            if (center not in in_pref_bases
-                    or center in TARGET_PARENTS
-                    or synthetic_base(center)):
-                continue
-            center_root = find(center)
-            center_codes = unit_routes.get(center_root, set())
-            candidates = {}
-            for pole in bases[center]:
-                info = pole_info[pole]
-                if info["lat"] is None or info["lon"] is None:
-                    continue
-                gx = int(info["lat"] / cell_lat)
-                gy = int(info["lon"] / cell_lon)
-                for dx in (-1, 0, 1):
-                    for dy in (-1, 0, 1):
-                        for other_pole in grid.get((gx + dx, gy + dy), []):
-                            other = parent_of(other_pole)
-                            if (other == center
-                                    or other not in target_set
-                                    or other in candidates
-                                    or find(other) == center_root):
-                                continue
-                            if frozenset((center, other)) in excluded:
-                                continue
-                            if center_codes & unit_routes.get(
-                                    find(other), set()):
-                                continue
-                            d = base_dist(center, other)
-                            if (d is not None
-                                    and d <= NEARBY_MERGE_DISTANCE_M):
-                                candidates[other] = d
-            if candidates:
-                # 候補同士で系統集合が部分集合関係（完全一致含む）の
-                # 場合は中心に近い方だけを表示する（ユーザー指示
-                # 2026-12-30。D中心でE・Fが500m以内にあり、Eを通る
-                # 系統が全てFも通るなら近い方のみ）。近い順に採用し、
-                # 採用済み候補と部分集合関係にある遠い候補は出さない。
-                kept = []
-                kept_codes = []
-                for other, d in sorted(
-                        candidates.items(),
-                        key=lambda kv: (kv[1], kv[0])):
-                    codes = unit_routes.get(find(other), set())
-                    if any(codes <= kc or kc <= codes
-                           for kc in kept_codes):
-                        continue
-                    kept.append((other, d))
-                    kept_codes.append(codes)
-                if kept:
-                    nearby_by_center[center] = kept
-    comps = {}
+    # 相手乗り場の格子索引（道のり500m以内は直線も500m以内。
+    # スナップ分を見て直線600mまで拾い、道のりで絞る）
+    cell_lat, cell_lon = 0.006, 0.007
+    grid = {}
     for base in bases:
-        comps.setdefault(find(base), []).append(base)
-    out = []
-    for members in comps.values():
-        if len(members) < 2:
+        if not eligible_base(base):
             continue
-        members = sorted(members,
-                         key=lambda b: (0, int(b), b) if b.isdigit()
-                         else (1, 0, b))
-        manual = next((manual_by_member[m] for m in members
-                       if m in manual_by_member), None)
-        distinct = len({name_by_base[m] for m in members}) > 1
-        if manual:
-            name = manual["name"]
-            rep = manual.get("rep") or members[0]
-            labels = manual.get("labels") or {}
-            variant = {m: (labels.get(m) or {}).get(
-                "variant", variant_by_base[m]) for m in members}
-            sym = {m: (labels.get(m) or {}).get("sym", "")
-                   for m in members}
-            # 手動統合の表示順は members 指定順（自作停留所を先に）
-            order = [m for m in manual.get("members", []) if m in members]
-            members = order + [m for m in members if m not in order]
-        elif distinct:
-            # 異なるバス停名の固定統合。代表は当日便数が
-            # 最も多いバス停（同数なら基礎ID順）で、検索・まとめは
-            # 統合元バス停ごとに展開されるため代表名は既定表示用。
-            # 記号の頭1文字はバス停名の頭文字（重なる場合は
-            # 名前の中の次の文字を使う）
-            rep = max(members,
-                      key=lambda m: (count_by_base.get(m, 0),
-                                     -int(m) if m.isdigit() else 0))
-            name = pole_info[bases[rep][0]]["name"]
-            variant = {m: variant_by_base[m] for m in members}
-            sym = {}
-            used = set()
-            for m in members:
-                chars = [ch for ch in name_by_base[m] if ch.strip()]
-                pick = next((ch for ch in chars if ch not in used),
-                            chars[0] if chars else "－")
-                sym[m] = pick
-                used.add(pick)
-        else:
-            name = name_by_base[members[0]]
-            rep = members[0]
-            variant = {m: variant_by_base[m] for m in members}
-            sym = {}
-        out.append({
-            "name": name, "members": members, "rep": rep,
-            "variant": variant, "sym": sym,
-            "edges": [(a, b, d) for a, b, d in edges
-                      if a in members and b in members],
-        })
-    out.sort(key=lambda g: min((d for _a, _b, d in g["edges"]),
-                               default=0))
-    return out, nearby_by_center
+        for pole in bases[base]:
+            if not pole_route_codes.get(pole):
+                continue
+            info = pole_info[pole]
+            if info["lat"] is None or info["lon"] is None:
+                continue
+            key = (int(info["lat"] / cell_lat),
+                   int(info["lon"] / cell_lon))
+            grid.setdefault(key, []).append(pole)
+
+    nearby_by_center = {}
+    fallback_pairs = 0
+    for center in bases:
+        if not eligible_base(center):
+            continue
+        center_codes = set()
+        for pole in bases[center]:
+            center_codes |= pole_route_codes.get(pole, set())
+        candidates = {}
+        for pole in bases[center]:
+            info = pole_info[pole]
+            if info["lat"] is None or info["lon"] is None:
+                continue
+            gx = int(info["lat"] / cell_lat)
+            gy = int(info["lon"] / cell_lon)
+            for dx in (-1, 0, 1):
+                for dy in (-1, 0, 1):
+                    for other in grid.get((gx + dx, gy + dy), []):
+                        other_base = parent_of(other)
+                        if (other_base == center
+                                or other in candidates
+                                or frozenset((center, other_base))
+                                in excluded):
+                            continue
+                        extra = (pole_route_codes.get(other, set())
+                                 - center_codes)
+                        if not extra:
+                            continue
+                        straight = haversine_m(
+                            info["lat"], info["lon"],
+                            pole_info[other]["lat"],
+                            pole_info[other]["lon"])
+                        if straight is None or straight > 600:
+                            continue
+                        # 中心の乗り場のうち最も道のりが短いもの
+                        best = None
+                        best_fallback = False
+                        for center_pole in bases[center]:
+                            d, fallback = pole_walk_distance(
+                                center_pole, other, pole_info, cache)
+                            if d is not None and (best is None
+                                                  or d < best):
+                                best, best_fallback = d, fallback
+                        if (best is not None
+                                and best <= NEARBY_WALK_DISTANCE_M):
+                            candidates[other] = (best, best_fallback,
+                                                 extra)
+        if not candidates:
+            continue
+        kept = []
+        kept_extra = []  # (基礎ID, 中心を通らない系統集合)
+        for other, (d, fallback, extra) in sorted(
+                candidates.items(),
+                key=lambda kv: (kv[1][0], parent_of(kv[0]), kv[0])):
+            other_base = parent_of(other)
+            if any(base != other_base
+                   and (extra <= kept_set or kept_set <= extra)
+                   for base, kept_set in kept_extra):
+                continue
+            kept.append((other, d, fallback))
+            kept_extra.append((other_base, extra))
+            if fallback:
+                fallback_pairs += 1
+        if kept:
+            nearby_by_center[center] = kept
+    counts = [len(v) for v in nearby_by_center.values()]
+    base_counts = [len({parent_of(p) for p, _d, _f in v})
+                   for v in nearby_by_center.values()]
+    stats = {
+        "centers": len(nearby_by_center),
+        "maxNeighborPoles": max(counts, default=0),
+        "maxNeighborBases": max(base_counts, default=0),
+        "totalPairs": sum(counts),
+        "fallbackPairs": fallback_pairs,
+        "walkCachePairs": len(cache),
+    }
+    return nearby_by_center, stats
 
 
-# 上り／下り判定（ユーザー指示2026-12-27。統合停留所への適用と
-# 桜町までの停留所数による判定も同日追加）。
-# 桜町バスターミナル（100002）・熊本駅前（100339）方面を上り、
-# 反対を下りとする。証拠は全曜日パターンの全GTFS便（運行日によら
-# ない）で、そのポール停車後に中心2停留所のどちらかを通り、停車前に
-# 通らない便を上り証拠、停車前に通って後に通らない便を下り証拠と
-# 数える（中心を前後とも通る環状・中心間等の便と、中心を通らない
-# 郊外同士等の便は証拠にしない）。ポールの証拠の8割以上が一方に
-# 偏った場合にそのポールの方向候補とする。
-# - 非統合の2ポール停留所: 2ポールが上り／下りの対になった場合
-#   だけ判定する（従来通り）。
-# - 統合停留所: 統合元の基礎IDごとに判定する。2ポールの基礎IDは
-#   対になった場合だけ、1ポール・3ポール以上の基礎IDはポール
-#   ごとに候補を採用する（まとめ／すべての2文字記号は
-#   頭1文字＋上／下、例: 二上・楡下・前上・北下）。
-# - 2ポールで証拠判定できなかった場合（両方向とも中心経由で
-#   証拠にならない呉服町・商工会議所前型など）は、桜町
-#   バスターミナルまでのバス停数（停車後に桜町へ着くまでの
-#   stop_sequence 差の中央値）が少ない方を上り、多い方を下りと
-#   する。両ポールとも桜町へ着く便があり、中央値が異なる場合
-#   だけ判定する。
+# 上り／下り判定（ユーザー指示2026-12-27。桜町までの停留所数
+# による判定も同日追加）。桜町バスターミナル（100002）・
+# 熊本駅前（100339）方面を上り、反対を下りとする。証拠は
+# 全曜日パターンの全GTFS便（運行日によらない）で、そのポール
+# 停車後に中心2停留所のどちらかを通り、停車前に通らない便を
+# 上り証拠、停車前に通って後に通らない便を下り証拠と数える
+# （中心を前後とも通る環状・中心間等の便と、中心を通らない
+# 郊外同士等の便は証拠にしない）。ポールの証拠の8割以上が
+# 一方に偏った場合にそのポールの方向候補とする。
+# 2ポールのバス停は上り／下りの対になった場合だけ判定し、
+# 判定できない場合は桜町までのバス停数（停車後に桜町へ着く
+# までの stop_sequence 差の中央値）が少ない方を上りとする。
+# 1ポール・3ポール以上のバス停はポールごとに候補を採用する
+# （近接乗り場として併記される時に方向が分かるように。
+# 乗り場番号付きポールと桜町BT・熊本駅前は対象外）。
 # 判定できないポールは従来通り A・B 表示。
 POLE_DIRECTION_PURITY = 0.8
 
@@ -871,16 +784,15 @@ def _median(values):
             else (ordered[n // 2 - 1] + ordered[n // 2]) / 2)
 
 
-def compute_pole_directions(bases, merged_groups, evidence,
-                            sakura_distances):
+def compute_pole_directions(bases, evidence, sakura_distances,
+                            pole_info=None):
     """({ポールID: "上り"/"下り"}, 統計dict) を返す。
 
-    bases: 県内基礎ID -> [ポールID]。merged_groups: 統合グループ
-    （members を持つ dict）のリスト。evidence: ポール ->
+    bases: 県内基礎ID -> [ポールID]。evidence: ポール ->
     [上り証拠便数, 下り証拠便数]。sakura_distances: ポール ->
     [桜町までの stop_sequence 差]（停車後に桜町へ着く便分）。
     """
-    merged_members = {m for g in merged_groups for m in g["members"]}
+    pole_info = pole_info or {}
 
     def candidate(pole):
         up, down = evidence.get(pole, (0, 0))
@@ -910,48 +822,31 @@ def compute_pole_directions(bases, merged_groups, evidence,
     stats = {
         "twoPole": 0, "twoPoleDirected": 0,
         "twoPoleEvidence": 0, "twoPoleSakuraStops": 0,
-        "mergedGroups": len(merged_groups),
-        "mergedPoles": 0, "mergedDirectedPoles": 0,
-        "mergedDirectedGroups": 0,
-        "mergedEvidencePoles": 0, "mergedSakuraStopsPoles": 0,
+        "otherPoles": 0, "otherDirectedPoles": 0,
     }
-    # 非統合の2ポール停留所
     for base, poles in bases.items():
-        if base in merged_members or len(poles) != 2:
+        if base in TARGET_PARENTS:
             continue
-        stats["twoPole"] += 1
-        dirs, method = decide_pair(poles)
-        if dirs:
-            stats["twoPoleDirected"] += 1
-            stats["twoPoleEvidence" if method == "evidence"
-                  else "twoPoleSakuraStops"] += 1
-            for pole, d in zip(poles, dirs):
-                out[pole] = d
-    # 統合停留所（統合元の基礎IDごとに判定）
-    for group in merged_groups:
-        group_directed = 0
-        for member in group["members"]:
-            poles = bases.get(member, [])
-            stats["mergedPoles"] += len(poles)
-            if len(poles) == 2:
-                dirs, method = decide_pair(poles)
-                if dirs:
-                    for pole, d in zip(poles, dirs):
-                        out[pole] = d
-                    group_directed += len(poles)
-                    stats["mergedEvidencePoles" if method == "evidence"
-                          else "mergedSakuraStopsPoles"] += len(poles)
-            elif poles:
-                for pole in poles:
-                    d = candidate(pole)
-                    if d:
-                        out[pole] = d
-                        group_directed += 1
-                        stats["mergedEvidencePoles"] += 1
-        stats["mergedDirectedPoles"] += group_directed
-        if group_directed:
-            stats["mergedDirectedGroups"] += 1
+        if len(poles) == 2:
+            stats["twoPole"] += 1
+            dirs, method = decide_pair(poles)
+            if dirs:
+                stats["twoPoleDirected"] += 1
+                stats["twoPoleEvidence" if method == "evidence"
+                      else "twoPoleSakuraStops"] += 1
+                for pole, d in zip(poles, dirs):
+                    out[pole] = d
+        elif poles:
+            for pole in poles:
+                if pole_info.get(pole, {}).get("platform"):
+                    continue
+                stats["otherPoles"] += 1
+                d = candidate(pole)
+                if d:
+                    out[pole] = d
+                    stats["otherDirectedPoles"] += 1
     return out, stats
+
 
 _prefecture_rings = None
 _prefecture_bboxes = None
@@ -2506,7 +2401,7 @@ def main():
     shard_departures = {}  # 基礎ID -> [departure, ...]（県内分のみ後段で絞る）
     shard_fares = {}      # 基礎ID -> {"<op>:<rid>|<pole>": {dest: 円}}
     count_by_base = {}    # 基礎ID -> 当日乗車可能便数（GTFS＋参考行）
-    base_route_codes = {}  # 基礎ID -> {(事業者, 系統コード)}（全便、500m中心表示用）
+    pole_route_codes = {}  # ポール -> {(事業者, 系統コード)}（全便、近接乗り場判定用）
     pole_dir_evidence = {}  # ポール -> [上り証拠便数, 下り証拠便数]（全便）
     pole_sakura_distances = {}  # ポール -> [桜町までのseq差]（全便）
     yamabiko_fares_by_pole = {}  # やまびこ号途中発運賃（産交 fare_rules）
@@ -2602,12 +2497,11 @@ def main():
         for r in stop_time_rows:
             tid = r["trip_id"]
             if tid in trips_all:
-                # 500m中心表示用: 基礎IDごとに停車する系統コードを集める
-                # （全便分。方向・パターン違いは同じ系統コードになる）
+                # 近接乗り場判定用: 乗り場ごとに停車する系統コードを
+                # 集める（全便分。方向・パターン違いは同じ系統コード）
                 code = route_code.get(trips_all[tid]["route_id"], "")
-                if code:
-                    base_route_codes.setdefault(
-                        parent_of(r["stop_id"]), set()).add((op, code))
+                pole_route_codes.setdefault(r["stop_id"], set()).add(
+                    (op, code or trips_all[tid]["route_id"]))
                 sq = int(r["stop_sequence"])
                 info = cat_info.get(tid)
                 if info is None:
@@ -3067,66 +2961,17 @@ def main():
             in_pref_bases.add(base)
             if not all(flags):
                 mixed_bases.append(base)
-    # 隣接停留所の統合（括弧書き800m以内＋手動統合）と、500m以内で
-    # 共通系統が無いバス停を調べたバス停中心に併せて表示する相手の
-    # 計算（2026-12-30ユーザー指示。500m分は固定グループにしない）。
-    # 統合成分のどれか1基礎IDが県内なら成分全体を県内として扱い、
-    # 参考行複製も成分内の全基礎ID分を作る。
-    stop_merges, nearby_by_center = compute_stop_merges(
-        bases, pole_info,
-        reference_stops_data().get("manualMergeGroups"),
-        route_codes=base_route_codes,
-        in_pref_bases=in_pref_bases,
-        exclusions=reference_stops_data().get("mergeExclusions"),
-        count_by_base=count_by_base)
-    merge_by_member = {}
-    for group in stop_merges:
-        if any(m in in_pref_bases for m in group["members"]):
-            for m in group["members"]:
-                merge_by_member[m] = group
-    merged_groups = []
-    seen_reps = set()
-    for group in merge_by_member.values():
-        if group["rep"] not in seen_reps:
-            seen_reps.add(group["rep"])
-            merged_groups.append(group)
-    print(f"merged stops: groups={len(merged_groups)} "
-          f"members={sum(len(g['members']) for g in merged_groups)} "
-          f"max-members={max((len(g['members']) for g in merged_groups), default=0)}",
-          file=sys.stderr)
-    nearby_counts = [len(v) for v in nearby_by_center.values()]
-    print(f"nearby centers: centers={len(nearby_by_center)} "
-          f"max-neighbors={max(nearby_counts, default=0)} "
-          f"total-pairs={sum(nearby_counts)}",
-          file=sys.stderr)
-    for center in ("101259", "101261", "101826"):
-        print(f"nearby center {pole_info[bases[center][0]]['name']}"
-              f"[{center}]: " + ", ".join(
-                  f"{pole_info[bases[o][0]]['name']}[{o}]:{d:.0f}m"
-                  for o, d in nearby_by_center.get(center, [])),
-              file=sys.stderr)
-    # 上り／下り判定（非統合2ポール＋統合停留所。県内停留所だけ
-    # 数える。証拠判定できない2ポールは桜町までのバス停数が
-    # 少ない方を上りとする）
-    pole_directions, dir_stats = compute_pole_directions(
-        {b: bases[b] for b in in_pref_bases},
-        merged_groups, pole_dir_evidence, pole_sakura_distances)
-    print(f"pole directions: two-pole={dir_stats['twoPole']} "
-          f"directed={dir_stats['twoPoleDirected']} "
-          f"(evidence={dir_stats['twoPoleEvidence']} "
-          f"sakura-stops={dir_stats['twoPoleSakuraStops']}) "
-          f"undirected={dir_stats['twoPole'] - dir_stats['twoPoleDirected']} "
-          f"merged-groups={dir_stats['mergedGroups']} "
-          f"merged-directed-groups={dir_stats['mergedDirectedGroups']} "
-          f"merged-poles={dir_stats['mergedPoles']} "
-          f"merged-directed-poles={dir_stats['mergedDirectedPoles']} "
-          f"(evidence={dir_stats['mergedEvidencePoles']} "
-          f"sakura-stops={dir_stats['mergedSakuraStopsPoles']})",
-          file=sys.stderr)
-    replica_bases = set(in_pref_bases) | set(merge_by_member)
+    # 参考行複製（県内基礎ID分）。参考行の系統も乗り場ごとの
+    # 系統集合へ入れる（近接乗り場判定で参考行だけの乗り場を
+    # 落とさないため）。
     canonical = build_reference_canonical(target, yamabiko_gtfs_present)
+    for canon in canonical:
+        for stop in canon["stops"]:
+            if stop["pole"]:
+                pole_route_codes.setdefault(stop["pole"], set()).add(
+                    (canon["op"], canon["route"]))
     replicas = build_reference_replicas(
-        canonical, replica_bases, yamabiko_fares_by_pole)
+        canonical, in_pref_bases, yamabiko_fares_by_pole)
     for trip_obj, base, departure in replicas:
         departure = {"trip": len(all_trip_objs), **departure}
         badge_dict = trip_obj.get("badge") or {}
@@ -3148,18 +2993,69 @@ def main():
             elif pole == "100004":
                 # 熊学ライナー復路の水道町（ポール未確定・座標なし）
                 stop_names_all[pole] = "水道町"
+    # 近接乗り場の併記（2026-12-30ユーザー指示）。固定統合
+    # グループは作らず、同一名称でも路線単位の乗り場の道のり
+    # 500mで考慮する。候補乗り場に中心を通らない路線があれば
+    # 共通系統があっても表示対象にする。
+    nearby_by_center, nearby_stats = compute_nearby_poles(
+        bases, pole_info,
+        pole_route_codes=pole_route_codes,
+        in_pref_bases=in_pref_bases,
+        exclusions=reference_stops_data().get("mergeExclusions"))
+    print(f"nearby centers: centers={nearby_stats['centers']} "
+          f"max-neighbor-poles={nearby_stats['maxNeighborPoles']} "
+          f"max-neighbor-bases={nearby_stats['maxNeighborBases']} "
+          f"total-pairs={nearby_stats['totalPairs']} "
+          f"fallback-pairs={nearby_stats['fallbackPairs']} "
+          f"walk-cache-pairs={nearby_stats['walkCachePairs']}",
+          file=sys.stderr)
+    for center in ("101259", "101261", "101826"):
+        if center in bases:
+            print(f"nearby center {pole_info[bases[center][0]]['name']}"
+                  f"[{center}]: " + ", ".join(
+                      f"{pole_info[p]['name']}[{p}]:{d:.0f}m"
+                      for p, d, _f in nearby_by_center.get(center, [])),
+                  file=sys.stderr)
+    # 上り／下り判定（県内停留所だけ数える。証拠判定できない
+    # 2ポールは桜町までのバス停数が少ない方を上りとする）
+    pole_directions, dir_stats = compute_pole_directions(
+        {b: bases[b] for b in in_pref_bases},
+        pole_dir_evidence, pole_sakura_distances, pole_info)
+    print(f"pole directions: two-pole={dir_stats['twoPole']} "
+          f"directed={dir_stats['twoPoleDirected']} "
+          f"(evidence={dir_stats['twoPoleEvidence']} "
+          f"sakura-stops={dir_stats['twoPoleSakuraStops']}) "
+          f"undirected={dir_stats['twoPole'] - dir_stats['twoPoleDirected']} "
+          f"other-poles={dir_stats['otherPoles']} "
+          f"other-directed={dir_stats['otherDirectedPoles']}",
+          file=sys.stderr)
+    # 併記時の区別ラベル（旧・手動統合の labels）。固定統合は
+    # しないが、駅前／駅北口・東口／西口等の区別と記号は
+    # 近接乗り場として並ぶ時に使う。検索別名にも統合名を使う。
+    label_hints = {}
+    group_aliases = {}
+    for group in reference_stops_data().get("manualMergeGroups") or []:
+        for member in group.get("members", []):
+            labels = (group.get("labels") or {}).get(member) or {}
+            if labels:
+                label_hints[member] = labels
+            if group.get("name"):
+                group_aliases.setdefault(member, []).append(
+                    group["name"])
     stats["arbitrary"] = {
         "bases": len(bases), "inPrefBases": len(in_pref_bases),
         "mixedBases": len(mixed_bases),
         "referenceCanonical": len(canonical),
         "referenceReplicas": len(replicas),
-        "mergedStops": len(merged_groups),
+        "nearbyCenters": nearby_stats["centers"],
+        "nearbyMaxNeighborPoles": nearby_stats["maxNeighborPoles"],
+        "nearbyMaxNeighborBases": nearby_stats["maxNeighborBases"],
+        "nearbyTotalPairs": nearby_stats["totalPairs"],
+        "nearbyFallbackPairs": nearby_stats["fallbackPairs"],
         "twoPoleStops": dir_stats["twoPole"],
         "twoPoleDirected": dir_stats["twoPoleDirected"],
         "twoPoleSakuraStops": dir_stats["twoPoleSakuraStops"],
-        "mergedDirectedGroups": dir_stats["mergedDirectedGroups"],
-        "mergedDirectedPoles": dir_stats["mergedDirectedPoles"],
-        "mergedMembers": sum(len(g["members"]) for g in merged_groups),
+        "otherDirectedPoles": dir_stats["otherDirectedPoles"],
     }
     print(f"arbitrary: bases={len(bases)} inPref={len(in_pref_bases)} "
           f"mixed={len(mixed_bases)} refCanonical={len(canonical)} "
@@ -3262,7 +3158,7 @@ def main():
         suffix = pole_suffix(pole)
         return (0, int(suffix), pole) if suffix.isdigit() else (1, 0, pole)
 
-    def pole_obj(pole, variant=None, sym=None, order=None):
+    def pole_obj(pole, variant=None, sym=None, order=None, walk_m=None):
         info = pole_info[pole]
         obj = {"id": pole, "suffix": pole_suffix(pole),
                "lat": info["lat"], "lon": info["lon"]}
@@ -3275,17 +3171,16 @@ def main():
         # 自作停留所（益城・人吉IC・八代IC・新八代駅東口）の方面ラベル。GTFSポールには無い
         if info.get("direction"):
             obj["direction"] = info["direction"]
-        # 上り／下り（判定できた場合のみ。非統合2ポールは
-        # まとめ／すべてで「上」「下」、統合停留所は2文字記号の
-        # 2文字目が「上」「下」、ポールごとのタブでは「上り」
-        # 「下り」が分かる形で表示する）
+        # 上り／下り（判定できた場合のみ。2ポールはまとめ／
+        # すべてで「上」「下」、併記時は2文字記号の2文字目が
+        # 「上」「下」、ポールごとのタブでは「上り」「下り」が
+        # 分かる形で表示する）
         if pole in pole_directions:
             obj["dir"] = pole_directions[pole]
-        # 統合停留所のポール区別（括弧内・短縮記号・表示順・元の基礎ID・
-        # 統合元のバス停名）。異なるバス停名で統合している場合は
-        # フロントがまとめセクション・のりばごとのタブに統合元の
-        # バス停名と、選んだバス停からの距離を表示する
-        # （2026-12-28 ユーザー指示）。
+        # 近接乗り場の併記時のポール区別（括弧内・短縮記号・
+        # 表示順・元の基礎ID・バス停名・中心からの道のり）。
+        # フロントはまとめセクション・のりばごとのタブにバス停名
+        # 見出しと「道のり約○m」を表示する。
         if variant is not None:
             obj["variant"] = variant
             obj["base"] = parent_of(pole)
@@ -3293,85 +3188,30 @@ def main():
             obj["order"] = order
             if sym:
                 obj["sym"] = sym
+            if walk_m is not None:
+                obj["walkM"] = round(walk_m)
         return obj
 
     def base_sort_key(base):
         return (0, int(base), base) if base.isdigit() else (1, 0, base)
 
     manual_aliases = reference_stops_data().get("manualAliases") or {}
+    # 検索索引は基礎IDごとに1件（固定統合グループは作らない。
+    # 同一名称・駅前／駅北口等もそれぞれ候補になる）。旧・手動
+    # 統合名（原水駅・菊水IC・新八代駅等）は別名として各
+    # バス停に付け、その名前でも候補に出るようにする。
     index_stops = []
-    emitted_bases = set()
     for base in sorted(in_pref_bases, key=base_sort_key):
-        if base in emitted_bases:
-            continue
-        group = merge_by_member.get(base)
-        if group:
-            members = group["members"]
-            emitted_bases.update(members)
-            # ポールは統合元の基礎ID順（手動統合は指定順）に並べ、
-            # 同じ基礎ID内では枝番順。まとめ表示便数のポール数判定は
-            # この統合後の全ポール数で行う（フロント側）。
-            pole_objs = []
-            order = 0
-            for member in members:
-                for pole in sorted(bases[member], key=pole_sort_key):
-                    pole_objs.append(pole_obj(
-                        pole, variant=group["variant"].get(member, ""),
-                        sym=group["sym"].get(member, ""), order=order))
-                    order += 1
-            poles = [o["id"] for o in pole_objs]
-            name = group["name"]
-            aliases = []
-            # 統合元のバス停ごとの情報（2026-12-28 ユーザー指示）:
-            # 異なるバス停名で統合している場合は検索画面に統合元の
-            # バス停ごとに出し、当日便数・事業者も統合元分で表示する。
-            # 「異なるバス停名」は括弧書きを除いた名前が統合元同士で
-            # 一致しない場合（例: 原水駅前・原水駅北口・原水駅（終点））。
-            # 括弧書きだけが違う同名統合（楠団地（楡木経由）等）は
-            # 従来どおり検索1件で、区別はポールごとのタブの括弧内表示。
-            members_info = []
-            for member in members:
-                member_name = pole_info[bases[member][0]]["name"]
-                aliases.append({
-                    "name": member_name,
-                    "kana": kana_by_name.get(member_name, ""),
-                })
-                for alias in manual_aliases.get(member, []):
-                    aliases.append({"name": alias, "kana": ""})
-                members_info.append({
-                    "id": member,
-                    "name": member_name,
-                    "kana": kana_by_name.get(member_name, ""),
-                    "count": count_by_base.get(member, 0),
-                    "ops": [op for op in OPERATOR_INFO
-                            if any(op in pole_info[p]["ops"]
-                                   for p in bases[member])],
-                    "aliases": [{"name": alias, "kana": ""}
-                                for alias in manual_aliases.get(member, [])],
-                })
-            distinct_names = len({
-                split_paren_name(m["name"])[0] for m in members_info}) > 1
-            entry_extra = {
-                "merged": True,
-                "memberIds": members,
-                "members": members_info,
-                "distinctNames": distinct_names,
-                "aliases": aliases,
-            }
-            count = sum(count_by_base.get(m, 0) for m in members)
-            rep = group["rep"]
-        else:
-            members = [base]
-            emitted_bases.add(base)
-            poles = sorted(bases[base], key=pole_sort_key)
-            pole_objs = [pole_obj(p) for p in poles]
-            name = pole_info[poles[0]]["name"]
-            entry_extra = {}
-            if manual_aliases.get(base):
-                entry_extra["aliases"] = [
-                    {"name": a, "kana": ""} for a in manual_aliases[base]]
-            count = count_by_base.get(base, 0)
-            rep = base
+        poles = sorted(bases[base], key=pole_sort_key)
+        pole_objs = [pole_obj(p) for p in poles]
+        name = pole_info[poles[0]]["name"]
+        aliases = []
+        seen_alias = set()
+        for alias in (list(manual_aliases.get(base, []))
+                      + group_aliases.get(base, [])):
+            if alias and alias != name and alias not in seen_alias:
+                seen_alias.add(alias)
+                aliases.append({"name": alias, "kana": ""})
         coords = [(pole_info[p]["lat"], pole_info[p]["lon"]) for p in poles
                   if pole_info[p]["lat"] is not None
                   and pole_info[p]["lon"] is not None]
@@ -3382,16 +3222,17 @@ def main():
         ops = [op for op in OPERATOR_INFO
                if any(op in pole_info[p]["ops"] for p in poles)]
         entry = {
-            "id": rep,
+            "id": base,
             "name": name,
             "kana": kana_by_name.get(name, ""),
             "lat": lat,
             "lon": lon,
             "poles": pole_objs,
             "ops": ops,
-            "count": count,
+            "count": count_by_base.get(base, 0),
         }
-        entry.update(entry_extra)
+        if aliases:
+            entry["aliases"] = aliases
         index_stops.append(entry)
     index_stops.sort(key=lambda e: base_sort_key(e["id"]))
     stops_index_obj = {
@@ -3457,11 +3298,12 @@ def main():
 
     # シャード（中心バス停ごとに1ファイル。当日便が無い停留所も
     # 空の発車一覧で出す）。表示範囲は中心バス停で決まる:
-    # 中心の固定統合グループ全体＋中心から500m以内で共通系統が
-    # 無い相手バス停（相手が固定統合グループの一員ならその
-    # グループ全体）。固定グループではないため、A中心とB中心で
-    # 表示範囲が違う（非推移的。ユーザー指示2026-12-30）。
-    # 古い stops/ が残らないよう生成時に掃除する。
+    # 中心バス停の全乗り場＋中心の乗り場から道のり500m以内で
+    # 中心を通らない路線がある他バス停の乗り場（乗り場単位。
+    # 同一名称でも500mを超える乗り場は出ない）。固定グループ
+    # ではないため、A中心とB中心で表示範囲が違う（非推移的。
+    # ユーザー指示2026-12-30）。古い stops/ が残らないよう
+    # 生成時に掃除する。
     stops_dir = os.path.join(out_dir, "stops")
     if os.path.isdir(stops_dir):
         shutil.rmtree(stops_dir)
@@ -3486,39 +3328,47 @@ def main():
                         for alias in manual_aliases.get(member, [])],
         }
 
-    def display_bases_for(center):
-        group = merge_by_member.get(center)
-        unit = list(group["members"]) if group else [center]
-        ordered = [center] + [m for m in unit if m != center]
-        seen = set(ordered)
-        for other, _d in nearby_by_center.get(center, []):
-            other_group = merge_by_member.get(other)
-            other_unit = (list(other_group["members"])
-                          if other_group else [other])
-            if any(m in seen for m in other_unit):
-                continue
-            ordered.extend(other_unit)
-            seen.update(other_unit)
-        return ordered
+    def display_poles_for(center):
+        """表示乗り場 [(ポール, 道のりm or None)] を表示順で返す。
+
+        先頭は中心バス停の全乗り場（枝番順）、続いて近接乗り場を
+        バス停ごとにまとめ（バス停の最短道のり順）、バス停内は
+        枝番順。中心乗り場の道のりは None。
+        """
+        center_poles = sorted(bases[center], key=pole_sort_key)
+        nearby = nearby_by_center.get(center, [])
+        by_base = {}
+        for pole, d, _fallback in nearby:
+            by_base.setdefault(parent_of(pole), []).append((pole, d))
+        ordered_bases = sorted(
+            by_base, key=lambda b: (min(d for _p, d in by_base[b]), b))
+        out = [(pole, None) for pole in center_poles]
+        for base in ordered_bases:
+            for pole, d in sorted(by_base[base],
+                                  key=lambda pd: pole_sort_key(pd[0])):
+                out.append((pole, d))
+        return out
 
     def display_pole_objs(display):
         # 表示バス停が1つだけなら従来どおり素のポール（2文字記号や
         # 階層見出しは出さない）。複数なら各ポールにバス停名・
-        # 区別・記号の頭1文字を持たせ、まとめはバス停名見出しの
-        # 下に乗り場を並べる階層表示になる。
-        if len(display) < 2:
-            return [pole_obj(pole)
-                    for pole in sorted(bases[display[0]],
-                                       key=pole_sort_key)]
+        # 区別・記号の頭1文字・中心からの道のりを持たせ、まとめは
+        # バス停名見出しの下に乗り場を並べる階層表示になる。
+        display_bases = []
+        for pole, _d in display:
+            base = parent_of(pole)
+            if base not in display_bases:
+                display_bases.append(base)
+        if len(display_bases) < 2:
+            return [pole_obj(pole) for pole, _d in display]
         heads = {}
         used = set()
-        for member in display:
-            group = merge_by_member.get(member)
+        for member in display_bases:
             member_name = pole_info[bases[member][0]]["name"]
             main, own_variant = split_paren_name(member_name)
-            variant = (group["variant"].get(member, "")
-                       if group else own_variant)
-            sym = group["sym"].get(member, "") if group else ""
+            hints = label_hints.get(member) or {}
+            variant = hints.get("variant", own_variant)
+            sym = hints.get("sym", "")
             candidates = []
             if sym:
                 candidates.append(sym[0])
@@ -3536,49 +3386,51 @@ def main():
                              pick if not variant or pick != variant[0]
                              else "")
         pole_objs = []
-        order = 0
-        for member in display:
-            variant, sym = heads[member]
-            for pole in sorted(bases[member], key=pole_sort_key):
-                pole_objs.append(pole_obj(
-                    pole, variant=variant, sym=sym, order=order))
-                order += 1
+        for order, (pole, d) in enumerate(display):
+            variant, sym = heads[parent_of(pole)]
+            pole_objs.append(pole_obj(
+                pole, variant=variant, sym=sym, order=order,
+                walk_m=d))
         return pole_objs
 
-    center_bases = sorted(
-        {m for entry in index_stops
-         for m in (entry.get("memberIds") or [entry["id"]])},
-        key=base_sort_key)
-    for center in center_bases:
-        display = display_bases_for(center)
-        display_base_counts.append(len(display))
+    for center in sorted(in_pref_bases, key=base_sort_key):
+        display = display_poles_for(center)
+        display_pole_ids = {pole for pole, _d in display}
+        display_bases = []
+        for pole, _d in display:
+            base = parent_of(pole)
+            if base not in display_bases:
+                display_bases.append(base)
+        display_base_counts.append(len(display_bases))
         pole_objs = display_pole_objs(display)
         display_pole_counts.append(len(pole_objs))
         departures = sorted(
-            [d for m in display for d in shard_departures.get(m, [])],
+            [d for m in display_bases
+             for d in shard_departures.get(m, [])
+             if d["stopId"] in display_pole_ids],
             key=lambda d: (d["depSec"] if d["depSec"] is not None else 0,
                            d["trip"], d["idx"]))
         fares = {}
-        for m in display:
-            fares.update(shard_fares.get(m, {}))
-        group = merge_by_member.get(center)
+        for m in display_bases:
+            for key, destmap in shard_fares.get(m, {}).items():
+                if key.rsplit("|", 1)[-1] in display_pole_ids:
+                    fares[key] = destmap
         stop_obj = {
             "id": center,
-            "name": (group["name"] if group
-                     else pole_info[bases[center][0]]["name"]),
+            "name": pole_info[bases[center][0]]["name"],
             "poles": pole_objs,
         }
-        if len(display) > 1:
-            members_info = [member_info(m) for m in display]
+        if len(display_bases) > 1:
             stop_obj["merged"] = True
-            stop_obj["memberIds"] = display
+            stop_obj["memberIds"] = display_bases
             # 停留所ページは索引未取得でも、選んだバス停を先頭にし、
-            # 異なる名称のバス停名・距離を表示できるよう表示バス停
-            # 情報をシャードにも持たせる
-            stop_obj["members"] = members_info
-            stop_obj["distinctNames"] = len({
-                split_paren_name(m["name"])[0]
-                for m in members_info}) > 1
+            # バス停名・道のりを表示できるよう表示バス停情報を
+            # シャードにも持たせる。distinctNames は複数バス停の
+            # 併記では常に真（同一名称でもバス停名見出しと道のりを
+            # 出すため）。
+            stop_obj["members"] = [member_info(m)
+                                   for m in display_bases]
+            stop_obj["distinctNames"] = True
         shard_obj = {
             "serviceDate": target.isoformat(),
             "stop": stop_obj,
@@ -3608,9 +3460,6 @@ def main():
         "shardMaxBytes": max(shard_sizes) if shard_sizes else 0,
         "shardDepartures": shard_departure_total,
         "noServiceStops": sum(1 for e in index_stops if e["count"] == 0),
-        "nearbyCenters": len(nearby_by_center),
-        "nearbyMaxNeighbors": max(
-            (len(v) for v in nearby_by_center.values()), default=0),
         "displayMaxBases": max(display_base_counts, default=0),
         "displayMaxPoles": max(display_pole_counts, default=0),
     })
