@@ -559,10 +559,11 @@ def haversine_m(lat1, lon1, lat2, lon2):
 # （菊陽）と（菊陽コミュニティ）104mを統合し（熊本）は859m/962mで
 # 範囲外、花園（県道）-（市道）844mは統合しない）。
 MERGE_DISTANCE_M = 800
-# 500m以内で両方を通る系統が無いバス停同士の統合距離
-# （ユーザー指示2026-12-30）。連鎖で遠くまで広がらないよう、
-# 統合後の全ペアが500m以内かつ共通系統なしの場合だけ
-# （完全連結）近い順に統合する。
+# 500m以内で両方を通る系統が無いバス停を併せて表示する距離
+# （ユーザー指示2026-12-30）。固定グループにはせず、調べた
+# バス停を中心に、そこから500m以内のバス停だけを併せて表示する
+# 非推移的な方式（AB間300m・BC間400m・AC間650mなら、B中心では
+# AとC、A中心ではBのみ、C中心ではBのみ）。
 NEARBY_MERGE_DISTANCE_M = 500
 
 
@@ -573,14 +574,14 @@ def compute_stop_merges(bases, pole_info, manual_groups,
 
     bases: 基礎ID -> [ポールID]、pole_info: ポールID -> {name,lat,lon,...}。
     route_codes: 基礎ID -> {(事業者, 系統コード)}（全便分）。
-    in_pref_bases: 県内基礎ID集合（500m統合の対象範囲）。
+    in_pref_bases: 県内基礎ID集合（500m中心表示の対象範囲）。
     exclusions: 統合しない基礎IDペアのリスト（reference_stops.json
     mergeExclusions。石原（県道側）と石原（バイパス）は位置関係の
     都合で統合せず、石原（バイパス）と神園入口を統合する
     ユーザー指示2026-12-30）。
     count_by_base: 基礎ID -> 当日乗車可能便数（代表バス停の選定用）。
 
-    統合は次の3層。
+    固定統合は次の2層で、500m分は固定グループにしない。
     1. 括弧書きを除いた停留所名が同じ基礎ID同士で、ポール同士の
        最短直線距離が800m以内なら辺を張り、連結成分を統合する
        （一部だけ近い場合は800m範囲内の成分だけが統合される）。
@@ -595,19 +596,33 @@ def compute_stop_merges(bases, pole_info, manual_groups,
        菊水IC（菊水ＩＣ＋菊水インターチェンジ）・武蔵ヶ丘（熊本）
        （＋武蔵ヶ丘高速バス停前）の8グループ。熊本高専前(国道)・
        (市道)は半角括弧の括弧書き統合（81m）で既に統合される）。
-    3. 500m以内で両方を通る系統が無い組み合わせ（ユーザー指示
-       2026-12-30）。対象は県内の基礎IDで、桜町バスターミナル・
+    3. 500m以内で両方を通る系統が無いバス停（ユーザー指示
+       2026-12-30）。固定グループにはせず、調べたバス停（中心）
+       から500m以内のバス停を併せて表示する中心方式にする
+       （AB間300m・BC間400m・AC間650mなら、B中心ではAとC、
+       A中心ではBのみ、C中心ではBのみという非推移的な表示）。
+       中心・相手とも県内の基礎IDで、桜町バスターミナル・
        熊本駅前（専用タブを持つ中心停留所）と自作停留所
        （益城・人吉IC・八代IC・新八代駅東口。手動統合済み）は
-       除外し、系統が1つも無い基礎ID（運行なし）も対象にしない。
-       「系統」は事業者＋系統コードで判定するため、同じ系統の
-       隣接バス停（方向・パターン違いの route_id でも系統コードが
-       同じもの）は統合しない。統合は近いペアから順に、統合後の
-       グループ内の全ペアが500m以内かつ共通系統なし（完全連結）
-       の場合だけ行うため、500mずつの連鎖で遠くまで広がらない
-       （2026-12-30生成分では最大4基礎ID・直径500m以内）。
+       除外する。相手は系統が1つも無い基礎ID（運行なし）を
+       対象にしない。「系統」は事業者＋系統コードで判定し、
+       中心・相手それぞれの固定統合グループ全体の系統集合が
+       重ならない場合だけ対象にするため、同じ系統の隣接バス停
+       （方向・パターン違いの route_id でも系統コードが同じ
+       もの）は併せて表示しない。相手が固定統合グループの
+       一員なら、そのグループ全体を併せて表示する（同じ停留所
+       として統合済みのため）。石原（バイパス）と神園入口は
+       約91m・共通系統なしなので、互いを中心にすると相手が
+       出る。石原（県道側）と石原（バイパス）は除外ペアのため
+       互いに出ない。候補同士で、一方の系統集合が他方の部分集合
+       （完全一致含む。例: Eを通る系統は全てFも通る）場合は、
+       中心に近い方だけを表示する（ユーザー指示2026-12-30。
+       近い順に採用し、採用済み候補と部分集合関係にある遠い
+       候補は出さない）。
 
-    戻り値: [{name, members:[基礎ID], rep:代表基礎ID,
+    戻り値: (固定統合グループのリスト,
+             中心基礎ID -> [(相手基礎ID, 距離m)] 距離順)
+    固定統合グループは [{name, members:[基礎ID], rep:代表基礎ID,
               variant:{基礎ID:括弧内}, sym:{基礎ID:短縮記号},
               edges:[(基礎ID,基礎ID,距離m)]}]（2基礎ID以上の成分のみ）
     """
@@ -678,17 +693,30 @@ def compute_stop_merges(bases, pole_info, manual_groups,
             if d is not None:
                 edges.append((members[0], m, d))
             union(members[0], m)
-    # 3. 500m以内・共通系統なし（完全連結で近い順）
+    # 3. 500m以内・共通系統なし（中心方式。固定グループにしない）
+    nearby_by_center = {}
     if in_pref_bases is not None:
+        def synthetic_base(base):
+            return any(pole_info[p].get("synthetic")
+                       for p in bases[base])
+        # 相手側の対象（系統が無い基礎IDは併せて表示しない）
         targets = [
             base for base in bases
             if base in in_pref_bases
             and base not in TARGET_PARENTS
             and route_codes.get(base)
-            and not any(pole_info[p].get("synthetic")
-                        for p in bases[base])]
+            and not synthetic_base(base)]
         target_set = set(targets)
-        # ポール座標の格子索引で500m以内のペアだけ拾う
+        # 固定統合グループ全体の系統集合（中心・相手とも）
+        unit_routes = {}
+        for base in bases:
+            root = find(base)
+            if root not in unit_routes:
+                codes = set()
+                for m in members_of[root]:
+                    codes |= route_codes.get(m, set())
+                unit_routes[root] = codes
+        # ポール座標の格子索引で500m以内の相手だけ拾う
         cell_lat, cell_lon = 0.005, 0.006
         grid = {}
         for base in targets:
@@ -699,55 +727,57 @@ def compute_stop_merges(bases, pole_info, manual_groups,
                 key = (int(info["lat"] / cell_lat),
                        int(info["lon"] / cell_lon))
                 grid.setdefault(key, []).append(pole)
-        candidate_pairs = {}
-        for (gx, gy), poles in grid.items():
-            nearby = [q for dx in (-1, 0, 1) for dy in (-1, 0, 1)
-                      for q in grid.get((gx + dx, gy + dy), [])]
-            for pole in poles:
-                a = parent_of(pole)
-                for other in nearby:
-                    if pole >= other:
-                        continue
-                    b = parent_of(other)
-                    if a == b or b not in target_set:
-                        continue
-                    key = (a, b) if a < b else (b, a)
-                    if key in candidate_pairs:
-                        continue
-                    if frozenset(key) in excluded:
-                        continue
-                    if route_codes.get(a, set()) & route_codes.get(b, set()):
-                        continue
-                    d = base_dist(a, b)
-                    if d is not None and d <= NEARBY_MERGE_DISTANCE_M:
-                        candidate_pairs[key] = d
-        for (a, b), d in sorted(
-                candidate_pairs.items(),
-                key=lambda kv: (kv[1], kv[0][0], kv[0][1])):
-            ra, rb = find(a), find(b)
-            if ra == rb:
+        for center in bases:
+            if (center not in in_pref_bases
+                    or center in TARGET_PARENTS
+                    or synthetic_base(center)):
                 continue
-            # 完全連結: 統合後の全ペアが500m以内・共通系統なし・
-            # 除外ペアなしの場合だけ統合する（連鎖防止）
-            ok = True
-            for x in members_of[ra]:
-                for y in members_of[rb]:
-                    if frozenset((x, y)) in excluded:
-                        ok = False
-                        break
-                    if route_codes.get(x, set()) & route_codes.get(y, set()):
-                        ok = False
-                        break
-                    dd = base_dist(x, y)
-                    if dd is None or dd > NEARBY_MERGE_DISTANCE_M:
-                        ok = False
-                        break
-                if not ok:
-                    break
-            if not ok:
-                continue
-            edges.append((a, b, d))
-            union(a, b)
+            center_root = find(center)
+            center_codes = unit_routes.get(center_root, set())
+            candidates = {}
+            for pole in bases[center]:
+                info = pole_info[pole]
+                if info["lat"] is None or info["lon"] is None:
+                    continue
+                gx = int(info["lat"] / cell_lat)
+                gy = int(info["lon"] / cell_lon)
+                for dx in (-1, 0, 1):
+                    for dy in (-1, 0, 1):
+                        for other_pole in grid.get((gx + dx, gy + dy), []):
+                            other = parent_of(other_pole)
+                            if (other == center
+                                    or other not in target_set
+                                    or other in candidates
+                                    or find(other) == center_root):
+                                continue
+                            if frozenset((center, other)) in excluded:
+                                continue
+                            if center_codes & unit_routes.get(
+                                    find(other), set()):
+                                continue
+                            d = base_dist(center, other)
+                            if (d is not None
+                                    and d <= NEARBY_MERGE_DISTANCE_M):
+                                candidates[other] = d
+            if candidates:
+                # 候補同士で系統集合が部分集合関係（完全一致含む）の
+                # 場合は中心に近い方だけを表示する（ユーザー指示
+                # 2026-12-30。D中心でE・Fが500m以内にあり、Eを通る
+                # 系統が全てFも通るなら近い方のみ）。近い順に採用し、
+                # 採用済み候補と部分集合関係にある遠い候補は出さない。
+                kept = []
+                kept_codes = []
+                for other, d in sorted(
+                        candidates.items(),
+                        key=lambda kv: (kv[1], kv[0])):
+                    codes = unit_routes.get(find(other), set())
+                    if any(codes <= kc or kc <= codes
+                           for kc in kept_codes):
+                        continue
+                    kept.append((other, d))
+                    kept_codes.append(codes)
+                if kept:
+                    nearby_by_center[center] = kept
     comps = {}
     for base in bases:
         comps.setdefault(find(base), []).append(base)
@@ -769,12 +799,11 @@ def compute_stop_merges(bases, pole_info, manual_groups,
                 "variant", variant_by_base[m]) for m in members}
             sym = {m: (labels.get(m) or {}).get("sym", "")
                    for m in members}
-            # 手動統合の表示順は members 指定順（自作停留所を先に）。
-            # 500m統合で後から加わった基礎IDはその後ろに付ける
+            # 手動統合の表示順は members 指定順（自作停留所を先に）
             order = [m for m in manual.get("members", []) if m in members]
             members = order + [m for m in members if m not in order]
         elif distinct:
-            # 異なるバス停名の統合（500m統合）。代表は当日便数が
+            # 異なるバス停名の固定統合。代表は当日便数が
             # 最も多いバス停（同数なら基礎ID順）で、検索・まとめは
             # 統合元バス停ごとに展開されるため代表名は既定表示用。
             # 記号の頭1文字はバス停名の頭文字（重なる場合は
@@ -805,7 +834,7 @@ def compute_stop_merges(bases, pole_info, manual_groups,
         })
     out.sort(key=lambda g: min((d for _a, _b, d in g["edges"]),
                                default=0))
-    return out
+    return out, nearby_by_center
 
 
 # 上り／下り判定（ユーザー指示2026-12-27。統合停留所への適用と
@@ -2477,7 +2506,7 @@ def main():
     shard_departures = {}  # 基礎ID -> [departure, ...]（県内分のみ後段で絞る）
     shard_fares = {}      # 基礎ID -> {"<op>:<rid>|<pole>": {dest: 円}}
     count_by_base = {}    # 基礎ID -> 当日乗車可能便数（GTFS＋参考行）
-    base_route_codes = {}  # 基礎ID -> {(事業者, 系統コード)}（全便、500m統合用）
+    base_route_codes = {}  # 基礎ID -> {(事業者, 系統コード)}（全便、500m中心表示用）
     pole_dir_evidence = {}  # ポール -> [上り証拠便数, 下り証拠便数]（全便）
     pole_sakura_distances = {}  # ポール -> [桜町までのseq差]（全便）
     yamabiko_fares_by_pole = {}  # やまびこ号途中発運賃（産交 fare_rules）
@@ -2573,7 +2602,7 @@ def main():
         for r in stop_time_rows:
             tid = r["trip_id"]
             if tid in trips_all:
-                # 500m統合用: 基礎IDごとに停車する系統コードを集める
+                # 500m中心表示用: 基礎IDごとに停車する系統コードを集める
                 # （全便分。方向・パターン違いは同じ系統コードになる）
                 code = route_code.get(trips_all[tid]["route_id"], "")
                 if code:
@@ -3038,11 +3067,12 @@ def main():
             in_pref_bases.add(base)
             if not all(flags):
                 mixed_bases.append(base)
-    # 隣接停留所の統合（括弧書き800m以内＋手動統合＋500m以内で
-    # 共通系統なし。2026-12-30ユーザー指示で500m統合を追加）。
+    # 隣接停留所の統合（括弧書き800m以内＋手動統合）と、500m以内で
+    # 共通系統が無いバス停を調べたバス停中心に併せて表示する相手の
+    # 計算（2026-12-30ユーザー指示。500m分は固定グループにしない）。
     # 統合成分のどれか1基礎IDが県内なら成分全体を県内として扱い、
     # 参考行複製も成分内の全基礎ID分を作る。
-    stop_merges = compute_stop_merges(
+    stop_merges, nearby_by_center = compute_stop_merges(
         bases, pole_info,
         reference_stops_data().get("manualMergeGroups"),
         route_codes=base_route_codes,
@@ -3060,19 +3090,21 @@ def main():
         if group["rep"] not in seen_reps:
             seen_reps.add(group["rep"])
             merged_groups.append(group)
-    # 500m統合でグループ数が数百件になるため、ログは件数と
-    # 最大グループだけにする（全件は stops-index.json で確認できる）
     print(f"merged stops: groups={len(merged_groups)} "
           f"members={sum(len(g['members']) for g in merged_groups)} "
           f"max-members={max((len(g['members']) for g in merged_groups), default=0)}",
           file=sys.stderr)
-    for group in merged_groups:
-        if "101261" in group["members"] or "101259" in group["members"]:
-            print("merged stop: " + group["name"] + " <- " + ", ".join(
-                f"{pole_info[bases[m][0]]['name']}[{m}]"
-                for m in group["members"]) + " edges=" + ", ".join(
-                f"{a}-{b}:{d:.0f}m" for a, b, d in group["edges"]),
-                file=sys.stderr)
+    nearby_counts = [len(v) for v in nearby_by_center.values()]
+    print(f"nearby centers: centers={len(nearby_by_center)} "
+          f"max-neighbors={max(nearby_counts, default=0)} "
+          f"total-pairs={sum(nearby_counts)}",
+          file=sys.stderr)
+    for center in ("101259", "101261", "101826"):
+        print(f"nearby center {pole_info[bases[center][0]]['name']}"
+              f"[{center}]: " + ", ".join(
+                  f"{pole_info[bases[o][0]]['name']}[{o}]:{d:.0f}m"
+                  for o, d in nearby_by_center.get(center, [])),
+              file=sys.stderr)
     # 上り／下り判定（非統合2ポール＋統合停留所。県内停留所だけ
     # 数える。証拠判定できない2ポールは桜町までのバス停数が
     # 少ない方を上りとする）
@@ -3423,8 +3455,13 @@ def main():
           f"(gzip {len(gzip.compress(trips_all_raw, 9))} bytes), "
           f"trips={len(all_trip_objs)}")
 
-    # シャード（県内全基礎ID分。当日便が無い停留所も空の発車一覧で
-    # 出す）。古い stops/ が残らないよう生成時に掃除する。
+    # シャード（中心バス停ごとに1ファイル。当日便が無い停留所も
+    # 空の発車一覧で出す）。表示範囲は中心バス停で決まる:
+    # 中心の固定統合グループ全体＋中心から500m以内で共通系統が
+    # 無い相手バス停（相手が固定統合グループの一員ならその
+    # グループ全体）。固定グループではないため、A中心とB中心で
+    # 表示範囲が違う（非推移的。ユーザー指示2026-12-30）。
+    # 古い stops/ が残らないよう生成時に掃除する。
     stops_dir = os.path.join(out_dir, "stops")
     if os.path.isdir(stops_dir):
         shutil.rmtree(stops_dir)
@@ -3432,26 +3469,116 @@ def main():
     shard_sizes = []
     shard_gzip_total = 0
     shard_departure_total = 0
-    for entry in index_stops:
-        base = entry["id"]
-        members = entry.get("memberIds") or [base]
+    display_base_counts = []
+    display_pole_counts = []
+
+    def member_info(member):
+        member_name = pole_info[bases[member][0]]["name"]
+        return {
+            "id": member,
+            "name": member_name,
+            "kana": kana_by_name.get(member_name, ""),
+            "count": count_by_base.get(member, 0),
+            "ops": [op for op in OPERATOR_INFO
+                    if any(op in pole_info[p]["ops"]
+                           for p in bases[member])],
+            "aliases": [{"name": alias, "kana": ""}
+                        for alias in manual_aliases.get(member, [])],
+        }
+
+    def display_bases_for(center):
+        group = merge_by_member.get(center)
+        unit = list(group["members"]) if group else [center]
+        ordered = [center] + [m for m in unit if m != center]
+        seen = set(ordered)
+        for other, _d in nearby_by_center.get(center, []):
+            other_group = merge_by_member.get(other)
+            other_unit = (list(other_group["members"])
+                          if other_group else [other])
+            if any(m in seen for m in other_unit):
+                continue
+            ordered.extend(other_unit)
+            seen.update(other_unit)
+        return ordered
+
+    def display_pole_objs(display):
+        # 表示バス停が1つだけなら従来どおり素のポール（2文字記号や
+        # 階層見出しは出さない）。複数なら各ポールにバス停名・
+        # 区別・記号の頭1文字を持たせ、まとめはバス停名見出しの
+        # 下に乗り場を並べる階層表示になる。
+        if len(display) < 2:
+            return [pole_obj(pole)
+                    for pole in sorted(bases[display[0]],
+                                       key=pole_sort_key)]
+        heads = {}
+        used = set()
+        for member in display:
+            group = merge_by_member.get(member)
+            member_name = pole_info[bases[member][0]]["name"]
+            main, own_variant = split_paren_name(member_name)
+            variant = (group["variant"].get(member, "")
+                       if group else own_variant)
+            sym = group["sym"].get(member, "") if group else ""
+            candidates = []
+            if sym:
+                candidates.append(sym[0])
+            if variant:
+                candidates.append(variant[0])
+            candidates.extend(ch for ch in main if ch.strip())
+            if not candidates:
+                candidates = ["－"]
+            pick = next((ch for ch in candidates if ch not in used),
+                        candidates[0])
+            used.add(pick)
+            # 頭1文字が区別の1文字目と一致する場合は sym 不要
+            # （フロントが variant から取る）。違う場合だけ sym で渡す
+            heads[member] = (variant,
+                             pick if not variant or pick != variant[0]
+                             else "")
+        pole_objs = []
+        order = 0
+        for member in display:
+            variant, sym = heads[member]
+            for pole in sorted(bases[member], key=pole_sort_key):
+                pole_objs.append(pole_obj(
+                    pole, variant=variant, sym=sym, order=order))
+                order += 1
+        return pole_objs
+
+    center_bases = sorted(
+        {m for entry in index_stops
+         for m in (entry.get("memberIds") or [entry["id"]])},
+        key=base_sort_key)
+    for center in center_bases:
+        display = display_bases_for(center)
+        display_base_counts.append(len(display))
+        pole_objs = display_pole_objs(display)
+        display_pole_counts.append(len(pole_objs))
         departures = sorted(
-            [d for m in members for d in shard_departures.get(m, [])],
+            [d for m in display for d in shard_departures.get(m, [])],
             key=lambda d: (d["depSec"] if d["depSec"] is not None else 0,
                            d["trip"], d["idx"]))
         fares = {}
-        for m in members:
+        for m in display:
             fares.update(shard_fares.get(m, {}))
-        stop_obj = {"id": base, "name": entry["name"],
-                    "poles": entry["poles"]}
-        if entry.get("merged"):
+        group = merge_by_member.get(center)
+        stop_obj = {
+            "id": center,
+            "name": (group["name"] if group
+                     else pole_info[bases[center][0]]["name"]),
+            "poles": pole_objs,
+        }
+        if len(display) > 1:
+            members_info = [member_info(m) for m in display]
             stop_obj["merged"] = True
-            stop_obj["memberIds"] = members
-            # 停留所ページは索引未取得でも、選んだ統合元バス停を
-            # 先頭にし、異なる名称のバス停名・距離を表示できるよう
-            # 統合元情報をシャードにも持たせる
-            stop_obj["members"] = entry.get("members") or []
-            stop_obj["distinctNames"] = bool(entry.get("distinctNames"))
+            stop_obj["memberIds"] = display
+            # 停留所ページは索引未取得でも、選んだバス停を先頭にし、
+            # 異なる名称のバス停名・距離を表示できるよう表示バス停
+            # 情報をシャードにも持たせる
+            stop_obj["members"] = members_info
+            stop_obj["distinctNames"] = len({
+                split_paren_name(m["name"])[0]
+                for m in members_info}) > 1
         shard_obj = {
             "serviceDate": target.isoformat(),
             "stop": stop_obj,
@@ -3461,15 +3588,10 @@ def main():
         raw_shard = json.dumps(
             shard_obj, ensure_ascii=False,
             separators=(",", ":")).encode("utf-8")
-        # 統合前の基礎IDでも同じシャードを開けるようにする
-        # （検索で選んだ統合元バス停・旧URL・お気に入り・最近見た
-        # 停留所。フロントは開いた基礎IDを選んだバス停として保持し、
-        # そのバス停の乗り場をまとめ・タブの先頭に出す）
-        for member in members:
-            with open(os.path.join(stops_dir, f"{member}.json"), "wb") as f:
-                f.write(raw_shard)
-            shard_sizes.append(len(raw_shard))
-            shard_gzip_total += len(gzip.compress(raw_shard, 9))
+        with open(os.path.join(stops_dir, f"{center}.json"), "wb") as f:
+            f.write(raw_shard)
+        shard_sizes.append(len(raw_shard))
+        shard_gzip_total += len(gzip.compress(raw_shard, 9))
         shard_departure_total += len(departures)
     shard_sizes_sorted = sorted(shard_sizes)
     stats["arbitrary"].update({
@@ -3486,6 +3608,11 @@ def main():
         "shardMaxBytes": max(shard_sizes) if shard_sizes else 0,
         "shardDepartures": shard_departure_total,
         "noServiceStops": sum(1 for e in index_stops if e["count"] == 0),
+        "nearbyCenters": len(nearby_by_center),
+        "nearbyMaxNeighbors": max(
+            (len(v) for v in nearby_by_center.values()), default=0),
+        "displayMaxBases": max(display_base_counts, default=0),
+        "displayMaxPoles": max(display_pole_counts, default=0),
     })
     print(f"wrote {stops_dir}/: files={len(shard_sizes)} "
           f"bytes={sum(shard_sizes)} (gzip合計 {shard_gzip_total} bytes), "
