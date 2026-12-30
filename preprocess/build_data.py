@@ -1940,6 +1940,11 @@ def service_badge_gtfs(route_long, headsign, stop_names_after, operator_name):
 def service_badge_reference(id_key, bt, stop_names):
     """参考行の種別バッジ（スペース版 serviceBadgeForReference 移植）。"""
     if id_key in ("nishitetsu-hinokuni", "nishitetsu-hinokuni-return"):
+        # 各停は松の本・帯山中学前・西原に停まる便（植木ICには
+        # 停まらない）。従来は各停にもスーパーノンストップが
+        # 付いていた（2026-12-31修正）。
+        if any(n == "松の本" for n in stop_names):
+            return "各停"
         return "植木IC経由" if any(n == "植木IC" for n in stop_names) else "スーパーノンストップ"
     if id_key == "nanpu":
         return "各停" if bt == NANPU_KAKUTEI_BT else "ノンストップ"
@@ -2310,8 +2315,16 @@ def load_reference_extra_routes():
     return routes
 
 
-def extra_route_pattern_ok(pattern, target):
+def extra_route_pattern_ok(pattern, target, id_key=None):
     weekend = is_weekend_pattern(target)
+    if id_key == "nishitetsu-hinokuni-return":
+        # ひのくに号復路も往路参考行と同じく、年末年始
+        # （12/29〜1/3）は土日祝パターンを強制する。12/31・1/1の
+        # 復路欠便割当は未確定のため土日祝セットを表示する。
+        # 従来はこの強制が無く、平日の12/29〜31に平日セットが
+        # 出ていた（2026-12-31修正）。
+        weekend = weekend or target.strftime("%Y%m%d") in \
+            HINOKUNI_YEAR_END_WEEKEND_DATES
     if pattern in (None, "daily"):
         return True
     if pattern == "weekday":
@@ -2490,7 +2503,8 @@ def build_reference_canonical(target, yamabiko_gtfs_present=False):
             # 到着日（target）の正本として前日出発分を入れる
             dep_date = (target - datetime.timedelta(days=1)
                         if route.get("arrivalNextDay") else target)
-            if not extra_route_pattern_ok(trip.get("pattern"), dep_date):
+            if not extra_route_pattern_ok(trip.get("pattern"), dep_date,
+                                          id_key):
                 continue
             stops_in = [st for st in trip.get("stops") or []
                         if st.get("t")]
