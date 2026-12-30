@@ -3271,7 +3271,6 @@ def main():
                 "platform": pole_def.get("platform", "") or "",
                 "ops": set(src["ops"]),
                 "label": pole_def.get("label", "") or "",
-                "dirLabel": pole_def.get("dirLabel", "") or "",
                 "sym": pole_def.get("sym", "") or "",
                 "arrivalOnly": bool(pole_def.get("arrivalOnly")),
                 "reconstructed": True,
@@ -3529,14 +3528,12 @@ def main():
         # 自作停留所（益城・人吉IC・八代IC・新八代駅東口）の方面ラベル。GTFSポールには無い
         if info.get("direction"):
             obj["direction"] = info["direction"]
-        # 乗り場再構成ポールの乗り場名・方面ラベル・記号
-        # （植木ＩＣの一般／高速バス区別、山鹿・本渡バスセンター・
-        # 南熊本駅前・南熊本の番号乗り場の方面。フロントはタブ・
-        # 見出しに使う）
+        # 乗り場再構成ポールの乗り場名・記号
+        # （植木ＩＣの一般／高速バス区別等。方面表示は説明文を
+        # そのまま出さず、フロントが他の停留所と同じ一般ルールで
+        # 計算する。2026-12-31 ユーザー指示）
         if info.get("label"):
             obj["label"] = info["label"]
-        if info.get("dirLabel"):
-            obj["dirLabel"] = info["dirLabel"]
         if info.get("sym") and variant is None:
             obj["sym"] = info["sym"]
         # 上り／下り（判定できた場合のみ。2ポールはまとめ／

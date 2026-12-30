@@ -7514,10 +7514,10 @@ if (typeof document !== "undefined") {
             ? arrivals.filter((d) => d.stopId === pole.id)
             : deps.filter((d) => d.stopId === pole.id);
           const { picked } = pickStopSummary(group, nowUnix, limit);
-          const label = pole.dirLabel || (arrivalOnly
+          const label = arrivalOnly
             ? "降車専用"
             : directionLabel(group, tripsAll.stopNames) ||
-              pole.direction || "");
+              pole.direction || "";
           const mapUrl = googleMapsUrl(pole.lat, pole.lon);
           const platformLabel = polePlatformLabel(pole) ||
             (pole.label ? String(pole.label) : "");
@@ -7593,10 +7593,10 @@ if (typeof document !== "undefined") {
         const arrivalOnly = isArrivalOnlyPole(pole, arrivalOnlyIds);
         const group = deps.filter((d) => d.stopId === pole.id);
         const groupArr = arrivals.filter((d) => d.stopId === pole.id);
-        const label = pole.dirLabel || (arrivalOnly
+        const label = arrivalOnly
           ? "降車専用"
           : directionLabel(group, tripsAll.stopNames) ||
-            pole.direction || "");
+            pole.direction || "";
         const mapUrl = googleMapsUrl(pole.lat, pole.lon);
         const { html, anchorDep } = allRowsHtml(
           group, groupArr, nowUnix, dayStart, {});
