@@ -250,7 +250,7 @@
   @media (min-width: 640px) { .chunk .dest { font-size: 0.8125rem; } }
   @media (min-width: 1024px) { .chunk .dest { font-size: 0.9375rem; } }
   /* のりば表示はまとめタブのレール(.pf-rail)と同じ表示方法・文字サイズ
-     (大きな数字の下に「番のりば」)。チャンク行の高さ(2.5rem)に収めるため
+     (大きな数字の下に「のりば」)。チャンク行の高さ(2.5rem)に収めるため
      上下パディングなしで中央配置する */
   .chunk-pf { flex: 0 0 auto; width: 2.25rem; height: 2.5rem; display: flex; flex-direction: column; align-items: center; justify-content: center; text-align: center; }
   @media (min-width: 420px) { .chunk-pf { width: 2.5rem; } }
@@ -753,6 +753,184 @@
   .tab-scroll:disabled { opacity: 0.35; cursor: default; }
   #debug-banner { display: flex; align-items: center; gap: 0.625rem; background: var(--accent-solid); color: var(--on-accent); font-size: 0.8125rem; font-weight: 700; padding: 0.375rem 0.625rem; border-radius: 0.375rem; margin-bottom: 0.375rem; }
   #debug-exit { margin-left: auto; background: var(--bg); color: var(--text); border: 1px solid var(--border); border-radius: 0.375rem; padding: 0.25rem 0.625rem; font-size: 0.75rem; font-weight: 700; }
+
+  /* ===== 見た目（2026-12-30 ユーザー採用の試作を正式適用） =====
+     配置・余白・文字サイズ・情報量は従来のまま、色・角丸・影・
+     見出し階層・バッジ質感だけを整える。角丸は控えめ（タブ・
+     ボタン・バッジ6px、カード6px、レール・入力欄5px、系統
+     チップ3px、事業者チップ4px、詳細パネル8px）。遅れtier・
+     深夜バス・点滅など機能的な色分けの意味は変えない。新規
+     アニメーションはボタンのhover遷移のみでマーキー描画負荷に
+     影響しない。ヘッダーの backdrop-filter（ぼかし）は
+     スクロール時の描画コスト増を避けるため入れず、不透明の
+     淡い色味で分離する。 */
+  :root {
+    --bg: #0d1017;
+    --surface: #151a23;
+    --surface-raised: #1d2431;
+    --text: #f4f1e8;
+    --dim: #a7aeb8;
+    --border: #262e3c;
+    --separator: #3d4657;
+    --accent: #e0aa3e;
+    --accent-solid: #e0aa3e;
+    --radius: 6px;
+    --card-bg: linear-gradient(180deg, rgba(255,255,255,.035), rgba(255,255,255,0) 55%), var(--surface);
+    --chip-bg: color-mix(in srgb, var(--accent) 14%, transparent);
+    --chip-border: color-mix(in srgb, var(--accent) 38%, transparent);
+    --shadow: 0 10px 28px rgba(0,0,0,.38), 0 2px 8px rgba(0,0,0,.28);
+    --shadow-sm: 0 4px 14px rgba(0,0,0,.30);
+  }
+  html[data-theme="light"] {
+    --bg: #f4f2ec;
+    --surface: #fffdf8;
+    --surface-raised: #efe9dc;
+    --text: #1c1e22;
+    --dim: #5d646d;
+    --border: #ddd6c6;
+    --separator: #b6ad97;
+    --accent: #8a6408;
+    --accent-solid: #e7b83d;
+    --card-bg: linear-gradient(180deg, rgba(255,255,255,.9), rgba(255,255,255,0) 55%), var(--surface);
+    --shadow: 0 10px 28px rgba(90,72,20,.14), 0 2px 8px rgba(90,72,20,.10);
+    --shadow-sm: 0 4px 14px rgba(90,72,20,.12);
+  }
+  body {
+    background:
+      radial-gradient(120% 34rem at 50% -8rem,
+        color-mix(in srgb, var(--accent) 9%, transparent), transparent 62%),
+      var(--bg);
+  }
+  /* ヘッダー: 不透明の淡い色味＋影で本文と分離（高さ・配置は不変） */
+  header {
+    background: color-mix(in srgb, var(--bg) 94%, var(--accent));
+    border-bottom-color: color-mix(in srgb, var(--accent) 26%, var(--border));
+    box-shadow: 0 6px 20px rgba(0,0,0,.22);
+  }
+  #clock { letter-spacing: .02em; }
+  /* タブ・ボタン: 小さな角丸＋選択中はグラデーションと影 */
+  .chip, #theme-btn, #legend-toggle, #debug-btn, #detail-close,
+  .rank-explain-toggle, .pole-map {
+    border-radius: 6px;
+    transition: background-color .16s ease, color .16s ease,
+      border-color .16s ease, box-shadow .16s ease;
+  }
+  .chip.rank-filter-toggle { border-radius: 6px; }
+  .chip.active, #debug-btn.on {
+    background: linear-gradient(180deg,
+      color-mix(in srgb, var(--accent-solid) 88%, #fff),
+      var(--accent-solid));
+    border-color: transparent;
+    box-shadow: 0 4px 14px color-mix(in srgb, var(--accent) 38%, transparent);
+  }
+  #refresh {
+    border-radius: 6px;
+    background: linear-gradient(180deg,
+      color-mix(in srgb, var(--accent-solid) 88%, #fff),
+      var(--accent-solid));
+    box-shadow: 0 4px 14px color-mix(in srgb, var(--accent) 34%, transparent);
+    transition: box-shadow .16s ease, filter .16s ease;
+  }
+  @media (hover: hover) {
+    .chip:not(.active):hover, #theme-btn:hover, #legend-toggle:hover,
+    #debug-btn:hover, #detail-close:hover, .rank-explain-toggle:hover {
+      border-color: var(--chip-border);
+      color: var(--text);
+    }
+    #refresh:hover { filter: brightness(1.06); }
+    .crow:hover, .chunk:hover, .tchunk:hover, .row:hover,
+    .rank-row-tap:hover, .stop-result:hover {
+      background: color-mix(in srgb, var(--accent) 5%, transparent);
+    }
+  }
+  button:focus-visible, a:focus-visible, input:focus-visible,
+  select:focus-visible, summary:focus-visible {
+    outline: 2px solid var(--accent);
+    outline-offset: 2px;
+  }
+  /* のりばセクション・行先グループ: カード質感（余白は不変） */
+  .pf-section, .feat-group, .member-section, .pole-block {
+    background: var(--card-bg);
+  }
+  .pf-rail, .pole-badge, .chunk-pf {
+    background: linear-gradient(180deg,
+      color-mix(in srgb, var(--accent) 12%, transparent),
+      color-mix(in srgb, var(--accent) 4%, transparent));
+    border-radius: 5px;
+  }
+  .pole-head, .member-head {
+    background: linear-gradient(90deg,
+      color-mix(in srgb, var(--accent) 10%, var(--surface)),
+      var(--surface) 62%);
+  }
+  .pole-sym {
+    background: var(--chip-bg);
+    border: 1px solid var(--chip-border);
+    border-radius: 4px;
+  }
+  /* 見出し階層: 左のアクセントバー（inset影なので配置不変） */
+  .feat-head, .stop-section-head, .rank-head h2, .stop-page-head h2 {
+    box-shadow: inset 4px 0 0 var(--accent);
+    padding-left: .5rem;
+    margin-left: -.5rem;
+  }
+  .feat-group h3, .member-name { letter-spacing: .01em; }
+  /* 系統チップ・バッジ: 淡い塗り＋細枠＋角丸 */
+  .route-chip, .seg-chip, .mini-chip {
+    background: var(--chip-bg);
+    border: 1px solid var(--chip-border);
+    border-radius: 3px;
+  }
+  .seg-chip .seg + .seg { border-left-color: var(--chip-border); }
+  .badge-outline, .cont-badge, .bt-chip, .rt-badge, .c-rt,
+  .arr-badge, .rank-running, .rank-ref-badge, .d-badge,
+  .stop-op-chip, .departed-badge, .next-chip, .late-badge,
+  .alert-chip, .c-alert, .delay-chip, .c-delay {
+    border-radius: 6px;
+  }
+  .op-chip {
+    border-color: color-mix(in srgb, var(--text) 55%, transparent);
+    border-radius: 4px;
+    background: color-mix(in srgb, var(--text) 4%, transparent);
+  }
+  .tier-xs, .tier-sm, .tier-md, .tier-lg { border-radius: 3px; }
+  .next-frame, .emph-soon, .emph-maybe { border-radius: 5px; }
+  /* カード・パネル類 */
+  .caution, .alert-box, .fav-notice, .rank-filter-panel,
+  .rank-explain, .legend-sample, .legend-details {
+    background: var(--card-bg);
+    box-shadow: var(--shadow-sm);
+  }
+  .detail-panel { box-shadow: var(--shadow); }
+  @media (min-width: 640px) {
+    .detail-panel { border-radius: 8px; overflow: hidden; }
+  }
+  .rank-date-input, .rank-filter-search {
+    border-radius: 5px;
+    background: var(--surface);
+  }
+  .rank-filter-option.active {
+    background: color-mix(in srgb, var(--accent) 9%, transparent);
+    border-radius: 4px;
+  }
+  .stop-result { border-radius: 5px; }
+  footer { border-top-color: color-mix(in srgb, var(--accent) 22%, var(--border)); }
+  /* まとめタブの種別バッジ（特快・SNS・植木IC・各停等）は愛称名の
+     直下に置く2段表示（2026-12-30 ユーザー指示）。深夜バスだけの
+     場合は従来の横並び。行の高さは時刻2段分のまま変わらない */
+  .crow .seg-chip:has(> .seg.b:not(.late)) {
+    flex-direction: column;
+    align-items: stretch;
+    text-align: center;
+  }
+  .crow .seg-chip:has(> .seg.b:not(.late)) .seg + .seg {
+    border-left: none;
+    border-top: 1px solid var(--chip-border);
+  }
+  @media (prefers-reduced-motion: reduce) {
+    .chip, #theme-btn, #legend-toggle, #debug-btn, #detail-close,
+    .rank-explain-toggle, .pole-map, #refresh { transition: none; }
+  }
 </style>
 </head>
 <body>
@@ -898,10 +1076,10 @@
       <h4>系統・のりば・運行会社・種別・連続運行</h4>
       <div class="legend-item wide">
         <div class="legend-sample legend-flex">
-          <span class="pole-badge"><span class="num tnum">7</span><span class="cap">番のりば</span></span>
+          <span class="pole-badge"><span class="num tnum">7</span><span class="cap">のりば</span></span>
           <span class="route-chip">ひのくに号</span>
           <span class="badge-outline">植木IC経由</span>
-          <span class="chunk-pf"><span class="num tnum">7</span><span class="cap">番のりば</span></span>
+          <span class="chunk-pf"><span class="num tnum">7</span><span class="cap">のりば</span></span>
           <span class="mini-chip route">AP-1</span>
           <span class="tokkai">特快</span>
           <span class="late-badge">深夜バス</span>
@@ -928,7 +1106,7 @@
       <h4>主な行先チャンクと乗り換え（特快）チャンク</h4>
       <div class="legend-item wide">
         <div class="legend-sample">
-          <div class="chunk"><span class="chunk-pf"><span class="num tnum">6</span><span class="cap">番のりば</span></span><span class="mini-chip route">空港リムジン</span><span class="mq dest"><span class="mq-inner">阿蘇くまもと空港</span></span><span class="chunk-status"><span class="c-delay tier-sm">7分遅れ</span></span><span class="tlabel">発車</span><div class="time-stack chunk-time"><div class="ts-line"><span class="vlabel">定刻</span><span class="ts-sched tnum thin-strike">13:00</span></div><div class="ts-line2"><span class="vlabel">予測</span><span class="ts-pred tnum tier-sm">13:07</span></div></div><span class="tlabel">到着</span><div class="arr-stack"><div class="arr-line"><span class="vlabel">定刻</span><span class="tnum thin-strike">13:35</span></div><div class="arr-line pred"><span class="vlabel">予測</span><span class="tnum">13:42</span></div></div></div>
+          <div class="chunk"><span class="chunk-pf"><span class="num tnum">6</span><span class="cap">のりば</span></span><span class="mini-chip route">空港リムジン</span><span class="mq dest"><span class="mq-inner">阿蘇くまもと空港</span></span><span class="chunk-status"><span class="c-delay tier-sm">7分遅れ</span></span><span class="tlabel">発車</span><div class="time-stack chunk-time"><div class="ts-line"><span class="vlabel">定刻</span><span class="ts-sched tnum thin-strike">13:00</span></div><div class="ts-line2"><span class="vlabel">予測</span><span class="ts-pred tnum tier-sm">13:07</span></div></div><span class="tlabel">到着</span><div class="arr-stack"><div class="arr-line"><span class="vlabel">定刻</span><span class="tnum thin-strike">13:35</span></div><div class="arr-line pred"><span class="vlabel">予測</span><span class="tnum">13:42</span></div></div></div>
           <div class="transfer-head">桜町バスターミナルで乗り換え（特快）</div>
           <div class="tchunk"><span class="bt-chip">桜町BT発</span><span class="mini-chip route">空港リムジン</span><span class="tokkai">特快</span><span class="mq dest"><span class="mq-inner">阿蘇くまもと空港</span></span><span class="tlabel">発車</span><div class="time-stack chunk-time single"><div class="ts-line"><span class="vlabel">定刻</span><span class="ts-sched tnum">13:25</span></div><div class="ts-line2"></div></div><span class="tlabel">到着</span><div class="arr-stack"><div class="arr-line tall"><span class="vlabel">定刻</span><span class="tnum">14:10</span></div></div></div>
         </div>
@@ -971,7 +1149,7 @@
           <p><strong>すべて・のりば別：</strong>1日全便。開いた時は定刻順の最初の未発車位置から。全便発車後は末尾に最終便案内。</p>
           <p><strong>その他の停留所：</strong>ヘッダーの「停留所検索」から停留所名・読みで検索。お気に入り（最大10件）と最近見た停留所（5件）を端末に保存し、前回開いていた停留所を復元します。まとめは乗り場（ポール）ごとに記号（A・B・C…。ポール2つの停留所で桜町バスターミナル・熊本駅前方面が判定できる場合は「上」「下」、ポールごとのタブでは「上り」「下り」。両方向とも中心経由で判定できない場合は桜町バスターミナルまでのバス停数が少ない方を上りとします。判定できない郊外同士・環状／循環などはA・Bのまま）と方向ラベルで分け、表示便数はポール数で変わります（発車予測5分以内は全部表示）。括弧書きで区別され隣接する停留所（楠団地・熊日前など、ポール同士800m以内）は1停留所に統合し、記号は括弧内の一文字目＋その停留所内のポール記号の2文字（例: 二A・楡A。上り／下りが判定できたポールは二上・楡下のように2文字目が「上」「下」。ポールごとのタブでは括弧内そのまま＋上り／下り）で表示します。人吉IC・八代IC・宇土市役所前・新八代駅（東口／西口）や、駅前・駅北口・駅南口・駅入口などで隣接する原水駅・光の森駅・長陽駅・水前寺駅・一勝地駅・宇土駅・大津駅・高森駅も同じ2文字記号（前A・北A・南A、上り／下りが判定できれば前上・北下など）で一体表示し、ポールごとのタブでは駅前・駅北口などそのまま＋上り／下りを表示します。両方に停まる路線が存在しない国立病院・再春医療センター・天草中央総合病院・南熊本・藤崎宮前・阿蘇プラザホテル・菊水IC（菊水インターチェンジと統合）・武蔵ヶ丘（熊本）（武蔵ヶ丘高速バス停前と統合。武蔵ヶ丘（菊陽）側とは別停留所）も同じ方式で統合し、記号は前／構・前／－・駅／－・玄／－・高／イ・熊／高の頭1文字＋ポール記号の2文字、ポールごとのタブでは前・構内・駅前・駅・玄関前・無印・高速バス・インターチェンジ・熊本・高速バス停前と区別します。大津駅には肥後大津駅も含みます（記号は肥Aなど）。異なるバス停名で統合している場合は、検索画面に統合元のバス停ごとに出ます（例: 原水駅前・原水駅北口・原水駅（終点）。当日便数・事業者は統合元分）。括弧書きだけが違う同名統合（楠団地など）は検索1件のままです。停留所ページでは選んだバス停の乗り場がまとめ・のりばごとのタブの先頭に出て、違う名称のバス停にはバス停名と、選んだバス停からの距離（乗り場同士の最短直線距離「約○m」）を表示します。桜町バスターミナル・熊本駅前ののりば別タブと同じように、ひとつの乗場に対してタブが1つずつあります（乗場が1つの停留所でもその乗場のタブがあります）。「地図」で乗り場の位置をGoogleマップで開けます（桜町BT・熊本駅前ののりばも同様）。</p>
           <p><strong>益城・人吉IC・八代IC・新八代駅：</strong>高速バスの益城・人吉IC・八代ICと新八代駅（東口の高速バス乗り場、B&amp;Sみやざき号）はGTFSに収録が無いため、公式時刻表と国土交通省「国土数値情報 高速バス停留所データ」（CC BY 4.0）の座標から作った停留所です。益城・人吉IC・八代ICの座標は上下線集約点で、乗り場ごとの位置ではありません。人吉ICは人吉ＩＣ乗降口と、八代ICは八代ＩＣ前（高速入口）と統合して一体表示します。新八代駅は東口の高速バス乗り場と西口の一般路線バス（新八代駅西口）を1停留所に統合し、記号「東A」「西A」で区別し、ポールごとのタブではバス停名と、選んだバス停からの距離を表示します。植木ICは高速バスと一般路線バス（植木インターチェンジ前）が同じ停留所です。</p>
-          <p><strong>降車専用・終点到着：</strong>既定では表示せず件数だけ注記します。注記の「着便」切替をONにすると、すべて／乗り場ごとのタブに「着」バッジ付きの薄い行で到着予測時刻を表示します。当日便が全て降車専用・終点到着の乗り場は、切替OFFではまとめのセクションも乗り場タブも出さず、ONで両方出してまとめには次の着便を表示します（桜町バスターミナル・熊本駅前も同じ）。切替は端末に保存します。GTFSで乗り場番号が設定されている乗り場は「1番のりば」のように番号で表示します。</p>
+          <p><strong>降車専用・終点到着：</strong>既定では表示せず件数だけ注記します。注記の「着便」切替をONにすると、すべて／乗り場ごとのタブに「着」バッジ付きの薄い行で到着予測時刻を表示します。当日便が全て降車専用・終点到着の乗り場は、切替OFFではまとめのセクションも乗り場タブも出さず、ONで両方出してまとめには次の着便を表示します（桜町バスターミナル・熊本駅前も同じ）。切替は端末に保存します。GTFSで乗り場番号が設定されている乗り場は「1のりば」のように番号で表示します。</p>
           <p><strong>デバッグモード：</strong>15秒記録・13時間保持から12時間前を再現（現在−12時間以前で最も近い記録、再現時刻はバナー表示）。前運行日の時刻表も紐付け保持。記録なし（開始前・深夜終了後）は再現不可と表示。非保存・開くたびOFF。</p>
         </div>
       </div>
@@ -981,7 +1159,7 @@
       <h4>データについて</h4>
       <p><strong>データ提供：</strong>バスきたくまさん オープンデータ（GTFS / GTFS-RT、<a href="https://creativecommons.org/licenses/by/4.0/" target="_blank" rel="noopener">CC BY 4.0</a>）を加工して表示しています。（<a href="https://km.bus-vision.jp/kumamoto/view/opendataKuma.html" target="_blank" rel="noopener">オープンデータ</a>）</p>
       <p><strong>各事業者：</strong><a href="https://www.kyusanko.co.jp/sankobus" target="_blank" rel="noopener">産交バス</a>／<a href="https://www.kumamotodentetsu.co.jp/bus" target="_blank" rel="noopener">熊本電鉄バス</a>／<a href="https://www.kuma-bus.co.jp" target="_blank" rel="noopener">熊本バス</a>／<a href="https://www.kumamoto-toshibus.co.jp" target="_blank" rel="noopener">熊本都市バス</a></p>
-      <p><strong>RTなしの便：</strong>西鉄運行ひのくに号、大分バス運行やまびこ号、りんどう号、きりしま号、なんぷう号、サンライズ号、熊本都市バス熊学ライナー。任意停留所ページでは他路線の復路（熊本方面行き）とB&Sみやざき号（特定日運行の超快速746号含む）・フェニックス号も公式時刻表で表示します（降車専用・終点到着は切替で表示）（熊本駅前6番のりば発→熊本学園大学構内行き、2026年度運行日程・特別ダイヤ期間のみ）。公式時刻表の予定時刻のみで、一覧は「RTなし」、詳細ヘッダーは「時刻表（予定）」。</p>
+      <p><strong>RTなしの便：</strong>西鉄運行ひのくに号、大分バス運行やまびこ号、りんどう号、きりしま号、なんぷう号、サンライズ号、熊本都市バス熊学ライナー。任意停留所ページでは他路線の復路（熊本方面行き）とB&Sみやざき号（特定日運行の超快速746号含む）・フェニックス号も公式時刻表で表示します（降車専用・終点到着は切替で表示）（熊本駅前6のりば発→熊本学園大学構内行き、2026年度運行日程・特別ダイヤ期間のみ）。公式時刻表の予定時刻のみで、一覧は「RTなし」、詳細ヘッダーは「時刻表（予定）」。</p>
       <p id="legend-kirishima"><strong>きりしま号：</strong>14:30発・16:30発は鹿児島交通／南国交通の月替わり（14:30発は奇数月＝鹿児島交通・偶数月＝南国交通、16:30発は逆）。</p>
       <p><strong>サンライズ号：</strong>産交バス／近鉄バスの隔日交代（発車オーライネット掲載に基づく）。</p>
     </div>
