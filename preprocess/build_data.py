@@ -626,8 +626,11 @@ def compute_nearby_poles(bases, pole_info, pole_route_codes=None,
     500mを超える乗り場は一緒に出ない。駅・施設・手動統合
     だった組み合わせも同じ原則で、検索・URL・お気に入り・
     最近見た停留所は基礎ID単位のまま（各バス停が検索候補に
-    なる）。自作停留所（益城・人吉IC・八代IC・新八代駅東口）と
-    桜町バスターミナル・熊本駅前は中心・相手とも対象外。
+    なる）。桜町バスターミナル・熊本駅前も中心・相手の両方で
+    対象にする（ユーザー指示2026-12-30。専用タブとは別に、
+    その他停留所で調べた場合も近接乗り場として併記する）。
+    自作停留所（益城・人吉IC・八代IC・新八代駅東口）は
+    中心・相手とも対象外。
 
     候補乗り場の条件は、中心バス停の全乗り場を通る系統集合に
     含まれない系統（中心を通らない路線）が1つ以上あること
@@ -656,8 +659,9 @@ def compute_nearby_poles(bases, pole_info, pole_route_codes=None,
         return any(pole_info[p].get("synthetic") for p in bases[base])
 
     def eligible_base(base):
+        # 桜町バスターミナル・熊本駅前（TARGET_PARENTS）も対象
+        # （ユーザー指示2026-12-30）。除外は自作停留所のみ。
         return (base in in_pref_bases
-                and base not in TARGET_PARENTS
                 and not synthetic_base(base))
 
     # 相手乗り場の格子索引（道のり500m以内は直線も500m以内。

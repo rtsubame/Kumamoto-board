@@ -99,6 +99,11 @@ RESCUE_SNAP_MAX_M = 300.0     # 第2候補（大コンポーネント）を探�
 # アクセス制限: foot=no / foot=private は常に除く。
 #         access=no / access=private は foot の明示許可が無い限り除く。
 #         access=customers/destination 等はターミナル内通路等を落とさないため残す。
+# 屋内通路: highway が無くても indoor=corridor（駅自由通路・構内通路の
+#         屋内マッピング）は徒歩可能として入れる（access/foot の制限は同じ）。
+#         ただし光の森駅の南北自由通路のように OSM に通路自体が描かれて
+#         いない駅はこれでは拾えないため、下記 MANUAL_PEDESTRIAN_LINKS で
+#         実在する通路を最小限だけ手動リンクとして足す。
 WALKABLE_HIGHWAY = {
     "footway", "path", "pedestrian", "steps", "corridor",
     "residential", "living_street", "unclassified", "service", "track",
@@ -108,12 +113,60 @@ WALKABLE_HIGHWAY = {
 }
 FOOT_ALLOWED_VALUES = {"yes", "designated", "permissive"}
 
+# OSM に描かれていない実在の歩行者通路の手動リンク。
+# 端点は既存の徒歩可能道路上の点（緯度・経度）に置き、length_m は
+# 通路・階段込みの実歩行距離の見積もり。むやみに増やさず、
+# ユーザー確認等で実在と500m以内であることが分かったものだけ足す。
+MANUAL_PEDESTRIAN_LINKS = [
+    {
+        # 光の森駅の南北自由通路（橋上駅舎のコンコース。北口側
+        # バスロータリーの道路 32.857817,130.786479 付近から、
+        # 南口側の旧国道57号（県道337号）32.857593,130.785318
+        # 付近へ。北口駅舎前の道路は OSM 上ロータリー側の道路と
+        # 接続していないため、端点はロータリー側に置く）。
+        # 2026-12-30 ユーザー指摘: 自由通路を使えば光の森駅―
+        # 光の森駅南口は500m以内に収まるはずだが、OSM には
+        # 駅周辺に footway/corridor が無く、道のりが東側迂回で
+        # 547m/593m になっていた。端点間の直線は約135mで、
+        # ロータリーから北口・階段・コンコースの迂回を見て
+        # 260m とする。
+        "name": "光の森駅南北自由通路",
+        "a": (32.857817, 130.786479),
+        "b": (32.857593, 130.785318),
+        "length_m": 260.0,
+    },
+    {
+        # 新八代駅の自由通路（西口―東口）。OSM グラフでは
+        # 新八代駅西口―新八代駅（東口）が直線約143mに対して
+        # 道のり982mと迂回していた。端点は西口・東口の
+        # バス停座標に置き、駅構内通路の迂回を見て 220m とする。
+        # 東口（自作停留所）は近接表示の中心・相手とも除外だが、
+        # 西口中心で東側のバス停を拾う場合の距離にも効く。
+        "name": "新八代駅自由通路",
+        "a": (32.518715, 130.63397),
+        "b": (32.518405, 130.635452),
+        "length_m": 220.0,
+    },
+]
+
+
+# 手動リンクだけでは接続先道路の形状（ロータリー・ランプの迂回）で
+# 実歩行距離より遠く出るペアの上書き。値は実歩行距離の見積もりで、
+# 根拠をコメントに残す。むやみに増やさない。
+MANUAL_PAIR_OVERRIDES = {
+    # 光の森駅（北口）―光の森駅南口: 南北自由通路経由。
+    # OSMグラフでは東側迂回で 547m/593m、手動リンク経由でも
+    # ロータリー・ランプ形状の迂回で500mを超えたため上書きする。
+    # 北口ポールから北口駅舎・自由通路・南口を経て南口ポールまで
+    # 実歩行で約340〜380m（ユーザー確認: 500m以内に収まる）。
+    ("100839_1", "102296_1"): 380,
+    ("100839_1", "102296_2"): 340,
+}
+
 
 def is_walkable(tags):
     """way のタグ dict から徒歩可能か判定する（判断根拠は上記コメント）。"""
     highway = tags.get("highway")
-    if not highway:
-        return False
     foot = tags.get("foot")
     if foot in ("no", "private"):
         return False
@@ -121,6 +174,9 @@ def is_walkable(tags):
     access = tags.get("access")
     if access in ("no", "private") and not foot_allowed:
         return False
+    if not highway:
+        # 屋内通路（駅自由通路・構内通路）は徒歩可能として扱う。
+        return tags.get("indoor") == "corridor"
     if highway in WALKABLE_HIGHWAY:
         return True
     # motorway 系は foot 明示があっても実態として歩行不可のため常時除外。
@@ -189,8 +245,45 @@ class GraphBuilder(osmium.SimpleHandler):
             self.node_lon.append(lon)
         return idx
 
+    def add_manual_links(self):
+        """MANUAL_PEDESTRIAN_LINKS をグラフ辺として足す（bbox 内のみ）。
+
+        端点だけを足しても道路網と接続しないため、各端点を最寄りの
+        既存セグメントへ投影し、投影点からセグメント両端への
+        接続辺（スナップ距離＋沿道距離）も併せて足す。
+        """
+        snap_index = SnapIndex(self.node_lat, self.node_lon,
+                               self.seg_a, self.seg_b)
+        for i, link in enumerate(MANUAL_PEDESTRIAN_LINKS):
+            (lat_a, lon_a), (lat_b, lon_b) = link["a"], link["b"]
+            if not (self.min_lat <= lat_a <= self.max_lat
+                    and self.min_lon <= lon_a <= self.max_lon
+                    and self.min_lat <= lat_b <= self.max_lat
+                    and self.min_lon <= lon_b <= self.max_lon):
+                continue
+            endpoints = []
+            for suffix, (lat, lon) in (("a", (lat_a, lon_a)),
+                                       ("b", (lat_b, lon_b))):
+                node = self._node_idx(f"manual-link-{i}-{suffix}", lat, lon)
+                endpoints.append(node)
+                snapped = snap_index.snap(lat, lon)
+                if snapped is None:
+                    continue
+                seg_idx, t, snap_m = snapped
+                seg_len = self.seg_len[seg_idx]
+                for other, along in ((self.seg_a[seg_idx], t * seg_len),
+                                     (self.seg_b[seg_idx],
+                                      (1 - t) * seg_len)):
+                    self.seg_a.append(node)
+                    self.seg_b.append(other)
+                    self.seg_len.append(snap_m + along)
+            self.seg_a.append(endpoints[0])
+            self.seg_b.append(endpoints[1])
+            self.seg_len.append(link["length_m"])
+
     def way(self, w):
-        if w.tags.get("highway") is None:
+        if w.tags.get("highway") is None \
+                and w.tags.get("indoor") != "corridor":
             return
         if not is_walkable({t.k: t.v for t in w.tags}):
             return
@@ -499,6 +592,7 @@ def main():
     print("PBF読み込み（徒歩可能way抽出）...", flush=True)
     builder = GraphBuilder(bbox)
     builder.apply_file(args.pbf, locations=True, idx="flex_mem")
+    builder.add_manual_links()
     print(f"  way: {builder.way_count}, セグメント: {len(builder.seg_a)}, "
           f"ノード: {len(builder.node_lat)}", flush=True)
     builder.node_index = None  # OSM id -> 添字の対応は以後不要
@@ -619,6 +713,16 @@ def main():
         for j in pending:
             results[(min(idx, j), max(idx, j))] = pair_distance(idx, j, dist)
 
+    # 手動上書き（自由通路等。根拠は MANUAL_PAIR_OVERRIDES 参照）
+    pole_index_by_id = {p["id"]: i for i, p in enumerate(poles)}
+    for (id_a, id_b), meters in MANUAL_PAIR_OVERRIDES.items():
+        i, j = pole_index_by_id.get(id_a), pole_index_by_id.get(id_b)
+        if i is None or j is None:
+            continue
+        key = (min(i, j), max(i, j))
+        if key in results:
+            results[key] = float(meters)
+
     # 出力（キー "ポールA|ポールB"、A<B 文字列比較、値は整数メートル or null）
     out_pairs = {}
     for (i, j), walk in results.items():
@@ -645,6 +749,13 @@ def main():
                     f"（{MIN_COMPONENT_NODES}ノード未満のコンポーネント）の場合は"
                     f"{RESCUE_SNAP_MAX_M:.0f}m以内の大コンポーネント最寄り"
                     "セグメントも併用し短い方を採用。",
+        "manualLinks": [
+            {"name": link["name"], "lengthMeters": link["length_m"]}
+            for link in MANUAL_PEDESTRIAN_LINKS
+        ],
+        "manualLinksNote": "OSMに描かれていない実在の歩行者通路"
+                           "（駅自由通路等）を手動リンクとして足した分。"
+                           "端点・長さの根拠は build_walk_distances.py 参照。",
         "format": "pairs のキーは \"ポールA|ポールB\"（A<B 文字列比較）、値は道のり"
                   "（徒歩経路距離、整数メートル）。経路が無い／打ち切り超過は null。"
                   "キー自体が無いペアは直線600m超（対象外）。",
