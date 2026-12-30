@@ -35,7 +35,7 @@ python3 build_data.py --download --out ../site/data.json
   頭文字で決定 A→市役所前・日本郵政横／E→水道町／F・G→大江渡鹿／
   K・L→水前寺公園前／T・S→田崎橋／R→桜町BT、例外 T4→祇園橋・
   K1-5→高江町。電鉄 C7-1/C7-7 は全区間 C7-7、熊本バスは桜町BTで
-  M→K、都市バスは三賢堂前で H→W）で区間を分け、`routeSplit`
+  M→K、都市バスは三賢堂前で W→H）で区間を分け、`routeSplit`
   として同梱し、乗車位置の区間コードを表示する）
 - 便ごとに降車不可（drop_off_type=1）の seq、乗車ポールごとの経由地
   （route_long_name の地名を便自身の停車順序で乗車〜行先間に絞る）と

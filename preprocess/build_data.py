@@ -471,9 +471,9 @@ def slash_route_segments(op, raw_code, stop_ids):
     - 電鉄バス: C7-1/C7-7 は GTFS の不備として全区間 C7-7。
     - 熊本バス: 桜町バスターミナルで M 系から K 系に変わる
       （K2-4/M4-1 甲佐→桜町バスターミナル→甲佐）。
-    - 都市バス: 三賢堂前で H 系から W 系に変わる
-      （H1-1/W1-1・H2-1/W2-1。桜町バスターミナル発の西行きも
-      三賢堂前までは H 系）。
+    - 都市バス: 三賢堂前で W 系から H 系に変わる
+      （H1-1/W1-1・H2-1/W2-1。荒尾橋方面行きが W 系、
+      長嶺団地方面行きが H 系で、三賢堂前までは W 系）。
 
     変更地点の停留所では発車後のコードを表示し、降車専用・
     終点到着として表示する場合は到着側（変化前）のコードを
@@ -492,11 +492,12 @@ def slash_route_segments(op, raw_code, stop_ids):
         return [[0, "C7-7"]]
     if op in ("kumabus", "toshibus"):
         # 変更地点は事業者で1つ。変化前は熊本バスが M 系、
-        # 都市バスが H 系（該当が無ければ先頭コード）。
+        # 都市バスが W 系（荒尾橋方面行き。該当が無ければ
+        # 先頭コード）。
         if op == "kumabus":
             point, head = "100002", "M"  # 桜町バスターミナル
         else:
-            point, head = "100567", "H"  # 三賢堂前
+            point, head = "100567", "W"  # 三賢堂前
         initial = next((p for p in parts if p.startswith(head)),
                        parts[0])
         other = next(p for p in parts if p != initial)
