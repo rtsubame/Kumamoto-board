@@ -2155,6 +2155,16 @@ function pickStopSummary(group, nowUnix, limit) {
 // （dep.viaAt。前処理が対応付け位置から出す）の中央値が5停
 // 以内（分岐が近い）の場合。PとQが前方一致する表記ゆれ
 // （県庁／県庁前等）は同じ場所とみなし分岐にしない。
+// 緩和（2026-12-30 ユーザー決定）: Qが当日便の30%以上で拮抗し、
+// P・Qとも中央値7停以内なら、分岐後に合流しない場合に限り
+// 経由地2つにする。分岐してもまた合流する場合は5停のまま
+// （例: 保田窪入口（八反田）託麻原本通50%@1停／子飼50%@7停は
+// 水道町で合流するため緩和しない）。合流判定は、Pを通ってQを
+// 通らない便とQを通ってPを通らない便のそれぞれ代表停車列
+// （最も多い乗車後の停留所列。基礎ID単位）について、共通する
+// 先頭部分（分岐前の共通区間）を除いた後に、乗車から15停以内
+// の範囲で共通停留所があれば合流とみなす。15停より先で合流
+// するものは方面としては別方向とみなし緩和する。
 // 経由地が無い場合は最も多い行先だけ、行先が経由地と同一の
 // 場合は経由地だけを出す。
 function directionDests(deps) {
@@ -2208,13 +2218,51 @@ function directionViaPoints(deps) {
     const qAt = medianAt(q);
     if (q && q.count >= list.length * 0.15 &&
         q.count >= p.count * 0.2 &&
-        pAt !== null && pAt <= 5 && qAt !== null && qAt <= 5 &&
+        pAt !== null && qAt !== null &&
         !q.point.startsWith(p.point) &&
         !p.point.startsWith(q.point)) {
-      return [p.point, q.point];
+      const near = pAt <= 5 && qAt <= 5;
+      // 拮抗（Qが30%以上）で7停以内の場合は、合流しない時だけ緩和
+      const relaxed = q.count >= list.length * 0.30 &&
+        pAt <= 7 && qAt <= 7 &&
+        !directionRoutesRejoin(list, p.point, q.point);
+      if (near || relaxed) return [p.point, q.point];
     }
   }
   return [p.point];
+}
+// P経由便とQ経由便が分岐後に合流するか。代表停車列（最も多い
+// 乗車後の基礎ID列）同士で、共通する先頭部分を除いた後に
+// 乗車から15停以内の共通停留所があれば合流とみなす。
+// 停車列が取れない場合は合流あり（緩和しない）として扱う。
+function directionRoutesRejoin(deps, pPoint, qPoint) {
+  const representative = (own, other) => {
+    const counts = new Map();
+    for (const d of deps) {
+      const via = Array.isArray(d.via) ? d.via : [];
+      if (!via.includes(own) || via.includes(other)) continue;
+      if (!d.trip || !Array.isArray(d.trip.seq) ||
+          !Number.isFinite(d.idx)) continue;
+      const seq = d.trip.seq.slice(d.idx + 1)
+        .map((e) => parentOf(String(e[0])));
+      const key = seq.join(",");
+      const c = counts.get(key) || { seq, count: 0 };
+      c.count += 1;
+      counts.set(key, c);
+    }
+    let best = null;
+    for (const c of counts.values()) {
+      if (!best || c.count > best.count) best = c;
+    }
+    return best ? best.seq : null;
+  };
+  const pSeq = representative(pPoint, qPoint);
+  const qSeq = representative(qPoint, pPoint);
+  if (!pSeq || !qSeq) return true;
+  let i = 0;
+  while (i < pSeq.length && i < qSeq.length && pSeq[i] === qSeq[i]) i++;
+  const qRest = new Set(qSeq.slice(i, 15));
+  return pSeq.slice(i, 15).some((s) => qRest.has(s));
 }
 function directionLabel(deps) {
   const points = directionViaPoints(deps);
@@ -2301,7 +2349,8 @@ function buildShardDepartures(shard, tripsAll) {
       arrSec: e.arrSec !== undefined ? e.arrSec : null,
       isOrigin: e.idx === 0 && !arrivalOnly,
       pickup: !!e.pickup, terminal: !!e.terminal, arrivalOnly,
-      via: e.via || null, badge: e.badge || null,
+      via: e.via || null, viaAt: e.viaAt || null,
+      badge: e.badge || null,
     };
     (arrivalOnly ? arrivals : departures).push(entry);
   }
@@ -3576,6 +3625,7 @@ if (typeof module !== "undefined" && module.exports) {
     visiblePoles, poleSymbolsById, poleFullLabel, poleTabLabels,
     summaryLimitForPoleCount, pickStopSummary,
     directionDests, directionViaPoints, directionLabel,
+    directionRoutesRejoin,
     toggleFavoriteList, pushRecentList,
     splitParenName, googleMapsUrl, buildArrivals, buildShardDepartures,
     enrichArrival,
@@ -5161,7 +5211,8 @@ if (typeof document !== "undefined") {
       const group = departures
         .filter((d) => d.stopId === pole.id)
         .map((d) => ({ dest: d.trip.dest || d.trip.headsign || "",
-          via: d.via || [], viaAt: d.viaAt || [] }));
+          via: d.via || [], viaAt: d.viaAt || [],
+          trip: d.trip, idx: d.idx }));
       const label = directionLabel(group) || pole.direction || "";
       if (label) out[pole.id] = label;
     }
