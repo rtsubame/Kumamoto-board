@@ -2041,8 +2041,15 @@ function poleSymbolsById(poles) {
         : p && p.dir ? [...String(p.dir)][0] : poleSymbol(i);
       return;
     }
+    // 頭1文字は前処理の sym、無ければ区別（variant）、それも
+    // 無ければバス停名の頭1文字（例: 水道町は「水」）。乗り場
+    // 番号があるポールは頭1文字＋番号（水1・駅1・南5等。
+    // ユーザー指示2026-12-31）にするため、頭文字が欠けても
+    // 「水A」のような記号にならないようにする。
     const head = p && p.sym ? [...String(p.sym)][0]
-      : (String((p && p.variant) || "") ? [...String(p.variant)][0] : "－");
+      : (String((p && p.variant) || "") ? [...String(p.variant)][0]
+        : (String((p && p.baseName) || "")
+          ? [...String(p.baseName)][0] : "－"));
     const base = (p && p.base) || parentOf(String((p && p.id) || ""));
     const n = countByBase[base] || 0;
     countByBase[base] = n + 1;

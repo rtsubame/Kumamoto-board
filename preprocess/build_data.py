@@ -642,7 +642,9 @@ def compute_nearby_poles(bases, pole_info, pole_route_codes=None,
 
     bases: 基礎ID -> [ポールID]、pole_info: ポールID ->
     {name,lat,lon,...}。pole_route_codes: ポールID ->
-    {(事業者, 系統コード)}（全便分。参考行含む）。
+    {(事業者, 系統コード)}（全便分。参考行含む。ただし空港
+    リムジン・都市間バスは呼び出し側で除いて渡す。
+    ユーザー指示2026-12-31）。
     in_pref_bases: 県内基礎ID集合。exclusions: 併せて表示しない
     基礎IDペア（reference_stops.json mergeExclusions。石原
     （県道側）と石原（バイパス）は位置関係の都合で互いに出さず、
@@ -675,6 +677,11 @@ def compute_nearby_poles(bases, pole_info, pole_route_codes=None,
     あるが、別路線も通るため表示対象にする）。近接乗り場の
     系統が全て中心を通る場合（同じ系統の隣接乗り場だけ）は
     そのバス停を出さない。系統は事業者＋系統コードで判定する。
+    空港リムジン・都市間バスは「中心を通らない路線」の判定から
+    除く（ユーザー指示2026-12-31。中心を通過して相手に停車する
+    ことが自明なため、それらしか無い相手は出さない。例: 水道町
+    中心で通町筋は出ない）。部分集合条件も同じく一般路線の
+    系統集合だけで判定する。
 
     部分集合条件は近接乗り場ごとの中心を通らない系統集合で
     判定し、既に表示するバス停の近接乗り場と部分集合関係
@@ -1152,6 +1159,34 @@ def ranking_category(label, raw_code, long_name, parent_route_id,
         if point_in_kumamoto_city(lat, lon):
             return "city"
     return "noncity"
+
+
+# 近接バス停併記の判定から除く都市間バス・空港リムジンバス
+# （ユーザー指示2026-12-31）。空港リムジンや都市間バスは中心
+# バス停を通過して近くのバス停に停車することが自明なため、
+# それらしか「中心を通らない路線」が無い相手バス停は併記しない
+# （例: 水道町中心で、空港リムジン・ひのくに号等が停車する
+# 通町筋を併記しない）。区分判定は遅延ランキングの区分
+# （ranking_category）と整合させる。参考行の愛称は
+# INTERCITY_LABELS に加え、B&Sみやざき号・フェニックス号も
+# 都市間バスとして除く（熊学ライナーは一般扱いで除かない）。
+NEARBY_EXCLUDED_ROUTE_LABELS = INTERCITY_LABELS | {
+    "空港リムジン", "B&Sみやざき号", "フェニックス号",
+}
+
+
+def is_airport_or_intercity_route(raw_code, long_name,
+                                  parent_route_id=""):
+    """GTFS路線が空港リムジン／都市間バス区分か（近接判定用）。"""
+    label = ranking_route_label(raw_code, long_name, "")
+    return ranking_category(
+        label, raw_code, long_name, parent_route_id,
+        has_city_stop=True) in ("airport", "intercity")
+
+
+def is_airport_or_intercity_reference(route_label):
+    """参考行の系統名が空港リムジン／都市間バスか（近接判定用）。"""
+    return (route_label or "").strip() in NEARBY_EXCLUDED_ROUTE_LABELS
 
 
 # 区分署名の区切り文字。蓄積 Worker 側の rankingCatSignature と揃える。
@@ -2649,6 +2684,13 @@ def main():
                     "platform": r.get("platform_code", "") or "",
                     "ops": set(),
                 }
+            # 乗り場番号（platform_code）は事業者によって有無が
+            # 割れる場合があるため、最初に見つけた事業者の値で
+            # 補う（番号付き乗り場の記号は「水1」のように頭1文字＋
+            # 番号にするため、欠けると「水A」になる。
+            # ユーザー指示2026-12-31）
+            if not info.get("platform") and r.get("platform_code"):
+                info["platform"] = r["platform_code"]
             info["ops"].add(op)
         # かな読み（translations.txt の ja-Hrkt。trans_id は停留所名）
         for r in rows(files, "translations.txt"):
@@ -2698,9 +2740,17 @@ def main():
             if tid in trips_all:
                 # 近接乗り場判定用: 乗り場ごとに停車する系統コードを
                 # 集める（全便分。方向・パターン違いは同じ系統コード）。
-                # 乗り場再構成対象は後段で再構成ポールへ振り分ける
+                # 空港リムジン・都市間バスは判定から除くため集めない
+                # （ユーザー指示2026-12-31。水道町中心で通町筋を
+                # 併記しない）。乗り場再構成対象は後段で再構成
+                # ポールへ振り分ける
                 code = route_code.get(trips_all[tid]["route_id"], "")
-                if parent_of(r["stop_id"]) not in RECONSTRUCTED_BASES:
+                if (parent_of(r["stop_id"]) not in RECONSTRUCTED_BASES
+                        and not is_airport_or_intercity_route(
+                            code,
+                            route_long.get(trips_all[tid]["route_id"], ""),
+                            route_parent.get(
+                                trips_all[tid]["route_id"], ""))):
                     pole_route_codes.setdefault(r["stop_id"], set()).add(
                         (op, code or trips_all[tid]["route_id"]))
                 sq = int(r["stop_sequence"])
@@ -2772,8 +2822,14 @@ def main():
                 op=op, pole_id=r["stop_id"])
             if pole:
                 code = route_code.get(trow_all["route_id"], "")
-                pole_route_codes.setdefault(pole, set()).add(
-                    (op, code or trow_all["route_id"]))
+                # 空港リムジン・都市間バスは近接判定から除く
+                # （ユーザー指示2026-12-31）
+                if not is_airport_or_intercity_route(
+                        code,
+                        route_long.get(trow_all["route_id"], ""),
+                        route_parent.get(trow_all["route_id"], "")):
+                    pole_route_codes.setdefault(pole, set()).add(
+                        (op, code or trow_all["route_id"]))
         del stop_time_rows
         for tid, trow in trips_all.items():
             info = cat_info.get(tid)
@@ -3244,9 +3300,13 @@ def main():
                 mixed_bases.append(base)
     # 参考行複製（県内基礎ID分）。参考行の系統も乗り場ごとの
     # 系統集合へ入れる（近接乗り場判定で参考行だけの乗り場を
-    # 落とさないため）。
+    # 落とさないため）。ただし都市間バスの参考行は近接判定から
+    # 除く（ユーザー指示2026-12-31。熊学ライナーは一般扱いで
+    # 入れる）。
     canonical = build_reference_canonical(target, yamabiko_gtfs_present)
     for canon in canonical:
+        if is_airport_or_intercity_reference(canon["route"]):
+            continue
         for stop in canon["stops"]:
             if stop["pole"]:
                 # 植木ＩＣの参考行は高速バス乗り場（再構成ポール）へ
@@ -3281,7 +3341,9 @@ def main():
     # グループは作らず、同一名称でも路線単位の乗り場の道のり
     # 500mで考慮する。近接乗り場に中心を通らない路線があれば
     # 共通系統があってもそのバス停を表示対象にし、表示対象に
-    # なった相手バス停は全ての乗り場を出す。
+    # なった相手バス停は全ての乗り場を出す。空港リムジン・
+    # 都市間バスは判定から除く（2026-12-31ユーザー指示。
+    # pole_route_codes へ集める段階で除外済み）。
     nearby_by_center, nearby_stats = compute_nearby_poles(
         bases, pole_info,
         pole_route_codes=pole_route_codes,
