@@ -64,6 +64,9 @@
       "np": [stop_sequence, ...]   # 乗車不可（pickup_type=1）のseq。無ければ省略
       "nd": [stop_sequence, ...]   # 降車不可（drop_off_type=1）のseq。無ければ省略
       "via": {"<乗車ポールstop_id>": ["経由地", ...]}  # 乗車停留所〜行先間に絞った経由地。無ければ省略
+      "destSplit": [[開始index, "行先表示"], ...]  # 乗車位置で
+          # 行先表示が変わる便（環状線・島崎保田窪線・八王寺環状線）
+          # のみ。開始index以上の乗車位置でその表示を使う
       "badge": {"<乗車ポールstop_id>": "種別バッジ"}    # 無ければ省略
       "lateNight": true   # 運賃2倍の深夜バス（route_long_nameに「深夜」を含む便のみ）
     },
@@ -518,6 +521,161 @@ def slash_route_segments(op, raw_code, stop_ids):
     index, initial = candidates[0]
     other = next(p for p in parts if p != initial)
     return [[0, initial], [index, other]]
+
+
+# 都市バスの一部路線は、終着地を行先とすると運行経路的に
+# そぐわないため、乗車位置で表示する行先を変える
+# （ユーザー指示2026-12-31）。値は表示地点の基礎ID集合と
+# 表示名で、環状線は周回順に並べる。
+LOOP_DEST_LANDMARKS = {
+    # 第一環状線: 熊本駅・上熊本駅・子飼橋・大学病院
+    "O1-0": [({"100339"}, "熊本駅"), ({"100502"}, "上熊本駅"),
+             ({"100553"}, "子飼橋"),
+             ({"100351", "105010"}, "大学病院")],
+    "O2-0": [({"100339"}, "熊本駅"),
+             ({"100351", "105010"}, "大学病院"),
+             ({"100553"}, "子飼橋"), ({"100502"}, "上熊本駅")],
+    # 中央環状線: 熊本駅・大学病院・県立劇場・南熊本駅
+    "O3-0": [({"100339"}, "熊本駅"),
+             ({"100351", "105010"}, "大学病院"),
+             ({"100543"}, "県立劇場"), ({"100354"}, "南熊本駅")],
+    "O4-0": [({"100339"}, "熊本駅"), ({"100354"}, "南熊本駅"),
+             ({"100543"}, "県立劇場"),
+             ({"100351", "105010"}, "大学病院")],
+}
+
+
+def _compress_dest_segments(labels, default_label):
+    segments = []
+    for i, label in enumerate(labels):
+        if not segments or segments[-1][1] != label:
+            segments.append([i, label])
+    if all(label == default_label for _, label in segments):
+        return None
+    return segments
+
+
+def dest_label_segments(op, raw_code, parent_route, stop_ids,
+                        default_label, terminates=False):
+    """乗車位置で変わる行先表示 [[開始index, 表示], ...]。
+
+    対象外・通常表示と変わらない場合は None。開始index以上の
+    乗車位置（終点到着として表示する場合も含む）でその表示を
+    使う。区間境界の停留所で乗る場合は、その停留所を含む側の
+    区間の表示にする（下記の各区間の「まで」はその停留所を
+    含む）。
+
+    - 第一環状線（O1-0/O2-0）: 乗車停留所より先にある表示地点
+      （熊本駅・上熊本駅・子飼橋・大学病院）のうち停車順で
+      1番近いものと2番目に近いのを組み合わせて
+      「○○・○○方面」。連続運行の便は熊本駅の先も次周回へ
+      回り込む。連続運行ではなく熊本駅で終わる便（時刻表
+      「止」判定）は、熊本駅が組み合わせに入った時点で
+      「方面」ではなく「止め」にする（例: 大学病院・熊本駅
+      止め。熊本駅だけが先にある場合は「熊本駅止め」）。
+      判定できない便は連続運行として「方面」にする。
+    - 中央環状線（O3-0/O4-0）: 一周する便（熊本駅前発・
+      熊本駅前着で表示地点を全て通る便）だけ同じ方式
+      （表示地点は熊本駅・大学病院・県立劇場・南熊本駅）。
+      一周しない便（県立劇場発・県立劇場止めの O3-1/O4-1 等）
+      は通常表示のまま。
+    - 島崎保田窪線（jp_parent_route_id で判定。H1-1/W1-1・
+      H2-1/W2-1・W1-1・W11H11・W21H21 等）: 荒尾橋を通る便は
+      始発から、荒尾橋を過ぎて戻ってくる三軒屋の手前まで
+      「荒尾橋方面」。三軒屋（荒尾橋の後の方）からは通常表示。
+      荒尾橋の後に三軒屋が無い便は荒尾橋までとする。
+    - 八王寺環状線 P0-0: 桜町バスターミナルから八王寺公園前
+      までは「八王寺・出水中学方面」、出水中学前までは
+      「画図道・桜町BT」、あとは「桜町バスターミナル」。
+    - 八王寺環状線 L0-0: 水前寺公園前までは
+      「画図道・八王寺方面」、八王寺中央公園前までは
+      「八王寺・桜町BT」、あとは「桜町バスターミナル」。
+    """
+    if op != "toshibus" or not stop_ids:
+        return None
+    code = (raw_code or "").strip()
+    bases = [parent_of(sid) for sid in stop_ids]
+    n = len(bases)
+
+    if code in LOOP_DEST_LANDMARKS:
+        landmarks = LOOP_DEST_LANDMARKS[code]
+        if code in ("O3-0", "O4-0"):
+            # 中央環状線は一周する便だけ
+            if bases[0] != "100339" or bases[-1] != "100339":
+                return None
+            if not all(any(base in ids for base in bases)
+                       for ids, _ in landmarks):
+                return None
+        occurrences = []
+        for i, base in enumerate(bases):
+            for ids, label in landmarks:
+                if base in ids:
+                    if not occurrences or occurrences[-1][1] != label:
+                        occurrences.append((i, label))
+                    break
+        cycle = [label for _, label in landmarks]
+        labels = []
+        for i in range(n):
+            if i == n - 1 and bases[i] == "100339":
+                # 終点到着として表示する場合
+                labels.append("熊本駅止め" if terminates
+                              else f"熊本駅・{cycle[1]}方面")
+                continue
+            ahead = [label for j, label in occurrences if j > i]
+            if terminates:
+                if not ahead:
+                    labels.append(default_label)
+                    continue
+                take = ahead[:2]
+                suffix = "止め" if "熊本駅" in take else "方面"
+                labels.append("・".join(take) + suffix)
+            else:
+                extended = list(ahead)
+                while len(extended) < 2:
+                    last = extended[-1] if extended else "熊本駅"
+                    extended.append(
+                        cycle[(cycle.index(last) + 1) % len(cycle)])
+                labels.append("・".join(extended[:2]) + "方面")
+        return _compress_dest_segments(labels, default_label)
+
+    if parent_route == "島崎保田窪線" and "100457" in bases:
+        arao = bases.index("100457")  # 荒尾橋
+        boundary = next(
+            (i for i in range(arao + 1, n) if bases[i] == "100568"),
+            arao + 1)  # 三軒屋（荒尾橋の後の方）
+        labels = ["荒尾橋方面" if i < boundary else default_label
+                  for i in range(n)]
+        return _compress_dest_segments(labels, default_label)
+
+    if code == "P0-0":
+        park = next((i for i, b in enumerate(bases)
+                     if b == "100677"), None)  # 八王寺公園前
+        school = next((i for i, b in enumerate(bases)
+                       if b == "100460"), None)  # 出水中学前
+        if park is None or school is None or school < park:
+            return None
+        labels = [
+            "八王寺・出水中学方面" if i <= park
+            else "画図道・桜町BT" if i <= school
+            else "桜町バスターミナル"
+            for i in range(n)]
+        return _compress_dest_segments(labels, default_label)
+
+    if code == "L0-0":
+        suizenji = next((i for i, b in enumerate(bases)
+                         if b in ("100372", "100572")), None)
+        central = next((i for i, b in enumerate(bases)
+                        if b == "100679"), None)  # 八王寺中央公園前
+        if suizenji is None or central is None or central < suizenji:
+            return None
+        labels = [
+            "画図道・八王寺方面" if i <= suizenji
+            else "八王寺・桜町BT" if i <= central
+            else "桜町バスターミナル"
+            for i in range(n)]
+        return _compress_dest_segments(labels, default_label)
+
+    return None
 
 
 def ranking_route_label(raw_code, long_name, dest_name):
@@ -3182,6 +3340,9 @@ def main():
                 "headsign": trow.get("trip_headsign", ""),
                 "origin": built[0][2],
                 "seq": built,
+                # 行先表示の区間判定用（島崎保田窪線の特定）。
+                # destSplit を付けた後に取り除き、出力には含めない
+                "_parentRoute": route_parent.get(trow["route_id"], ""),
             }
             if route_west != route_other:
                 trip_obj["routeWest"] = route_west
@@ -3369,6 +3530,31 @@ def main():
                      "candidates": len(loop_trips)}
     print(f"loop: pairs={len(loop_pairs)} terminates={len(loop_terminates)} "
           f"candidates={len(loop_trips)}", file=sys.stderr)
+
+    # --- 乗車位置で変わる行先表示（destSplit） ---
+    # 環状線の「止め」判定は上の loop_terminates を使うため、
+    # ペア判定の後に付ける。data.json 用（all_trips）と
+    # trips-all 用（all_trip_objs）の両方へ同じ内容を付ける。
+    # 遅延ランキング（ranking.json）の行先は終点名のまま変えない
+    # （ランキングは乗車停留所に紐付かないため）。
+    terminates_set = set(loop_terminates)
+    dest_split_count = 0
+    for t in all_trip_objs + all_trips:
+        parent_route = t.pop("_parentRoute", "")
+        if t.get("op") != "toshibus" or not t.get("seq"):
+            continue
+        default_label = re.sub(
+            r"\s*行き$", "", t.get("headsign") or t.get("dest") or ""
+        ).strip() or t.get("dest") or ""
+        segments = dest_label_segments(
+            t["op"], t.get("raw", ""), parent_route,
+            [e[0] for e in t["seq"]], default_label,
+            terminates=t["id"] in terminates_set)
+        if segments:
+            t["destSplit"] = segments
+            dest_split_count += 1
+    stats["destSplit"] = dest_split_count
+    print(f"destSplit: trips={dest_split_count}", file=sys.stderr)
 
     # --- 参考行（都市間高速バス・熊学ライナー） ---
     ref_trips, caution = build_reference_trips(target, yamabiko_gtfs_present)
@@ -3780,7 +3966,7 @@ def main():
     slim_trips = []
     for t in all_trip_objs:
         slim = {k: v for k, v in t.items()
-                if k not in ("via", "badge", "seq")}
+                if k not in ("via", "badge", "seq", "_parentRoute")}
         if slim.get("raw") == slim.get("route"):
             slim.pop("raw", None)
         if slim.get("dest") == slim.get("headsign"):
