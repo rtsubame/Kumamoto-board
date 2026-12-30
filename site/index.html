@@ -204,8 +204,10 @@
   .status-col { flex: 0 0 auto; width: 3.375rem; display: flex; flex-direction: column; text-align: right; }
   @media (min-width: 640px) { .status-col { width: 3.5rem; } }
   @media (min-width: 1024px) { .status-col { width: 3.75rem; } }
-  .status-line { height: 1.25rem; display: flex; align-items: center; justify-content: flex-end; gap: 0.25rem; }
-  .rot-slot { display: inline-flex; align-items: center; justify-content: flex-end; min-height: 1rem; }
+  /* 現在位置（上段）・遅れ（下段）の2段固定表示。時刻2段と同じ
+     1.25rem×2で、行の高さは従来どおり */
+  .status-stack { display: flex; flex-direction: column; }
+  .status-stack-line { height: 1.25rem; display: flex; align-items: center; justify-content: flex-end; gap: 0.25rem; }
   .c-delay { font-size: var(--route-fs); font-weight: 700; line-height: 1rem; padding: 0 0.25rem; white-space: nowrap; display: inline-block; }
   .c-pos { font-size: var(--route-fs); font-weight: 700; line-height: 1rem; white-space: nowrap; }
   .c-alert { display: inline-block; background: var(--alert); color: #fff; font-size: var(--route-fs); font-weight: 900; line-height: 1rem; padding: 0 0.25rem; white-space: nowrap; }
@@ -1000,7 +1002,7 @@
         <div class="legend-desc">
           <p><strong>○分遅れ</strong>は直前バス停の実測遅れ（実績−定刻）。0分は「定刻」、99分まで、100分以上は「大幅遅れ」。</p>
           <p>予測時刻の色はそのバス停の予測遅れで判定。実測前は発車予測に基づく遅れ（なければ「定刻」）、実測後に切り替えます。</p>
-          <p>まとめ・主な行先では遅れと現在位置を数秒ごとに交互表示（スクロールと同期）。</p>
+          <p>まとめ・主な行先では現在位置（上段）と遅れ（下段）を2段で表示。</p>
         </div>
       </div>
     </div>
@@ -1113,12 +1115,12 @@
       <h4>主な行先チャンクと乗り換え（特快）チャンク</h4>
       <div class="legend-item wide">
         <div class="legend-sample">
-          <div class="chunk"><span class="chunk-pf"><span class="num tnum">6</span><span class="cap">のりば</span></span><span class="mini-chip route">空港リムジン</span><span class="mq dest"><span class="mq-inner">阿蘇くまもと空港</span></span><span class="chunk-status"><span class="c-delay tier-sm">7分遅れ</span></span><span class="tlabel">発車</span><div class="time-stack chunk-time"><div class="ts-line"><span class="vlabel">定刻</span><span class="ts-sched tnum thin-strike">13:00</span></div><div class="ts-line2"><span class="vlabel">予測</span><span class="ts-pred tnum tier-sm">13:07</span></div></div><span class="tlabel">到着</span><div class="arr-stack"><div class="arr-line"><span class="vlabel">定刻</span><span class="tnum thin-strike">13:35</span></div><div class="arr-line pred"><span class="vlabel">予測</span><span class="tnum">13:42</span></div></div></div>
+          <div class="chunk"><span class="chunk-pf"><span class="num tnum">6</span><span class="cap">のりば</span></span><span class="mini-chip route">空港リムジン</span><span class="mq dest"><span class="mq-inner">阿蘇くまもと空港</span></span><span class="chunk-status"><span class="status-stack"><span class="status-stack-line"><span class="c-pos">3停前</span></span><span class="status-stack-line"><span class="c-delay tier-sm">7分遅れ</span></span></span></span><span class="tlabel">発車</span><div class="time-stack chunk-time"><div class="ts-line"><span class="vlabel">定刻</span><span class="ts-sched tnum thin-strike">13:00</span></div><div class="ts-line2"><span class="vlabel">予測</span><span class="ts-pred tnum tier-sm">13:07</span></div></div><span class="tlabel">到着</span><div class="arr-stack"><div class="arr-line"><span class="vlabel">定刻</span><span class="tnum thin-strike">13:35</span></div><div class="arr-line pred"><span class="vlabel">予測</span><span class="tnum">13:42</span></div></div></div>
           <div class="transfer-head">桜町バスターミナルで乗り換え（特快）</div>
           <div class="tchunk"><span class="bt-chip">桜町BT発</span><span class="mini-chip route">空港リムジン</span><span class="tokkai">特快</span><span class="mq dest"><span class="mq-inner">阿蘇くまもと空港</span></span><span class="tlabel">発車</span><div class="time-stack chunk-time single"><div class="ts-line"><span class="vlabel">定刻</span><span class="ts-sched tnum">13:25</span></div><div class="ts-line2"></div></div><span class="tlabel">到着</span><div class="arr-stack"><div class="arr-line tall"><span class="vlabel">定刻</span><span class="tnum">14:10</span></div></div></div>
         </div>
         <div class="legend-desc">
-          <p>のりば・系統・行先・遅れ/位置・発車・到着を表示。発着とも定刻/予測の2段で、予測＝定刻は緑・打消し線なし。</p>
+          <p>のりば・系統・行先・現在位置（上段）/遅れ（下段）・発車・到着を表示。発着とも定刻/予測の2段で、予測＝定刻は緑・打消し線なし。</p>
           <p>乗り換え（特快）は桜町始発の未来便のため、発着とも定刻のみ。</p>
         </div>
       </div>

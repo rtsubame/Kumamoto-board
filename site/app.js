@@ -4798,7 +4798,6 @@ if (typeof document !== "undefined") {
   let arrivalInputsCache = { data: null, stop: null, inputs: [] };
   let terminalPlatformCache = { data: null, stop: null, info: null };
   let detailKey = null;
-  let lastPhase = null;
   let lastMinute = null;
   let lastBlinkPhase = null;
   let pendingAnchor = false;
@@ -4916,40 +4915,22 @@ if (typeof document !== "undefined") {
     if (t === "始発") return `<span class="origin-badge" style="font-size:var(--route-fs);line-height:1rem">始発</span>`;
     return `<span class="c-pos">${escapeHtml(t)}</span>`;
   }
-  function rotSlotHtml(dep) {
-    return `<span class="rot-slot" data-rot="${escapeHtml(depKeyOf(dep))}">${rotContent(dep)}</span>`;
-  }
-  function rotContent(dep) {
+  // まとめタブ（まとめ行・主な行先チャンク）の状態表示は2段固定:
+  // 上段が現在位置、下段が遅れ表示（2026-12-31 ユーザー指示で
+  // 交互表示から変更）。片方しか無い便は該当段だけに出し、
+  // もう一方は空段にして行の高さを揃える。
+  function statusStackHtml(dep) {
     const nowUnix = renderNowUnix;
     const dayStart = renderDayStart;
     const disp = dep.reference ? null : delayDisplay(dep, nowUnix, dayStart);
-    // 運行前で始発の便は「始発」だけを静止表示
-    if (disp && disp.kind === "notStarted" && dep.origin) {
-      return positionHtml(dep) || "";
-    }
-    const delay = dep.reference ? `<span class="c-rt">RTなし</span>` : compactDelayHtml(dep, nowUnix, dayStart);
+    // 運行前で始発の便は「始発」だけを表示（下段は空）
+    const delay = disp && disp.kind === "notStarted" && dep.origin
+      ? null
+      : dep.reference ? `<span class="c-rt">RTなし</span>` : compactDelayHtml(dep, nowUnix, dayStart);
     const pos = positionHtml(dep);
-    if (delay && pos) {
-      const phase = reducedMotion ? 0 : Math.floor(Date.now() / ROTATE_MS) % 2;
-      return phase === 0 ? delay : pos;
-    }
-    return delay || pos || "";
-  }
-  function updateRotations() {
-    if (reducedMotion) return;
-    const phase = Math.floor(Date.now() / ROTATE_MS) % 2;
-    if (phase === lastPhase) return;
-    lastPhase = phase;
-    const rots = document.querySelectorAll("[data-rot]");
-    // ローテーション表示が無い画面（すべて／のりばタブ等）では
-    // マーキーを再設定しない。アニメーションは壁時計同期のまま
-    // 継続するので、3.5秒ごとの全件再計測は不要。
-    if (!rots.length) return;
-    for (const el of rots) {
-      const dep = depCache.get(el.getAttribute("data-rot"));
-      if (dep) el.innerHTML = rotContent(dep);
-    }
-    setupMarquees();
+    return `<span class="status-stack">` +
+      `<span class="status-stack-line">${pos || ""}</span>` +
+      `<span class="status-stack-line">${delay || ""}</span></span>`;
   }
 
   // --- 時刻表示 ---
@@ -5166,7 +5147,7 @@ if (typeof document !== "undefined") {
       (dep.arrivalOnly ? `<span class="arr-badge">着</span>` : "") +
       (dep.continuation ? `<span class="cont-badge">連続運行</span>` : "") +
       marquee(dep.dest, "dest") +
-      `<div class="status-col"><div class="status-line"></div><div class="status-line">${rotSlotHtml(dep)}</div></div>` +
+      `<div class="status-col">${statusStackHtml(dep)}</div>` +
       timeStackHtml(dep, dayStart, "crow-time") +
       opChip(dep.op, true) +
     `</div>`;
@@ -5201,7 +5182,7 @@ if (typeof document !== "undefined") {
       (dep.lateNight ? `<span class="mini-chip late">深夜バス</span>` : "") +
       (dep.continuation && !posSaysPrevLoop ? `<span class="cont-badge">連続運行</span>` : "") +
       marquee(dep.dest, "dest") +
-      `<span class="chunk-status">${rotSlotHtml(dep)}</span>` +
+      `<span class="chunk-status">${statusStackHtml(dep)}</span>` +
       `<span class="tlabel">発車</span>` + timeStackHtml(dep, dayStart, "chunk-time") +
       `<span class="tlabel">到着</span>` + arrStack +
     `</div>`;
@@ -7379,7 +7360,6 @@ if (typeof document !== "undefined") {
         const el = $("stop-search-input");
         if (el) el.focus();
       }
-      lastPhase = Math.floor(Date.now() / ROTATE_MS) % 2;
       lastMinute = Math.floor(nowUnix / 60);
       return;
     }
@@ -7674,7 +7654,6 @@ if (typeof document !== "undefined") {
     }
     renderAlerts();
     setupMarquees();
-    lastPhase = Math.floor(Date.now() / ROTATE_MS) % 2;
     lastMinute = Math.floor(nowUnix / 60);
     if (detailKey) renderDetail();
   }
@@ -7864,7 +7843,6 @@ if (typeof document !== "undefined") {
     }
     renderAlerts();
     setupMarquees();
-    lastPhase = Math.floor(Date.now() / ROTATE_MS) % 2;
     lastMinute = Math.floor(nowUnix / 60);
     if (detailKey) renderDetail();
   }
@@ -7920,7 +7898,7 @@ if (typeof document !== "undefined") {
     parts.push(columnGridHtml(sections));
 
     const featured = buildFeatured(DATA, currentStop, deps, RT, dayStart, nowUnix);
-    let featHtml = `<div class="feat-head">主な行先への次のバス</div><div class="feat-sub">のりば 系統 行先 遅れと現在位置（交互表示） 発車 到着（定刻／予測）</div>`;
+    let featHtml = `<div class="feat-head">主な行先への次のバス</div><div class="feat-sub">のりば 系統 行先 現在位置／遅れ（2段） 発車 到着（定刻／予測）</div>`;
     const groups = [];
     for (const g of featured) {
       let rowsHtml = g.picked.length
@@ -8641,7 +8619,6 @@ if (typeof document !== "undefined") {
         lastBlinkPhase = blink;
         document.documentElement.setAttribute("data-blink", String(blink));
       }
-      updateRotations();
       // 分境界で再描画（表示分と分単位判定をずらさない）。
       // 04:00の運行日切替もここで拾う
       if (Math.floor(effectiveNowUnix() / 60) !== lastMinute) {
