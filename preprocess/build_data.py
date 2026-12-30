@@ -594,13 +594,35 @@ def walk_distances():
     return _walk_distances
 
 
+# 乗り場再構成（2026-12-31 ユーザー指示）: GTFSのポール配置が
+# 実際の乗り場配置と合わない停留所を、実態の乗り場へ振り分ける
+# 自作再構成。定義（乗り場ラベル・出典）は reference_stops.json の
+# platformReconstruction、便の振り分けは
+# classify_reconstructed_pole 参照。対象は植木ＩＣ（一般2方向＋
+# 高速バスの3乗り場）・山鹿バスセンター（5乗り場）・
+# 本渡バスセンター（4乗り場）。再構成ポールの座標はGTFSポールの
+# 座標を流用するため、道のりキャッシュ参照時は元のGTFSポールへ
+# 読み替える（乗り場ごとの実座標は確定できていない）。
+RECONSTRUCTED_BASES = {"101378", "101036", "104128"}
+RECONSTRUCTED_WALK_ORIGIN = {
+    "101378_3": "101378_1",
+    "101036_2": "101036_1", "101036_3": "101036_1",
+    "101036_4": "101036_1", "101036_5": "101036_1",
+    "104128_2": "104128_1", "104128_3": "104128_1",
+    "104128_4": "104128_1",
+}
+
+
 def pole_walk_distance(pole_a, pole_b, pole_info, cache=None):
     """2乗り場間の道のり（m）と直線仮判定かどうかを返す。
 
     キャッシュにあればその値（None は経路なしで対象外）。
     無ければ直線距離で仮判定し、第二戻り値を True にする。
+    再構成ポールは元のGTFSポールの道のりで代用する。
     """
     cache = walk_distances() if cache is None else cache
+    pole_a = RECONSTRUCTED_WALK_ORIGIN.get(pole_a, pole_a)
+    pole_b = RECONSTRUCTED_WALK_ORIGIN.get(pole_b, pole_b)
     key = (pole_a, pole_b) if pole_a < pole_b else (pole_b, pole_a)
     if key in cache:
         return cache[key], False
@@ -984,6 +1006,82 @@ def reference_stops_data():
                   encoding="utf-8") as f:
             _reference_stops = json.load(f)
     return _reference_stops
+
+
+def classify_reconstructed_pole(base, code, long_name, headsign,
+                                origin_name, dest_name,
+                                pickup_type, terminal):
+    """乗り場再構成対象停留所で、便の停車を実態の乗り場へ振り分ける。
+
+    戻り値は再構成ポールID。対象外の基礎IDは None。
+    判定は系統コード・路線名・行先（終点名／headsign）・始発地・
+    乗降区分（終点到着・pickup_type=1）で行う。どれにも当たらない
+    便は方面の近い乗り場へ寄せる（表示から落とさない）。
+
+    - 植木ＩＣ（101378）: GTFSは方向別の2ポールで一般路線バスと
+      高速バス（ひのくに号）が混在する。高速バスは方向によらず
+      _3、一般路線バスは桜町方面 _1・山鹿方面 _2。
+    - 山鹿バスセンター（101036）: GTFSは1ポール。1番・5番は
+      降車専用（使い分け未定・待機バスが止まることが多い。
+      ユーザー指示2026-12-31）ため降車便は1番へ寄せ、5番は
+      便なしの降車専用（待機）として出す。2番は南関・玉名方面
+      （南関発で山鹿市役所前行きの通過便も含む）、3番は
+      桜町バスターミナル方面（田崎橋行き含む）、4番は菊池・
+      大津方面。
+    - 本渡バスセンター（104128）: GTFSは1ポール。Wikipedia
+      「本渡バスセンター」発着路線表ののりば割り当て
+      （2026-12-31確認）で振り分ける。1番=富岡線31・鬼池線33・
+      通詞線35・本町環状24/25・循環バス20〜23、2番=牛深線41・
+      下田線45・高浜線47・新和線43・山の浦線51、3番=熊本線
+      あまくさ号AM（桜町方面）・熊本空港線あまぽAX・天草空港線
+      AP・松島線6/12・栖本線16・新町団地線14、4番=車庫線
+      あまくさ号（天草産交行き）・各線到着（降車場）。系統番号の
+      無い便は行先で判定し、到着便（終点・降車専用）は4番へ寄せる。
+      循環バスの途中停車（乗車可）は1番、終点到着は4番。
+    """
+    code = (code or "").strip()
+    long_name = long_name or ""
+    dest = dest_name or headsign or ""
+    origin = origin_name or ""
+    arrival = bool(terminal) or pickup_type == "1"
+    if base == "101378":
+        if (code == "産交" or "高速道路" in long_name
+                or "筑紫野" in long_name
+                or "福岡" in dest or "西鉄天神" in dest
+                or "福岡" in origin or "西鉄天神" in origin):
+            return "101378_3"
+        if "山鹿" in dest:
+            return "101378_2"
+        return "101378_1"
+    if base == "101036":
+        if arrival:
+            return "101036_1"
+        if ("南関" in dest or "玉名" in dest or "南関" in origin
+                or "玉名" in origin):
+            return "101036_2"
+        if code.startswith("A5") or "桜町" in dest or "田崎橋" in dest:
+            return "101036_3"
+        return "101036_4"
+    if base == "104128":
+        if arrival:
+            return "104128_4"
+        if code in ("31", "33", "35", "24", "25",
+                    "20", "21", "22", "23"):
+            return "104128_1"
+        if code in ("41", "45", "47", "43", "51"):
+            return "104128_2"
+        if code in ("AM", "AX", "AP", "6", "12", "16", "14"):
+            return "104128_4" if dest == "天草産交" else "104128_3"
+        if dest == "天草産交":
+            return "104128_4"
+        if any(k in dest for k in
+               ("牛深", "下田", "高浜", "新和", "山の浦")):
+            return "104128_2"
+        if any(k in dest for k in
+               ("富岡", "鬼池", "通詞", "本渡バスセンター")):
+            return "104128_1"
+        return "104128_3"
+    return None
 
 
 def ranking_category(label, raw_code, long_name, parent_route_id,
@@ -2189,6 +2287,9 @@ def build_reference_replicas(canonical, in_pref_bases,
             if not pole:
                 continue
             base = parent_of(pole)
+            # 植木ＩＣの参考行（西鉄ひのくに号）は高速バス乗り場へ
+            if base == "101378":
+                pole = "101378_3"
             if base not in in_pref_bases:
                 continue
             terminal = i == len(stops) - 1
@@ -2549,10 +2650,12 @@ def main():
             tid = r["trip_id"]
             if tid in trips_all:
                 # 近接乗り場判定用: 乗り場ごとに停車する系統コードを
-                # 集める（全便分。方向・パターン違いは同じ系統コード）
+                # 集める（全便分。方向・パターン違いは同じ系統コード）。
+                # 乗り場再構成対象は後段で再構成ポールへ振り分ける
                 code = route_code.get(trips_all[tid]["route_id"], "")
-                pole_route_codes.setdefault(r["stop_id"], set()).add(
-                    (op, code or trips_all[tid]["route_id"]))
+                if parent_of(r["stop_id"]) not in RECONSTRUCTED_BASES:
+                    pole_route_codes.setdefault(r["stop_id"], set()).add(
+                        (op, code or trips_all[tid]["route_id"]))
                 sq = int(r["stop_sequence"])
                 info = cat_info.get(tid)
                 if info is None:
@@ -2599,6 +2702,30 @@ def main():
                 continue
             ev = pole_dir_evidence.setdefault(r["stop_id"], [0, 0])
             ev[0 if later else 1] += 1
+        # 乗り場再構成対象の系統コードは、再構成ポールごとに集める
+        # （近接乗り場判定で乗り場単位の系統集合を使うため）
+        for r in stop_time_rows:
+            base = parent_of(r["stop_id"])
+            if base not in RECONSTRUCTED_BASES:
+                continue
+            trow_all = trips_all.get(r["trip_id"])
+            info = cat_info.get(r["trip_id"])
+            if trow_all is None or info is None:
+                continue
+            pole = classify_reconstructed_pole(
+                base,
+                route_code.get(trow_all["route_id"], ""),
+                route_long.get(trow_all["route_id"], ""),
+                trow_all.get("trip_headsign", ""),
+                stops.get(info[0]["stop_id"], ""),
+                stops.get(info[1]["stop_id"], ""),
+                r.get("pickup_type"),
+                int(r["stop_sequence"])
+                >= int(info[1]["stop_sequence"]))
+            if pole:
+                code = route_code.get(trow_all["route_id"], "")
+                pole_route_codes.setdefault(pole, set()).add(
+                    (op, code or trow_all["route_id"]))
         del stop_time_rows
         for tid, trow in trips_all.items():
             info = cat_info.get(tid)
@@ -2866,6 +2993,15 @@ def main():
                 base = parent_of(sid)
                 terminal = i == len(entries) - 1
                 pickup = not terminal and r.get("pickup_type") != "1"
+                # 乗り場再構成対象は実態の乗り場へ振り分ける
+                # （便の停車列 seq はGTFSポールのまま。RT対応付けは
+                # stop_sequence キーのため影響しない）
+                if base in RECONSTRUCTED_BASES:
+                    sid = classify_reconstructed_pole(
+                        base, trip_obj["raw"], long_name, headsign,
+                        stops.get(entries[0]["stop_id"], ""),
+                        stops.get(entries[-1]["stop_id"], ""),
+                        r.get("pickup_type"), terminal) or sid
                 departure = {
                     "trip": trip_index,
                     "idx": i,
@@ -2879,14 +3015,15 @@ def main():
                 if arr is not None and arr != departure["depSec"]:
                     departure["arrSec"] = arr
                 # 経由地・バッジは trips-all の便辞書ではなく
-                # シャード発車レコードへ持たせる（trips-all 軽量化）
-                if via.get(sid):
-                    departure["via"] = via[sid]
+                # シャード発車レコードへ持たせる（trips-all 軽量化）。
+                # via/badge のキーはGTFSポールのため元のIDで引く
+                if via.get(r["stop_id"]):
+                    departure["via"] = via[r["stop_id"]]
                     # 方面表示の分岐距離判定用（経由地までの
                     # 停留所数。対応付けできない経由地は null）
-                    departure["viaAt"] = via_at[sid]
-                if badge.get(sid):
-                    departure["badge"] = badge[sid]
+                    departure["viaAt"] = via_at[r["stop_id"]]
+                if badge.get(r["stop_id"]):
+                    departure["badge"] = badge[r["stop_id"]]
                 shard_departures.setdefault(base, []).append(departure)
                 if pickup:
                     count_by_base[base] = count_by_base.get(base, 0) + 1
@@ -2924,6 +3061,18 @@ def main():
             origin_pole = key.rsplit("|", 1)[-1]
             shard_fares.setdefault(parent_of(origin_pole), {})[
                 f"{op}:{key}"] = destmap
+            # 乗り場再構成対象は、便詳細の運賃参照（乗車ポール=
+            # 再構成ポール）でも引けるよう同じ運賃表を複製する
+            # （降車ポールはGTFSポールのまま。運賃は乗り場によらない）
+            if parent_of(origin_pole) in RECONSTRUCTED_BASES:
+                route_id = key.rsplit("|", 1)[0]
+                for stop_def in (reference_stops_data().get(
+                        "platformReconstruction") or {}).get("stops", []):
+                    if stop_def.get("base") != parent_of(origin_pole):
+                        continue
+                    for pole_def in stop_def.get("poles", []):
+                        shard_fares[parent_of(origin_pole)][
+                            f"{op}:{route_id}|{pole_def['id']}"] = destmap
         # --- やまびこ号途中発運賃（産交 fare_rules。参考行複製用） ---
         if op == "sankobus":
             yamabiko_route_ids = {
@@ -2996,12 +3145,44 @@ def main():
                 "direction": pole.get("direction", ""),
                 "synthetic": True,
             }
+    # 乗り場再構成（植木ＩＣ・山鹿バスセンター・本渡バスセンター。
+    # 2026-12-31 ユーザー指示）: GTFSポールを実態の乗り場へ
+    # 置き換える。座標・事業者はGTFSポールから流用する
+    # （乗り場ごとの実座標は確定できていないため地図リンクは
+    # 停留所代表点）。便の振り分けは classify_reconstructed_pole。
+    reconstructed_poles = {}  # 基礎ID -> [再構成ポールID]
+    for stop_def in (reference_stops_data().get(
+            "platformReconstruction") or {}).get("stops", []):
+        base = stop_def.get("base")
+        if base not in RECONSTRUCTED_BASES:
+            continue
+        for pole_def in stop_def.get("poles", []):
+            src = pole_info.get(pole_def.get("coordFrom") or "")
+            if src is None:
+                continue
+            pole_info[pole_def["id"]] = {
+                "name": stop_def.get("name") or src["name"],
+                "lat": src["lat"], "lon": src["lon"],
+                "platform": pole_def.get("platform", "") or "",
+                "ops": set(src["ops"]),
+                "label": pole_def.get("label", "") or "",
+                "dirLabel": pole_def.get("dirLabel", "") or "",
+                "sym": pole_def.get("sym", "") or "",
+                "arrivalOnly": bool(pole_def.get("arrivalOnly")),
+                "reconstructed": True,
+            }
+            reconstructed_poles.setdefault(base, []).append(
+                pole_def["id"])
     # 基礎ID単位で、県内ポールが1つでもあれば県内とする
     # （境界付近でポールごとに判定が割れる基礎IDも検索・シャードに
     # 含める。県内停留所を誤って除外しない側に倒す）。
     bases = {}
     for pole, info in pole_info.items():
         bases.setdefault(parent_of(pole), []).append(pole)
+    # 再構成対象はGTFSポールではなく再構成ポールの一覧にする
+    # （pole_info のGTFSポール自体は道のり参照用に残す）
+    for base, poles in reconstructed_poles.items():
+        bases[base] = list(poles)
     in_pref_bases = set()
     mixed_bases = []
     for base, poles in bases.items():
@@ -3019,7 +3200,10 @@ def main():
     for canon in canonical:
         for stop in canon["stops"]:
             if stop["pole"]:
-                pole_route_codes.setdefault(stop["pole"], set()).add(
+                # 植木ＩＣの参考行は高速バス乗り場（再構成ポール）へ
+                pole = ("101378_3" if parent_of(stop["pole"]) == "101378"
+                        else stop["pole"])
+                pole_route_codes.setdefault(pole, set()).add(
                     (canon["op"], canon["route"]))
     replicas = build_reference_replicas(
         canonical, in_pref_bases, yamabiko_fares_by_pole)
@@ -3106,6 +3290,9 @@ def main():
         "nearbyMaxNeighborBases": nearby_stats["maxNeighborBases"],
         "nearbyTotalPairs": nearby_stats["totalPairs"],
         "nearbyFallbackPairs": nearby_stats["fallbackPairs"],
+        "reconstructedPoles": {
+            base: len(poles)
+            for base, poles in reconstructed_poles.items()},
         "twoPoleStops": dir_stats["twoPole"],
         "twoPoleDirected": dir_stats["twoPoleDirected"],
         "twoPoleSakuraStops": dir_stats["twoPoleSakuraStops"],
@@ -3204,6 +3391,12 @@ def main():
     arrival_only_poles = {
         pole for pole, n in pole_arrival_counts.items()
         if n > 0 and pole_pickup_counts.get(pole, 0) == 0}
+    # 乗り場再構成で降車専用と定義した乗り場（山鹿バスセンター
+    # 1番・5番）は、当日便が無くても降車専用として扱う
+    # （5番は降車便を1番へ寄せたため便なし。着便ONでのみ出す）
+    arrival_only_poles |= {
+        pole for pole, info in pole_info.items()
+        if info.get("arrivalOnly")}
     stats["arbitrary"]["arrivalOnlyPoles"] = len(arrival_only_poles)
     print(f"arbitrary: arrivalOnlyPoles={len(arrival_only_poles)}",
           file=sys.stderr)
@@ -3225,6 +3418,15 @@ def main():
         # 自作停留所（益城・人吉IC・八代IC・新八代駅東口）の方面ラベル。GTFSポールには無い
         if info.get("direction"):
             obj["direction"] = info["direction"]
+        # 乗り場再構成ポールの乗り場名・方面ラベル・記号
+        # （植木ＩＣの一般／高速バス区別、山鹿・本渡バスセンターの
+        # 番号乗り場の方面。フロントはタブ・見出しに使う）
+        if info.get("label"):
+            obj["label"] = info["label"]
+        if info.get("dirLabel"):
+            obj["dirLabel"] = info["dirLabel"]
+        if info.get("sym") and variant is None:
+            obj["sym"] = info["sym"]
         # 上り／下り（判定できた場合のみ。2ポールはまとめ／
         # すべてで「上」「下」、併記時は2文字記号の2文字目が
         # 「上」「下」、ポールごとのタブでは「上り」「下り」が

@@ -2034,6 +2034,7 @@ function poleSymbolsById(poles) {
       // まま（どのバス停かを示す頭1文字を落とさないため）。
       out[p.id] = polePlatformLabel(p)
         ? String(p.platform).trim()
+        : p && p.sym ? String(p.sym)
         : p && p.dir ? [...String(p.dir)][0] : poleSymbol(i);
       return;
     }
@@ -2074,7 +2075,8 @@ function poleFullLabel(pole, symbol, opts) {
     if (options.distinctNames && pole.baseName) {
       const parts = [];
       if (platformLabel) parts.push(platformLabel);
-      if (pole.dir) parts.push(String(pole.dir));
+      else if (pole.label) parts.push(String(pole.label));
+      if (pole.dir && !pole.label) parts.push(String(pole.dir));
       const distance = formatDistanceM(options.distanceM);
       if (distance) parts.push(distance);
       const name = memberDisplayName(pole);
@@ -2095,6 +2097,8 @@ function poleFullLabel(pole, symbol, opts) {
   if (platformLabel) {
     return pole.dir ? `${platformLabel}（${pole.dir}）` : platformLabel;
   }
+  // 乗り場再構成ポール（植木ＩＣの一般／高速バス等）は乗り場名そのまま
+  if (pole && pole.label) return String(pole.label);
   if (pole && pole.dir) return String(pole.dir);
   return `${symbol || "A"}ポール`;
 }
@@ -5241,6 +5245,14 @@ if (typeof document !== "undefined") {
           return;
         }
         if (b.getAttribute("data-other")) {
+          // 停留所ページ表示中に押したら停留所検索へ戻る
+          // （お気に入り・最近見た停留所も検索画面に並ぶ。
+          // 2026-12-31 ユーザー指示）
+          if (viewMode === "other" && otherScreen === "page") {
+            openStopSearch();
+            return;
+          }
+          if (viewMode === "other" && otherScreen === "search") return;
           // 前回開いていた停留所ページを復元する（初回は検索画面）
           viewMode = "other";
           otherScreen = otherStopId ? "page" : "search";
@@ -5457,7 +5469,11 @@ if (typeof document !== "undefined") {
       if (otherScreen !== "page") { el.innerHTML = ""; updateTabScrollButtons(); return; }
       const mkOther = (key, label) =>
         `<button class="chip${key === otherTab ? " active" : ""}" data-other-tab="${escapeHtml(key)}" aria-label="${escapeHtml(label)}を表示">${escapeHtml(label)}</button>`;
-      let html = mkOther("summary", "まとめ") + mkOther("all", "すべて");
+      // 停留所検索へすぐ戻れる動線（2026-12-31 ユーザー指示）:
+      // スクロールしても残る固定ヘッダーのタブ列先頭に置く。
+      // 検索画面にはお気に入り・最近見た停留所も並ぶ
+      let html = `<button class="chip" type="button" data-other-back="1" aria-label="停留所検索へ戻る（お気に入り・最近見た停留所）">← 検索</button>` +
+        mkOther("summary", "まとめ") + mkOther("all", "すべて");
       // 桜町BT・熊本駅前ののりば別タブと同じ形で、ひとつの乗場に
       // 対してタブを1つずつ出す（乗場が1つの停留所でもその乗場の
       // タブを出す）。以前の「乗り場別」1タブに全ポールを縦積み
@@ -5481,6 +5497,10 @@ if (typeof document !== "undefined") {
       for (const b of el.querySelectorAll("button")) {
         b.onclick = () => {
           if (Date.now() < suppressTabClickUntil) return;
+          if (b.getAttribute("data-other-back")) {
+            openStopSearch();
+            return;
+          }
           otherTab = b.getAttribute("data-other-tab");
           pendingAnchor = otherTab !== "summary";
           renderTabs(); render();
@@ -5563,7 +5583,7 @@ if (typeof document !== "undefined") {
     const common = "まとめタブで、{DESTS}へ降車できる次のバスと到着時刻を表示（基本は到着予測順2便。発車予測5分以内は全便。表示中より早く着く便があれば最速便を追加する場合あり。位置不明も2便に数え、発車時刻後は表示しません。予測はその停留所自身のRT予測がある場合のみ）。";
     if (viewMode === "other") {
       feat.innerHTML = "<strong>その他の停留所：</strong>" +
-        escapeHtml("まとめは乗り場（ポール）ごとに分け、記号（A・B・C…。ポール2つの停留所で桜町バスターミナル・熊本駅前方面が判定できる場合は「上」「下」、ポールごとのタブでは「上り」「下り」。両方向とも中心経由で判定できない場合は桜町バスターミナルまでのバス停数が少ない方を上りとします。判定できない郊外同士・環状／循環などはA・Bのまま）と方向ラベル（その乗り場から出る当日便で最も多い経由地と最も多い行先。分岐が近く、その経由地を通らない路線もある場合は経由地2つ。分岐先の回廊が合流する主要バス停がある場合はその主要バス停で示します）で表示します。調べたバス停の乗り場から道のり500m以内にある他のバス停の乗り場のうち、調べたバス停を通らない路線がある乗り場を持つバス停も併せて表示し、そのバス停の乗り場は500mを超えるものも含めて全て出します。まとめではバス停名を見出しにして、その下に乗り場ごとの方面表示を並べます。同一名称のバス停でも固定して統合はしません（駅前・駅北口などの駅周辺、括弧書きで区別される停留所も同じです）。表示範囲は調べたバス停が中心で、例えばAB間300m・BC間400m・AC間650mの時はBで調べるとAとCも出ますが、Aで調べるとBだけでCは出ません。候補同士で、調べたバス停を通らない系統が一方は全て他方も通る場合は道のりが近い方だけ出します。併記するバス停には、最も近い乗り場までの道のりを表示します。道のりはOpenStreetMapの道路網で計算しています（© OpenStreetMap contributors、ODbL 1.0）。自作停留所（益城・人吉IC・八代IC・新八代駅東口）は併記の対象外です。桜町バスターミナル・熊本駅前ののりば別タブと同じように、ひとつの乗場に対してタブが1つずつあります（乗場が1つの停留所でもその乗場のタブがあります）。表示便数は表示する乗り場数で変わり、発車予測5分以内の便は枠を超えて全部出します。GTFSで乗り場番号が設定されている乗り場（水道町・上熊本駅前・水前寺駅通り・阿蘇くまもと空港など）は「1のりば」のように番号で表示します。降車専用・終点到着便は既定では出さず、件数注記の切替で「着」バッジ付きで表示できます。当日便が全て降車専用・終点到着の乗り場は、切替OFFではまとめのセクションも乗り場タブも出さず、ONで両方出します（桜町バスターミナル・熊本駅前も同じ）。");
+        escapeHtml("まとめは乗り場（ポール）ごとに分け、記号（A・B・C…。ポール2つの停留所で桜町バスターミナル・熊本駅前方面が判定できる場合は「上」「下」、ポールごとのタブでは「上り」「下り」。両方向とも中心経由で判定できない場合は桜町バスターミナルまでのバス停数が少ない方を上りとします。判定できない郊外同士・環状／循環などはA・Bのまま）と方向ラベル（その乗り場から出る当日便で最も多い経由地と最も多い行先。分岐が近く、その経由地を通らない路線もある場合は経由地2つ。分岐先の回廊が合流する主要バス停がある場合はその主要バス停で示します）で表示します。調べたバス停の乗り場から道のり500m以内にある他のバス停の乗り場のうち、調べたバス停を通らない路線がある乗り場を持つバス停も併せて表示し、そのバス停の乗り場は500mを超えるものも含めて全て出します。まとめではバス停名を見出しにして、その下に乗り場ごとの方面表示を並べます。同一名称のバス停でも固定して統合はしません（駅前・駅北口などの駅周辺、括弧書きで区別される停留所も同じです）。表示範囲は調べたバス停が中心で、例えばAB間300m・BC間400m・AC間650mの時はBで調べるとAとCも出ますが、Aで調べるとBだけでCは出ません。候補同士で、調べたバス停を通らない系統が一方は全て他方も通る場合は道のりが近い方だけ出します。併記するバス停には、最も近い乗り場までの道のりを表示します。道のりはOpenStreetMapの道路網で計算しています（© OpenStreetMap contributors、ODbL 1.0）。自作停留所（益城・人吉IC・八代IC・新八代駅東口）は併記の対象外です。桜町バスターミナル・熊本駅前ののりば別タブと同じように、ひとつの乗場に対してタブが1つずつあります（乗場が1つの停留所でもその乗場のタブがあります）。表示便数は表示する乗り場数で変わり、発車予測5分以内の便は枠を超えて全部出します。GTFSで乗り場番号が設定されている乗り場（水道町・上熊本駅前・水前寺駅通り・阿蘇くまもと空港など）は「1のりば」のように番号で表示します。降車専用・終点到着便は既定では出さず、件数注記の切替で「着」バッジ付きで表示できます。当日便が全て降車専用・終点到着の乗り場は、切替OFFではまとめのセクションも乗り場タブも出さず、ONで両方出します（桜町バスターミナル・熊本駅前も同じ）。植木ＩＣ・山鹿バスセンター・本渡バスセンターはGTFSのポール配置が実際の乗り場配置と合わないため、実態の乗り場へ自作で再構成して表示します（植木ＩＣは桜町方面・山鹿方面の一般路線バスと高速バスの3乗り場、山鹿バスセンターは1〜5のりばで1・5のりばは降車専用、本渡バスセンターは1〜4のりばで4のりばは到着・天草産交方面）。便の振り分けは系統・行先・乗降区分によるため、実際の乗り場と異なる場合があります。停留所ページのタブ列先頭の「← 検索」やヘッダーの「その他の停留所」を押すと、停留所検索（お気に入り・最近見た停留所を含む）へすぐ戻れます。");
     } else if (currentStop === "100002") {
       feat.innerHTML = "<strong>主な行先への次のバス：</strong>" +
         escapeHtml(common.replace("{DESTS}", "熊本駅前・通町筋・熊本城・二の丸駐車場・阿蘇くまもと空港")) +
@@ -7501,12 +7521,13 @@ if (typeof document !== "undefined") {
             ? arrivals.filter((d) => d.stopId === pole.id)
             : deps.filter((d) => d.stopId === pole.id);
           const { picked } = pickStopSummary(group, nowUnix, limit);
-          const label = arrivalOnly
+          const label = pole.dirLabel || (arrivalOnly
             ? "降車専用"
             : directionLabel(group, tripsAll.stopNames) ||
-              pole.direction || "";
+              pole.direction || "");
           const mapUrl = googleMapsUrl(pole.lat, pole.lon);
-          const platformLabel = polePlatformLabel(pole);
+          const platformLabel = polePlatformLabel(pole) ||
+            (pole.label ? String(pole.label) : "");
           const rowsHtml = picked.length
             ? picked.map((d) => compactRowHtml(d, nowUnix, dayStart)).join("")
             : `<div class="group-end">${group.length ? "本日分は終了しました" : "本日の運行はありません"}</div>`;
@@ -7579,10 +7600,10 @@ if (typeof document !== "undefined") {
         const arrivalOnly = isArrivalOnlyPole(pole, arrivalOnlyIds);
         const group = deps.filter((d) => d.stopId === pole.id);
         const groupArr = arrivals.filter((d) => d.stopId === pole.id);
-        const label = arrivalOnly
+        const label = pole.dirLabel || (arrivalOnly
           ? "降車専用"
           : directionLabel(group, tripsAll.stopNames) ||
-            pole.direction || "";
+            pole.direction || "");
         const mapUrl = googleMapsUrl(pole.lat, pole.lon);
         const { html, anchorDep } = allRowsHtml(
           group, groupArr, nowUnix, dayStart, {});
