@@ -419,6 +419,121 @@ def display_route(raw_code, long_name, dest_name, boarding_parent):
     return code
 
 
+# 系統番号の頭文字が表す方面（桜町バスターミナルから見た方位角。
+# A・C=北、E=北東、F・G・H・L・Y=東、K=東南、M=南、R・S=南西、
+# T・W=西）。スラッシュ併記便の区間判定用。
+ROUTE_CODE_SECTOR = {
+    "A": 0, "C": 0, "E": 45, "F": 90, "G": 90, "H": 90, "K": 110,
+    "L": 90, "M": 180, "R": 225, "S": 225, "T": 270, "W": 270,
+    "Y": 90,
+}
+SAKURAMACHI_COORD = (32.8025, 130.7083)
+
+
+def _segment_bearing(stop_ids, stop_coords):
+    """区間内停留所の桜町BTからの方位（単位ベクトル平均）。"""
+    vx = vy = 0.0
+    cos_lat = math.cos(math.radians(SAKURAMACHI_COORD[0]))
+    for sid in stop_ids:
+        lat, lon = stop_coords.get(sid, (None, None))
+        try:
+            dy = float(lat) - SAKURAMACHI_COORD[0]
+            dx = (float(lon) - SAKURAMACHI_COORD[1]) * cos_lat
+        except (TypeError, ValueError):
+            continue
+        dist = math.hypot(dx, dy)
+        if dist < 0.01:  # 桜町BT近傍は方位を決めない
+            continue
+        vx += dx / dist
+        vy += dy / dist
+    if vx == 0 and vy == 0:
+        return None
+    return math.degrees(math.atan2(vx, vy)) % 360
+
+
+def slash_route_segments(raw_code, stop_ids, stop_names, stop_coords,
+                         single_code_bases=None):
+    """スラッシュ併記便の区間ごとの系統コード [[開始index, コード], ...]。
+
+    系統番号が途中で変わる便（例: K3-3/T1-1 小島〜桜町BTは T1-1、
+    桜町BT〜木山は K3-3）は、乗車停留所の区間で有効なコードを
+    表示する（ユーザー指摘2026-12-31。その他停留所では熊本駅前
+    以外の西側停留所でも東側コードが出ていた）。
+
+    区間の境界は桜町バスターミナル（基礎ID 100002）。桜町BTを
+    通らない便（A1-1/K6-0 等、通町筋経由で中心を抜ける）は
+    通町筋を境界にする。各区間のコードは、区間内停留所の
+    桜町BTからの方位と系統番号の頭文字の方面（ROUTE_CODE_SECTOR）
+    が最も近い方を選ぶ（H1-1/W1-1 のような桜町BTを2回通る便は
+    区間ごとに判定する）。境界停留所自体は発車後の区間のコード
+    （境界で系統番号が変わり、新しい番号で発車する）。
+
+    境界が始発・終点にしか無い便（K1-5/R2-1 桜町BT発等）は
+    区間が1つになるため、単独コード便が停車する基礎ID集合
+    （single_code_bases）で証拠のある停留所から切り替え位置を
+    推定する。証拠が足りない便（C7-1/C7-7 等）は先頭コードの
+    ままにする。スラッシュ併記でなければ None。
+    """
+    code = (raw_code or "").strip()
+    if "/" not in code:
+        return None
+    parts = [p.strip() for p in code.split("/") if p.strip()]
+    if len(parts) != 2 or not stop_ids:
+        return None
+    anchors = [i for i, sid in enumerate(stop_ids)
+               if parent_of(sid) == "100002"]
+    if not anchors:
+        anchors = [i for i, sid in enumerate(stop_ids)
+                   if stop_names.get(sid) == "通町筋"]
+    bounds = [0] + [a for a in anchors if 0 < a < len(stop_ids)] \
+        + [len(stop_ids)]
+    segments = [(bounds[k], bounds[k + 1])
+                for k in range(len(bounds) - 1)
+                if bounds[k + 1] > bounds[k]]
+    if len(segments) <= 1:
+        # 単独コード便の停車証拠で切り替え位置を推定する
+        single_code_bases = single_code_bases or {}
+        evidence = []
+        for sid in stop_ids:
+            base = parent_of(sid)
+            in_a = base in single_code_bases.get(parts[0], set())
+            in_b = base in single_code_bases.get(parts[1], set())
+            evidence.append(parts[0] if in_a and not in_b
+                            else parts[1] if in_b and not in_a else None)
+        supported = sum(1 for e in evidence if e)
+        best = None
+        for split in range(1, len(stop_ids)):
+            for first, second in ((parts[0], parts[1]),
+                                  (parts[1], parts[0])):
+                violations = sum(
+                    1 for i, e in enumerate(evidence)
+                    if e and e != (first if i < split else second))
+                if best is None or violations < best[0]:
+                    best = (violations, split, first, second)
+        if best and supported >= 4 \
+                and best[0] <= max(1, supported // 10):
+            return [[0, best[2]], [best[1], best[3]]]
+        return [[0, parts[0]]]
+
+    def angle_diff(a, b):
+        diff = abs(a - b) % 360
+        return min(diff, 360 - diff)
+
+    out = []
+    for lo, hi in segments:
+        bearing = _segment_bearing(stop_ids[lo:hi], stop_coords)
+        if bearing is None:
+            chosen = out[-1][1] if out else parts[0]
+        else:
+            chosen = min(
+                parts,
+                key=lambda p: angle_diff(
+                    bearing, ROUTE_CODE_SECTOR.get(p[0], 0)))
+        if not out or out[-1][1] != chosen:
+            out.append([lo, chosen])
+    return out
+
+
 def ranking_route_label(raw_code, long_name, dest_name):
     """遅延ランキング便行の系統表示名（スペース版 displayRouteCode 相当）。
 
@@ -2734,6 +2849,10 @@ def main():
         cat_info = {}  # trip_id -> [最小seq行, 最大seq行, 市内停留所あり]
         center_range = {}  # trip_id -> [中心停留所の最小seq, 最大seq]
         sakura_seqs = {}  # trip_id -> [桜町BTのseq]（上り／下り判定用）
+        # スラッシュ併記便の区間解決用: 単独コード便の停車基礎ID集合と
+        # スラッシュ便の停車列（系統集合は区間コードで集めるため後段処理）
+        single_code_bases = {}
+        slash_seq = {}
         stop_time_rows = rows(files, "stop_times.txt")
         for r in stop_time_rows:
             tid = r["trip_id"]
@@ -2743,9 +2862,19 @@ def main():
                 # 空港リムジン・都市間バスは判定から除くため集めない
                 # （ユーザー指示2026-12-31。水道町中心で通町筋を
                 # 併記しない）。乗り場再構成対象は後段で再構成
-                # ポールへ振り分ける
+                # ポールへ振り分ける。スラッシュ併記便は区間で
+                # 有効なコードが変わるため、併記文字列のままでは
+                # 集めず後段で区間コードに解決して集める
+                # （ユーザー指摘2026-12-31）
                 code = route_code.get(trips_all[tid]["route_id"], "")
-                if (parent_of(r["stop_id"]) not in RECONSTRUCTED_BASES
+                if "/" in code:
+                    slash_seq.setdefault(tid, []).append(r)
+                elif code:
+                    single_code_bases.setdefault(code, set()).add(
+                        parent_of(r["stop_id"]))
+                if ("/" not in code
+                        and parent_of(r["stop_id"])
+                        not in RECONSTRUCTED_BASES
                         and not is_airport_or_intercity_route(
                             code,
                             route_long.get(trips_all[tid]["route_id"], ""),
@@ -2823,13 +2952,50 @@ def main():
             if pole:
                 code = route_code.get(trow_all["route_id"], "")
                 # 空港リムジン・都市間バスは近接判定から除く
-                # （ユーザー指示2026-12-31）
-                if not is_airport_or_intercity_route(
-                        code,
-                        route_long.get(trow_all["route_id"], ""),
-                        route_parent.get(trow_all["route_id"], "")):
+                # （ユーザー指示2026-12-31）。スラッシュ併記便は
+                # 後段で区間コードに解決して集める
+                if ("/" not in code
+                        and not is_airport_or_intercity_route(
+                            code,
+                            route_long.get(trow_all["route_id"], ""),
+                            route_parent.get(trow_all["route_id"], ""))):
                     pole_route_codes.setdefault(pole, set()).add(
                         (op, code or trow_all["route_id"]))
+        # スラッシュ併記便の系統集合は、停車位置の区間で有効な
+        # コードで集める（併記文字列のままだと、中心を通る便でも
+        # 区間コードが違う相手乗り場で「中心を通らない路線」に
+        # 数えられたり、その逆になったりする）
+        for tid, srows in slash_seq.items():
+            trow_all = trips_all[tid]
+            code = route_code.get(trow_all["route_id"], "")
+            if is_airport_or_intercity_route(
+                    code, route_long.get(trow_all["route_id"], ""),
+                    route_parent.get(trow_all["route_id"], "")):
+                continue
+            srows.sort(key=lambda r: int(r["stop_sequence"]))
+            stop_ids = [r["stop_id"] for r in srows]
+            segments = slash_route_segments(
+                code, stop_ids, stops, stop_coords, single_code_bases)
+            if not segments:
+                continue
+            for i, r in enumerate(srows):
+                resolved = segments[0][1]
+                for start, seg_code in segments:
+                    if i >= start:
+                        resolved = seg_code
+                base = parent_of(r["stop_id"])
+                pole = r["stop_id"]
+                if base in RECONSTRUCTED_BASES:
+                    pole = classify_reconstructed_pole(
+                        base, code,
+                        route_long.get(trow_all["route_id"], ""),
+                        trow_all.get("trip_headsign", ""),
+                        stops.get(stop_ids[0], ""),
+                        stops.get(stop_ids[-1], ""),
+                        r.get("pickup_type"), i == len(srows) - 1,
+                        op=op, pole_id=r["stop_id"]) or pole
+                pole_route_codes.setdefault(pole, set()).add(
+                    (op, resolved))
         del stop_time_rows
         for tid, trow in trips_all.items():
             info = cat_info.get(tid)
@@ -3016,11 +3182,13 @@ def main():
             dest_name = stops.get(entries[-1]["stop_id"], "") or trow.get("trip_headsign", "")
             raw = route_code.get(trow["route_id"], "")
             long_name = route_long.get(trow["route_id"], "")
-            # trips-all の系統表示: スラッシュ併記は非西側（桜町BT側）
-            # 解決を route とし、西側（熊本駅前）解決が異なる場合だけ
-            # routeWest を追加する（フロントは乗車基礎IDが100339の
-            # 時だけ routeWest を使う。S/T始まり=西側、それ以外は
-            # 非西側という現行ヒューリスティクスの一般化で、近似）。
+            # trips-all の系統表示: スラッシュ併記便は区間ごとの
+            # コードを routeSplit（[[開始index, コード], ...]）に
+            # 持ち、フロントは乗車位置の区間コードを表示する
+            # （ユーザー指摘2026-12-31。従来は熊本駅前だけ西側
+            # コードに解決し、それ以外の西側停留所では東側コードが
+            # 出ていた）。route / routeWest は区間解決できない
+            # 場合と旧データ互換のフォールバックとして残す。
             route_other = display_route(raw, long_name, dest_name, "")
             route_west = display_route(raw, long_name, dest_name, "100339")
             trip_obj = {
@@ -3036,6 +3204,12 @@ def main():
             }
             if route_west != route_other:
                 trip_obj["routeWest"] = route_west
+            route_split = slash_route_segments(
+                raw, [e[0] for e in built], stops, stop_coords,
+                single_code_bases)
+            if route_split and (len(route_split) > 1
+                                 or route_split[0][1] != route_other):
+                trip_obj["routeSplit"] = route_split
             if is_late_night_route(long_name):
                 trip_obj["lateNight"] = True
             if arr_diff:

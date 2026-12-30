@@ -371,11 +371,29 @@ function enrichDeparture(dep, ctx) {
   const schedUnix = dayStart + dep.depSec;
   const base = {
     ...dep,
-    // routeWest は熊本駅前（100339）で乗車する場合だけ系統表示に使う
-    // （降車専用・終点到着として表示する便には使わない）。
-    route: trip.routeWest && parentOf(dep.stopId) === "100339" &&
-        dep.pickup !== false && !dep.arrivalOnly
-      ? trip.routeWest : trip.route,
+    // 系統番号が途中で変わる便（スラッシュ併記）は、乗車位置の
+    // 区間で有効なコードを表示する（routeSplit は前処理が区間
+    // 境界の停車indexとコードを持つ。境界停留所は発車後の区間の
+    // コード、降車専用・終点到着として表示する場合は到着区間の
+    // コード）。routeSplit が無い旧データは従来どおり、熊本駅前
+    // （100339）乗車時だけ routeWest を使う。
+    route: (() => {
+      if (Array.isArray(trip.routeSplit) && trip.routeSplit.length &&
+          Number.isFinite(dep.idx)) {
+        let chosen = trip.routeSplit[0][1];
+        for (const [start, code] of trip.routeSplit) {
+          if (dep.idx > start ||
+              (dep.idx === start && dep.pickup !== false &&
+               !dep.arrivalOnly)) {
+            chosen = code;
+          }
+        }
+        return chosen;
+      }
+      return trip.routeWest && parentOf(dep.stopId) === "100339" &&
+          dep.pickup !== false && !dep.arrivalOnly
+        ? trip.routeWest : trip.route;
+    })(),
     rawRoute: trip.raw, dest: destLabel(trip), op: trip.op,
     schedUnix, schedTime: fmtTime(dep.depSec),
     originUnix: dayStart + trip.origin,
