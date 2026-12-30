@@ -1771,6 +1771,11 @@ function isDistinctNameGroup(stop) {
 // 「原水駅前」で原水駅北口は出ない。
 function expandStopCandidates(stop) {
   if (isDistinctNameGroup(stop) && (stop.members || []).length > 1) {
+    // 統合名が統合元のどれかと同じ場合（500m統合の代表名など）は
+    // 統合名を全統合元のキーにしない。そのバス停名で検索した時に
+    // 他の統合元まで候補に出てしまうため
+    const groupNameIsMember = stop.members.some(
+      (m) => m && m.name === stop.name);
     return stop.members.map((member) => ({
       id: member.id,
       name: member.name,
@@ -1783,8 +1788,10 @@ function expandStopCandidates(stop) {
       _searchKeys: [
         normalizeSearchText(member.name),
         normalizeSearchText(member.kana),
-        normalizeSearchText(stop.name),
-        normalizeSearchText(stop.kana),
+        ...(groupNameIsMember ? [] : [
+          normalizeSearchText(stop.name),
+          normalizeSearchText(stop.kana),
+        ]),
         ...((member.aliases) || []).flatMap((a) => [
           normalizeSearchText(a && a.name),
           normalizeSearchText(a && a.kana),
@@ -5548,7 +5555,7 @@ if (typeof document !== "undefined") {
     const common = "まとめタブで、{DESTS}へ降車できる次のバスと到着時刻を表示（基本は到着予測順2便。発車予測5分以内は全便。表示中より早く着く便があれば最速便を追加する場合あり。位置不明も2便に数え、発車時刻後は表示しません。予測はその停留所自身のRT予測がある場合のみ）。";
     if (viewMode === "other") {
       feat.innerHTML = "<strong>その他の停留所：</strong>" +
-        escapeHtml("まとめは乗り場（ポール）ごとに分け、記号（A・B・C…。ポール2つの停留所で桜町バスターミナル・熊本駅前方面が判定できる場合は「上」「下」、ポールごとのタブでは「上り」「下り」。両方向とも中心経由で判定できない場合は桜町バスターミナルまでのバス停数が少ない方を上りとします。判定できない郊外同士・環状／循環などはA・Bのまま）と方向ラベル（その乗り場から出る当日便で最も多い経由地と最も多い行先。分岐が近く、その経由地を通らない路線もある場合は経由地2つ。分岐先の回廊が合流する主要バス停がある場合はその主要バス停で示します）で表示します。括弧書きで区別され隣接する停留所（楠団地・熊日前など、ポール同士800m以内）は1停留所に統合し、記号は括弧内の一文字目＋その停留所内のポール記号の2文字（例: 二A・楡A。上り／下りが判定できたポールは二上・楡下のように2文字目が「上」「下」。ポールごとのタブでは括弧内そのまま＋上り／下り）で表示します。人吉IC（人吉ＩＣ乗降口と統合）・八代IC（八代ＩＣ前と統合）・宇土市役所前・新八代駅（東口の高速バス乗り場と西口の一般路線バスを統合し、記号は「東A」「西A」、ポールごとのタブでは「東口（高速バス）」「西口（一般路線バス）」で区別）も同じ2文字記号で一体表示します。駅前・駅北口・駅南口・駅入口などで隣接する原水駅・光の森駅・長陽駅・水前寺駅・一勝地駅・宇土駅・大津駅・高森駅も1停留所に統合し、記号は区別の頭1文字＋ポール記号の2文字（前A・北A・南A、上り／下りが判定できれば前上・北下など）、ポールごとのタブでは駅前・駅北口などそのまま＋上り／下りを表示します。両方に停まる路線が存在しない国立病院・再春医療センター・天草中央総合病院・南熊本・藤崎宮前・阿蘇プラザホテル・菊水IC（菊水インターチェンジと統合）・武蔵ヶ丘（熊本）（武蔵ヶ丘高速バス停前と統合。武蔵ヶ丘（菊陽）側とは別停留所）も同じ方式で統合し、記号は前／構・前／－・駅／－・玄／－・高／イ・熊／高の頭1文字＋ポール記号の2文字、ポールごとのタブでは前・構内・駅前・駅・玄関前・無印・高速バス・インターチェンジ・熊本・高速バス停前と区別します。大津駅には肥後大津駅も含みます（記号は肥Aなど）。桜町バスターミナル・熊本駅前ののりば別タブと同じように、ひとつの乗場に対してタブが1つずつあります（乗場が1つの停留所でもその乗場のタブがあります）。表示便数は表示する乗り場数で変わり、発車予測5分以内の便は枠を超えて全部出します。GTFSで乗り場番号が設定されている乗り場（水道町・上熊本駅前・水前寺駅通り・阿蘇くまもと空港など）は「1番のりば」のように番号で表示します。降車専用・終点到着便は既定では出さず、件数注記の切替で「着」バッジ付きで表示できます。当日便が全て降車専用・終点到着の乗り場は、切替OFFではまとめのセクションも乗り場タブも出さず、ONで両方出します（桜町バスターミナル・熊本駅前も同じ）。");
+        escapeHtml("まとめは乗り場（ポール）ごとに分け、記号（A・B・C…。ポール2つの停留所で桜町バスターミナル・熊本駅前方面が判定できる場合は「上」「下」、ポールごとのタブでは「上り」「下り」。両方向とも中心経由で判定できない場合は桜町バスターミナルまでのバス停数が少ない方を上りとします。判定できない郊外同士・環状／循環などはA・Bのまま）と方向ラベル（その乗り場から出る当日便で最も多い経由地と最も多い行先。分岐が近く、その経由地を通らない路線もある場合は経由地2つ。分岐先の回廊が合流する主要バス停がある場合はその主要バス停で示します）で表示します。括弧書きで区別され隣接する停留所（楠団地・熊日前など、ポール同士800m以内）は1停留所に統合し、記号は括弧内の一文字目＋その停留所内のポール記号の2文字（例: 二A・楡A。上り／下りが判定できたポールは二上・楡下のように2文字目が「上」「下」。ポールごとのタブでは括弧内そのまま＋上り／下り）で表示します。人吉IC（人吉ＩＣ乗降口と統合）・八代IC（八代ＩＣ前と統合）・宇土市役所前・新八代駅（東口の高速バス乗り場と西口の一般路線バスを統合し、記号は「東A」「西A」、ポールごとのタブでは「東口（高速バス）」「西口（一般路線バス）」で区別）も同じ2文字記号で一体表示します。駅前・駅北口・駅南口・駅入口などで隣接する原水駅・光の森駅・長陽駅・水前寺駅・一勝地駅・宇土駅・大津駅・高森駅も1停留所に統合し、記号は区別の頭1文字＋ポール記号の2文字（前A・北A・南A、上り／下りが判定できれば前上・北下など）、ポールごとのタブでは駅前・駅北口などそのまま＋上り／下りを表示します。両方に停まる路線が存在しない国立病院・再春医療センター・天草中央総合病院・南熊本・藤崎宮前・阿蘇プラザホテル・菊水IC（菊水インターチェンジと統合）・武蔵ヶ丘（熊本）（武蔵ヶ丘高速バス停前と統合。武蔵ヶ丘（菊陽）側とは別停留所）も同じ方式で統合し、記号は前／構・前／－・駅／－・玄／－・高／イ・熊／高の頭1文字＋ポール記号の2文字、ポールごとのタブでは前・構内・駅前・駅・玄関前・無印・高速バス・インターチェンジ・熊本・高速バス停前と区別します。大津駅には肥後大津駅も含みます（記号は肥Aなど）。このほか、500m以内にあって両方を通る系統が無いバス停同士も1停留所に統合し、まとめでは統合元のバス停名を見出しにして、その下に乗り場ごとの方面表示を並べます（検索では統合元のバス停ごとに出ます）。桜町バスターミナル・熊本駅前ののりば別タブと同じように、ひとつの乗場に対してタブが1つずつあります（乗場が1つの停留所でもその乗場のタブがあります）。表示便数は表示する乗り場数で変わり、発車予測5分以内の便は枠を超えて全部出します。GTFSで乗り場番号が設定されている乗り場（水道町・上熊本駅前・水前寺駅通り・阿蘇くまもと空港など）は「1番のりば」のように番号で表示します。降車専用・終点到着便は既定では出さず、件数注記の切替で「着」バッジ付きで表示できます。当日便が全て降車専用・終点到着の乗り場は、切替OFFではまとめのセクションも乗り場タブも出さず、ONで両方出します（桜町バスターミナル・熊本駅前も同じ）。");
     } else if (currentStop === "100002") {
       feat.innerHTML = "<strong>主な行先への次のバス：</strong>" +
         escapeHtml(common.replace("{DESTS}", "熊本駅前・通町筋・熊本城・二の丸駐車場・阿蘇くまもと空港")) +
@@ -7477,7 +7484,7 @@ if (typeof document !== "undefined") {
         // 表示便数は表示する乗り場数で決める（降車専用を隠した
         // 分だけ他の乗り場を多く出す）
         const limit = summaryLimitForPoleCount(visiblePoleList.length);
-        const sections = visiblePoleList.map((pole) => {
+        const poleSectionHtml = (pole) => {
           const arrivalOnly = isArrivalOnlyPole(pole, arrivalOnlyIds);
           // 降車専用の乗り場は着便ONの時だけセクションを出し、
           // 次の着便を「着」バッジ付きで出す。発車便のある
@@ -7492,14 +7499,6 @@ if (typeof document !== "undefined") {
               pole.direction || "";
           const mapUrl = googleMapsUrl(pole.lat, pole.lon);
           const platformLabel = polePlatformLabel(pole);
-          // 異なるバス停名の統合は、違う名称のバス停が分かるよう
-          // 統合元のバス停名を出し、選んだバス停以外には選んだ
-          // バス停からの距離（ポール同士の最短直線距離）も出す
-          const memberName = distinctNames ? memberDisplayName(pole) : "";
-          const memberDistance = distinctNames && selectedBaseId &&
-              pole.base && pole.base !== selectedBaseId
-            ? formatDistanceM(
-                memberDistanceM(poles, selectedBaseId, pole.base)) : "";
           const rowsHtml = picked.length
             ? picked.map((d) => compactRowHtml(d, nowUnix, dayStart)).join("")
             : `<div class="group-end">${group.length ? "本日分は終了しました" : "本日の運行はありません"}</div>`;
@@ -7510,15 +7509,51 @@ if (typeof document !== "undefined") {
               ? `<span class="pole-sym">${escapeHtml(poleSymbols[pole.id] || "")}</span>` : "") +
             (platformLabel
               ? `<span class="pole-platform">${escapeHtml(platformLabel)}</span>` : "") +
-            (memberName
-              ? `<span class="pole-name">${escapeHtml(memberName)}${pole.dir ? `（${escapeHtml(pole.dir)}）` : ""}</span>` : "") +
-            (memberDistance
-              ? `<span class="pole-distance">${escapeHtml(memberDistance)}</span>` : "") +
+            (pole.dir && !platformLabel
+              ? `<span class="pole-platform">${escapeHtml(pole.dir)}</span>` : "") +
             (label ? `<span class="pole-dir">${escapeHtml(label)}</span>` : "") +
             (mapUrl
               ? `<a class="pole-map" href="${escapeHtml(mapUrl)}" target="_blank" rel="noopener">地図</a>` : "") +
             `</div>${rowsHtml}</div></div>`;
-        });
+        };
+        // 統合バス停は、統合元のバス停名を乗り場表示の1段階上の
+        // 見出しにし、その下に乗り場（ポール）ごとの方面表示を
+        // 並べる階層表示にする（2026-12-30 ユーザー指示）。
+        // 選んだバス停以外には選んだバス停からの距離（ポール同士
+        // の最短直線距離）を見出しに付ける。並びは選んだバス停が
+        // 先頭（visiblePoleList の順序を保つ）。
+        const mergedGroup = poles.some((p) => p.variant !== undefined);
+        let sections;
+        if (mergedGroup) {
+          const memberGroups = [];
+          const byBase = new Map();
+          for (const pole of visiblePoleList) {
+            const base = pole.base || parentOf(pole.id);
+            if (!byBase.has(base)) {
+              const entry = { base, poles: [] };
+              byBase.set(base, entry);
+              memberGroups.push(entry);
+            }
+            byBase.get(base).poles.push(pole);
+          }
+          sections = memberGroups.map((entry) => {
+            const memberName = memberDisplayName(entry.poles[0]);
+            const memberDistance = distinctNames && selectedBaseId &&
+                entry.base !== selectedBaseId
+              ? formatDistanceM(
+                  memberDistanceM(poles, selectedBaseId, entry.base)) : "";
+            return `<div class="member-section">` +
+              `<div class="member-head">` +
+              `<span class="member-name">${escapeHtml(memberName)}</span>` +
+              (memberDistance
+                ? `<span class="pole-distance">${escapeHtml(memberDistance)}</span>` : "") +
+              `</div>` +
+              entry.poles.map(poleSectionHtml).join("") +
+              `</div>`;
+          });
+        } else {
+          sections = visiblePoleList.map(poleSectionHtml);
+        }
         bodyHtml = noteHtml + columnGridHtml(sections);
       }
     } else if (otherTab.startsWith("pole:") && poles.length >= 1) {

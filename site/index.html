@@ -478,8 +478,12 @@
   .pole-head { display: flex; align-items: center; gap: 0.5rem; padding: 0.4375rem 0.5rem; border-bottom: 1px solid var(--border); background: var(--surface); }
   .pole-sym { flex: 0 0 auto; min-width: 1.75rem; height: 1.75rem; padding: 0 0.25rem; background: var(--surface-raised); color: var(--accent); display: inline-flex; align-items: center; justify-content: center; font-size: 1rem; font-weight: 900; white-space: nowrap; }
   .pole-platform { flex: 0 0 auto; font-weight: 900; font-size: 0.8125rem; white-space: nowrap; }
-  /* 異なるバス停名で統合している場合の統合元バス停名と、
-     選んだバス停からの距離（まとめセクション見出し） */
+  /* 統合バス停の階層表示: 統合元のバス停名は乗り場表示の
+     1段階上の見出し（2026-12-30 ユーザー指示） */
+  .member-section { border-bottom: 3px solid var(--separator); }
+  .member-head { display: flex; align-items: center; gap: 0.5rem; padding: 0.5rem; background: var(--surface-raised); border-bottom: 1px solid var(--border); }
+  .member-name { flex: 0 1 auto; min-width: 0; font-weight: 900; font-size: 1rem; overflow-wrap: anywhere; }
+  .member-section .pole-section { border-bottom: none; }
   .pole-name { flex: 0 1 auto; min-width: 0; font-weight: 900; font-size: 0.875rem; overflow-wrap: anywhere; }
   .pole-distance { flex: 0 0 auto; font-size: 0.75rem; color: var(--dim); white-space: nowrap; }
   .pole-count { flex: 0 0 auto; font-size: 0.75rem; color: var(--dim); white-space: nowrap; }
