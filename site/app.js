@@ -2180,6 +2180,19 @@ function directionDests(deps) {
     .sort((a, b) => b.count - a.count || a.first - b.first);
   return ranked.length ? [ranked[0].dest] : [];
 }
+// 方向ラベルの例外（2026-12-30 ユーザー指示）。白川公園前（下り）
+// は近くに分岐点があり、東向きは子飼、北向きは三軒町・坪井の
+// 2回廊に分かれて北熊本で合流する。GTFSの経由地表示に「北熊本」
+// は一切現れない（2026-12-10生成データで経由地としての出現0件）
+// ため通常の候補選定では北熊本が出ず、分岐時は「子飼・三軒町
+// 方面」になるが、方面としては合流先の北熊本で示す方が実態に
+// 合う（北熊本通過は当日313便中102便・乗車から8〜9停、子飼回廊
+// とは15停以内で合流しない）。分岐条件自体は通常どおり判定し、
+// 成立した場合だけ第二経由地の表記を差し替える。他の乗り場には
+// 影響しない。
+const DIRECTION_LABEL_EXCEPTIONS = {
+  "100582_2": { from: ["子飼", "三軒町"], to: ["子飼", "北熊本"] },
+};
 function directionViaPoints(deps) {
   const list = (deps || []).filter((d) => d && typeof d === "object");
   if (!list.length) return [];
@@ -2226,7 +2239,15 @@ function directionViaPoints(deps) {
       const relaxed = q.count >= list.length * 0.30 &&
         pAt <= 7 && qAt <= 7 &&
         !directionRoutesRejoin(list, p.point, q.point);
-      if (near || relaxed) return [p.point, q.point];
+      if (near || relaxed) {
+        const stopId = list.length ? list[0].stopId : null;
+        const ex = stopId ? DIRECTION_LABEL_EXCEPTIONS[stopId] : null;
+        if (ex && ((p.point === ex.from[0] && q.point === ex.from[1]) ||
+            (p.point === ex.from[1] && q.point === ex.from[0]))) {
+          return [...ex.to];
+        }
+        return [p.point, q.point];
+      }
     }
   }
   return [p.point];
@@ -2287,9 +2308,12 @@ function toggleFavoriteList(list, id, max) {
   cur.push(id);
   return { list: cur, added: true, removed: false, full: false };
 }
-// 最近見た停留所（最大5件・新しい順・重複は先頭へ移動）
+// 最近見た停留所（最大20件・新しい順・重複は先頭へ移動。
+// 2026-12-30 ユーザー指示で5件から20件へ。保存キー
+// board-recent-stops は従来どおりで、既存の保存分はそのまま読める）
+const RECENT_STOPS_MAX = 20;
 function pushRecentList(list, id, max) {
-  const limit = max || 5;
+  const limit = max || RECENT_STOPS_MAX;
   return [id, ...(list || []).filter((x) => x !== id)].slice(0, limit);
 }
 // 停留所名の末尾括弧書きを分ける（発車案内画面では薄く小さく出す。
@@ -3654,7 +3678,7 @@ if (typeof document !== "undefined") {
   let viewMode = localStorage.getItem("board-view") === "ranking" ? "ranking"
     : localStorage.getItem("board-view") === "other" ? "other" : "stop";
   // その他の停留所: 検索画面／停留所ページ。前回開いていた停留所を
-  // 復元し、初回は検索画面。お気に入り最大10件・登録順、最近見た5件。
+  // 復元し、初回は検索画面。お気に入り最大10件・登録順、最近見た20件。
   function loadIdList(key, max) {
     try {
       const v = JSON.parse(localStorage.getItem(key) || "[]");
@@ -3673,7 +3697,7 @@ if (typeof document !== "undefined") {
       localStorage.getItem("board-other-screen") === "page" ? "page" : "search";
   let otherTab = "summary"; // summary | all | pole:<ポールID>（ポールごとのタブ）
   let favoriteStops = loadIdList("board-favorite-stops", 10);
-  let recentStops = loadIdList("board-recent-stops", 5);
+  let recentStops = loadIdList("board-recent-stops", RECENT_STOPS_MAX);
   let stopQuery = "";
   let favNotice = "";
   let focusSearchInput = false;
@@ -3782,7 +3806,7 @@ if (typeof document !== "undefined") {
         localStorage.setItem("board-view", "other");
         localStorage.setItem("board-other-stop", otherStopId);
         localStorage.setItem("board-other-screen", "page");
-        recentStops = pushRecentList(recentStops, otherStopId, 5);
+        recentStops = pushRecentList(recentStops, otherStopId, RECENT_STOPS_MAX);
         saveIdList("board-recent-stops", recentStops);
       }
     }
@@ -5212,7 +5236,7 @@ if (typeof document !== "undefined") {
         .filter((d) => d.stopId === pole.id)
         .map((d) => ({ dest: d.trip.dest || d.trip.headsign || "",
           via: d.via || [], viaAt: d.viaAt || [],
-          trip: d.trip, idx: d.idx }));
+          trip: d.trip, idx: d.idx, stopId: d.stopId }));
       const label = directionLabel(group) || pole.direction || "";
       if (label) out[pole.id] = label;
     }
@@ -6993,7 +7017,7 @@ if (typeof document !== "undefined") {
       favoriteStops = fav;
       saveIdList("board-favorite-stops", favoriteStops);
     }
-    const rec = [...new Set(recentStops)].slice(0, 5);
+    const rec = [...new Set(recentStops)].slice(0, RECENT_STOPS_MAX);
     if (JSON.stringify(rec) !== JSON.stringify(recentStops)) {
       recentStops = rec;
       saveIdList("board-recent-stops", recentStops);
@@ -7100,7 +7124,7 @@ if (typeof document !== "undefined") {
     localStorage.setItem("board-view", "other");
     localStorage.setItem("board-other-stop", id);
     localStorage.setItem("board-other-screen", "page");
-    recentStops = pushRecentList(recentStops, id, 5);
+    recentStops = pushRecentList(recentStops, id, RECENT_STOPS_MAX);
     saveIdList("board-recent-stops", recentStops);
     updateStopUrl(id);
     pendingAnchor = false;
