@@ -2167,6 +2167,23 @@ function pickStopSummary(group, nowUnix, limit) {
 // するものは方面としては別方向とみなし緩和する。
 // 経由地が無い場合は最も多い行先だけ、行先が経由地と同一の
 // 場合は経由地だけを出す。
+// 主要バス停（2026-12-30 ユーザー指示で候補に追加）: 経由地表示に
+// 無い停留所も方面表示の候補に入れる。主要バス停は、現在の系統
+// 番号が導入された時の一覧表（熊本県「9月11日(水)から案内番号が
+// 変わります」2019年、https://www.pref.kumamoto.jp/uploaded/
+// attachment/32723.pdf）に書かれているバス停名337件（運行ルート列
+// と系統説明欄から抽出。北熊本を含む）。分岐が成立した場合、
+// 次点経由地Qの先（中央値でQより下流、乗車から10停以内）にあり、
+// Qを通る便とQを通らない便の両方を集約する主要バス停があれば、
+// Qの代わりにその主要バス停で示す。条件: 通過便がQの8割以上・
+// 当日便の15%以上・当日便の80%未満、Qを通らない便の通過が
+// 当日便の10%以上かつその主要バス停通過便の2割以上、最多経由地P
+// を通る便の通過が2割以下。例: 白川公園前（下り）は子飼134便に
+// 対し三軒町111便@4停だが、三軒町回廊と坪井回廊が合流する
+// 北熊本102便@9停（Qを通らない便35便を含む）で示し
+// 「子飼・北熊本方面」になる。同じ回廊の先にあるだけの主要
+// バス停（味噌天神の競輪場前等）は集約条件を満たさないため
+// 置き換えない。
 function directionDests(deps) {
   const counts = new Map();
   (deps || []).forEach((d, i) => {
@@ -2180,20 +2197,116 @@ function directionDests(deps) {
     .sort((a, b) => b.count - a.count || a.first - b.first);
   return ranked.length ? [ranked[0].dest] : [];
 }
-// 方向ラベルの例外（2026-12-30 ユーザー指示）。白川公園前（下り）
-// は近くに分岐点があり、東向きは子飼、北向きは三軒町・坪井の
-// 2回廊に分かれて北熊本で合流する。GTFSの経由地表示に「北熊本」
-// は一切現れない（2026-12-10生成データで経由地としての出現0件）
-// ため通常の候補選定では北熊本が出ず、分岐時は「子飼・三軒町
-// 方面」になるが、方面としては合流先の北熊本で示す方が実態に
-// 合う（北熊本通過は当日313便中102便・乗車から8〜9停、子飼回廊
-// とは15停以内で合流しない）。分岐条件自体は通常どおり判定し、
-// 成立した場合だけ第二経由地の表記を差し替える。他の乗り場には
-// 影響しない。
-const DIRECTION_LABEL_EXCEPTIONS = {
-  "100582_2": { from: ["子飼", "三軒町"], to: ["子飼", "北熊本"] },
-};
-function directionViaPoints(deps) {
+// 主要バス停リスト（出典は上の方向ラベル説明を参照）。
+const DIRECTION_MAJOR_STOPS = new Set([
+  "JA飽田支所前", "ゆめタウン光の森", "アクアドーム", "イオンモール熊本", "グランメッセ", "セイラタウン", "ソニーセミコンダクタ前", "テクノ",
+  "トラックターミナル前", "ユウベルホテル", "リバグリーン八幡", "ルネサス入口", "ワンダーシティ前", "万楽寺", "三山荘", "三角",
+  "三軒町", "三里木", "上六嘉", "上熊本", "上熊本営業所", "上熊本駅", "下安見", "下群",
+  "下近見", "下通筋", "世安", "世安町", "並建", "中の瀬車庫", "中央病院", "中辺田見",
+  "久木野", "乙女", "乙畠口", "二里木", "五丁", "五反田", "京塚", "京町",
+  "京町本丁", "伊倉バイパス", "伊倉宮の前", "佐土原", "供合", "保田窪入口", "保田窪四ツ角", "健軍四ツ角",
+  "健軍神社", "健軍電停", "光の森", "光の森産交", "光の森駅", "光の森駅南口", "免許センター", "八反田",
+  "八王寺", "出仲間", "出水ふれあい通り", "出水中学", "動植物園", "動植物園前", "動植物園西口", "北バイパス",
+  "北区役所", "北熊本", "北窪", "南区役所", "南原", "南熊本", "南関上町", "南高江",
+  "原水駅北口", "合志市役所", "吹田団地", "和泉", "国町駐車場", "国立病院", "国道", "坪井横町",
+  "城南", "城彩苑", "城西校", "城西校北", "堀川", "壺井橋", "変電所前", "大倉",
+  "大学病院", "大学病院前", "大江", "大江六丁目", "大江四丁目", "大江川鶴", "大江渡鹿", "大津",
+  "大津産交", "大津駅前", "大矢野", "大鳥居", "天水支所", "子飼", "子飼橋", "宇土",
+  "宇土本町一丁目", "宇土駅", "宇土駅前", "宇土駅東口", "富尾団地", "寺原町", "小天温泉", "小山団地",
+  "小山田", "小峯", "小峯営業所", "小島", "小島産交", "小楠記念館入口", "小野泉水", "尚絅校前",
+  "尾ノ上小学校", "山室", "山鹿", "山鹿バスセンター", "山鹿大橋口", "岩倉台", "岩戸観音", "峠の茶屋",
+  "島崎", "崇城大学", "川口", "川口二丁", "川尻", "川尻市道", "川尻駅前", "市役所",
+  "市民病院", "帯山", "帯山中学校", "平成けやき通り", "平成町", "御代志", "御幸木部", "御幸病院",
+  "御船", "御船恐竜博物館", "志導寺", "慈恵病院", "戸島", "戸島神社", "戸島駐車場", "打越",
+  "新南部", "新地", "新地団地", "新外入口", "新山", "新市街", "新町", "新道",
+  "日本ピラー前", "日置", "日赤北口", "日赤病院", "日赤病院北口", "明午橋", "春日校", "春日校前",
+  "昭和町", "昭和町（東本町）", "木山", "木山産交", "木留", "本妙寺", "本妙寺電停", "本山営業所",
+  "本渡", "本荘", "杉並台", "杉並台団地", "来民バイパス", "来民中町", "東バイパス", "東京エレクトロン前",
+  "東区役所", "東木原", "東本町", "東無田", "東熊本第二病院", "東町団地", "東稜高校", "松の本",
+  "松島", "松橋", "松橋産交", "松橋駅", "柿原", "柿原公民館", "桜木小入口", "桜木小学校入口",
+  "桜木東小学校", "桜町バスターミナル", "梅林", "森都心プラザ", "植木", "植木温泉", "植木駐車場", "楠団地",
+  "楡木", "機能病院", "武蔵ヶ丘", "武蔵ヶ丘中央", "武蔵ヶ丘車庫", "武蔵塚駅", "段鶴", "水前寺公園",
+  "水前寺駅", "水前寺駅前", "水前寺駅北口", "水前寺鳥居", "水道町", "永江団地", "江津団地", "江田",
+  "池の上", "河内", "河内温泉センター", "沼山津", "沼山津（小楠記念館入口）", "泉ヶ丘", "流通団地", "浄行寺",
+  "浜町", "浜線バイパス", "海路口", "清水ヶ丘", "済生会病院", "渡鹿", "湧心館高校", "熊商前",
+  "熊本城", "熊本大学", "熊本学園大学", "熊本市民病院", "熊本港", "熊本空港", "熊本農業高校", "熊本駅",
+  "熊本駅・森都心プラザ", "熊本駅前", "熊高正門", "玉名", "玉名駅", "産業道路", "田原坂ニュータウン", "田崎市場",
+  "田崎市場前", "田崎橋", "田迎", "田迎一里木", "甲佐", "画図小学校", "画図橋", "画図道",
+  "畠口", "白山町", "白藤", "益城インター", "県会議事堂", "県庁", "県庁西門", "県立体育館",
+  "県立体育館前", "県立劇場", "県立大通り", "県立技術短期大学前", "矢部", "砥用", "秋津団地", "秋津小楠記念館前",
+  "秋津新町", "立石", "立石公民館前", "竜田口", "竜田口駅", "競輪場", "笛田神社前", "自衛隊前",
+  "自衛隊通り", "船島", "花園", "花立", "芳野", "若葉小学校前", "草枕温泉", "荒尾橋",
+  "菊池", "菊池プラザ", "菊池温泉", "菊陽バイパス入口", "蓮台寺", "蓮台寺入口", "薬園町", "藤崎宮前駅",
+  "西区役所", "西原公園", "西原村", "西熊本駅", "西部車庫", "西里駅", "西高校前", "託麻まちづくりセンター前",
+  "託麻南", "託麻原本通り", "警察学校", "谷尾崎", "走潟", "辺場", "辻久保", "迎宝町",
+  "通潤山荘", "運輸支局入口", "道の駅すいかの里", "野口", "野越団地", "鉄工団地", "長嶺団地", "長嶺小学校",
+  "長溝団地", "須屋駅", "高平", "高平南公園", "高森中央", "高橋中間", "鳥ヶ江", "鹿南中学前",
+  "麻生田小",
+]);
+function isDirectionMajorStop(name) {
+  if (!name) return false;
+  const norm = String(name).replace(/[（(][^）)]*[）)]/g, "").trim();
+  if (DIRECTION_MAJOR_STOPS.has(name) ||
+      DIRECTION_MAJOR_STOPS.has(norm)) return true;
+  // 一覧表の省略形と実停留所名の「前」の有無だけを吸収する
+  // （前方一致全般は八王寺→八王寺公園前等を誤って拾うため使わない）
+  for (const m of DIRECTION_MAJOR_STOPS) {
+    if (norm === m + "前" || m === norm + "前") return true;
+  }
+  return false;
+}
+// 分岐の次点側を集約する主要バス停を探す。rest は最多経由地Pを
+// 通らない便、pSide はPを通る便。見つからなければ null。
+function directionMajorPoint(list, rest, pSide, p, q, qAt, stopNames) {
+  if (!stopNames) return null;
+  const counts = new Map();
+  const passCount = (deps, point) => deps.filter((d) =>
+    d.trip && Array.isArray(d.trip.seq) && Number.isFinite(d.idx) &&
+    d.trip.seq.slice(d.idx + 1, d.idx + 11)
+      .some((e) => (stopNames[e[0]] || "") === point)).length;
+  for (const d of rest) {
+    if (!d.trip || !Array.isArray(d.trip.seq) ||
+        !Number.isFinite(d.idx)) continue;
+    const seen = new Set();
+    d.trip.seq.slice(d.idx + 1, d.idx + 11).forEach((e, k) => {
+      const name = stopNames[e[0]] || "";
+      if (!name || seen.has(name)) return;
+      seen.add(name);
+      if (!isDirectionMajorStop(name)) return;
+      const c = counts.get(name) || { point: name, count: 0, ats: [] };
+      c.count += 1;
+      c.ats.push(k + 1);
+      counts.set(name, c);
+    });
+  }
+  const candidates = [...counts.values()]
+    .map((c) => ({ ...c,
+      at: [...c.ats].sort((a, b) => a - b)[Math.floor(c.ats.length / 2)] }))
+    .sort((a, b) => b.count - a.count || a.at - b.at);
+  for (const c of candidates) {
+    if (c.count < q.count * 0.8) continue;
+    if (c.count < list.length * 0.15) continue;
+    if (c.count >= list.length * 0.8) continue;
+    if (c.at <= qAt) continue;
+    if (c.point.startsWith(p.point) || p.point.startsWith(c.point)) continue;
+    if (c.point.startsWith(q.point) || q.point.startsWith(c.point)) continue;
+    // Qを通らない便も集約していること（同じ回廊の先だけでは置換しない）
+    let inQ = 0, outQ = 0;
+    for (const d of rest) {
+      if (!d.trip || !Array.isArray(d.trip.seq) ||
+          !Number.isFinite(d.idx)) continue;
+      if (!d.trip.seq.slice(d.idx + 1, d.idx + 11)
+          .some((e) => (stopNames[e[0]] || "") === c.point)) continue;
+      if ((Array.isArray(d.via) ? d.via : []).includes(q.point)) inQ++;
+      else outQ++;
+    }
+    if (outQ < list.length * 0.10 || outQ < c.count * 0.2) continue;
+    if (passCount(pSide, c.point) > c.count * 0.2) continue;
+    return c.point;
+  }
+  return null;
+}
+function directionViaPoints(deps, stopNames) {
   const list = (deps || []).filter((d) => d && typeof d === "object");
   if (!list.length) return [];
   const statsOf = (subset) => {
@@ -2240,13 +2353,11 @@ function directionViaPoints(deps) {
         pAt <= 7 && qAt <= 7 &&
         !directionRoutesRejoin(list, p.point, q.point);
       if (near || relaxed) {
-        const stopId = list.length ? list[0].stopId : null;
-        const ex = stopId ? DIRECTION_LABEL_EXCEPTIONS[stopId] : null;
-        if (ex && ((p.point === ex.from[0] && q.point === ex.from[1]) ||
-            (p.point === ex.from[1] && q.point === ex.from[0]))) {
-          return [...ex.to];
-        }
-        return [p.point, q.point];
+        const pSide = list.filter((d) =>
+          (Array.isArray(d.via) ? d.via : []).includes(p.point));
+        const major = directionMajorPoint(
+          list, rest, pSide, p, q, qAt, stopNames);
+        return [p.point, major || q.point];
       }
     }
   }
@@ -2285,8 +2396,8 @@ function directionRoutesRejoin(deps, pPoint, qPoint) {
   const qRest = new Set(qSeq.slice(i, 15));
   return pSeq.slice(i, 15).some((s) => qRest.has(s));
 }
-function directionLabel(deps) {
-  const points = directionViaPoints(deps);
+function directionLabel(deps, stopNames) {
+  const points = directionViaPoints(deps, stopNames);
   if (points.length >= 2) return points.join("・") + "方面";
   const dests = directionDests(deps);
   const parts = [...points];
@@ -3649,6 +3760,7 @@ if (typeof module !== "undefined" && module.exports) {
     visiblePoles, poleSymbolsById, poleFullLabel, poleTabLabels,
     summaryLimitForPoleCount, pickStopSummary,
     directionDests, directionViaPoints, directionLabel,
+    DIRECTION_MAJOR_STOPS, isDirectionMajorStop,
     directionRoutesRejoin,
     toggleFavoriteList, pushRecentList,
     splitParenName, googleMapsUrl, buildArrivals, buildShardDepartures,
@@ -5237,7 +5349,7 @@ if (typeof document !== "undefined") {
         .map((d) => ({ dest: d.trip.dest || d.trip.headsign || "",
           via: d.via || [], viaAt: d.viaAt || [],
           trip: d.trip, idx: d.idx, stopId: d.stopId }));
-      const label = directionLabel(group) || pole.direction || "";
+      const label = directionLabel(group, tripsAll.stopNames) || pole.direction || "";
       if (label) out[pole.id] = label;
     }
     return out;
@@ -5436,7 +5548,7 @@ if (typeof document !== "undefined") {
     const common = "まとめタブで、{DESTS}へ降車できる次のバスと到着時刻を表示（基本は到着予測順2便。発車予測5分以内は全便。表示中より早く着く便があれば最速便を追加する場合あり。位置不明も2便に数え、発車時刻後は表示しません。予測はその停留所自身のRT予測がある場合のみ）。";
     if (viewMode === "other") {
       feat.innerHTML = "<strong>その他の停留所：</strong>" +
-        escapeHtml("まとめは乗り場（ポール）ごとに分け、記号（A・B・C…。ポール2つの停留所で桜町バスターミナル・熊本駅前方面が判定できる場合は「上」「下」、ポールごとのタブでは「上り」「下り」。両方向とも中心経由で判定できない場合は桜町バスターミナルまでのバス停数が少ない方を上りとします。判定できない郊外同士・環状／循環などはA・Bのまま）と方向ラベル（その乗り場から出る当日便で最も多い経由地と最も多い行先。分岐が近く、その経由地を通らない路線もある場合は経由地2つ）で表示します。括弧書きで区別され隣接する停留所（楠団地・熊日前など、ポール同士800m以内）は1停留所に統合し、記号は括弧内の一文字目＋その停留所内のポール記号の2文字（例: 二A・楡A。上り／下りが判定できたポールは二上・楡下のように2文字目が「上」「下」。ポールごとのタブでは括弧内そのまま＋上り／下り）で表示します。人吉IC（人吉ＩＣ乗降口と統合）・八代IC（八代ＩＣ前と統合）・宇土市役所前・新八代駅（東口の高速バス乗り場と西口の一般路線バスを統合し、記号は「東A」「西A」、ポールごとのタブでは「東口（高速バス）」「西口（一般路線バス）」で区別）も同じ2文字記号で一体表示します。駅前・駅北口・駅南口・駅入口などで隣接する原水駅・光の森駅・長陽駅・水前寺駅・一勝地駅・宇土駅・大津駅・高森駅も1停留所に統合し、記号は区別の頭1文字＋ポール記号の2文字（前A・北A・南A、上り／下りが判定できれば前上・北下など）、ポールごとのタブでは駅前・駅北口などそのまま＋上り／下りを表示します。両方に停まる路線が存在しない国立病院・再春医療センター・天草中央総合病院・南熊本・藤崎宮前・阿蘇プラザホテル・菊水IC（菊水インターチェンジと統合）・武蔵ヶ丘（熊本）（武蔵ヶ丘高速バス停前と統合。武蔵ヶ丘（菊陽）側とは別停留所）も同じ方式で統合し、記号は前／構・前／－・駅／－・玄／－・高／イ・熊／高の頭1文字＋ポール記号の2文字、ポールごとのタブでは前・構内・駅前・駅・玄関前・無印・高速バス・インターチェンジ・熊本・高速バス停前と区別します。大津駅には肥後大津駅も含みます（記号は肥Aなど）。桜町バスターミナル・熊本駅前ののりば別タブと同じように、ひとつの乗場に対してタブが1つずつあります（乗場が1つの停留所でもその乗場のタブがあります）。表示便数は表示する乗り場数で変わり、発車予測5分以内の便は枠を超えて全部出します。GTFSで乗り場番号が設定されている乗り場（水道町・上熊本駅前・水前寺駅通り・阿蘇くまもと空港など）は「1番のりば」のように番号で表示します。降車専用・終点到着便は既定では出さず、件数注記の切替で「着」バッジ付きで表示できます。当日便が全て降車専用・終点到着の乗り場は、切替OFFではまとめのセクションも乗り場タブも出さず、ONで両方出します（桜町バスターミナル・熊本駅前も同じ）。");
+        escapeHtml("まとめは乗り場（ポール）ごとに分け、記号（A・B・C…。ポール2つの停留所で桜町バスターミナル・熊本駅前方面が判定できる場合は「上」「下」、ポールごとのタブでは「上り」「下り」。両方向とも中心経由で判定できない場合は桜町バスターミナルまでのバス停数が少ない方を上りとします。判定できない郊外同士・環状／循環などはA・Bのまま）と方向ラベル（その乗り場から出る当日便で最も多い経由地と最も多い行先。分岐が近く、その経由地を通らない路線もある場合は経由地2つ。分岐先の回廊が合流する主要バス停がある場合はその主要バス停で示します）で表示します。括弧書きで区別され隣接する停留所（楠団地・熊日前など、ポール同士800m以内）は1停留所に統合し、記号は括弧内の一文字目＋その停留所内のポール記号の2文字（例: 二A・楡A。上り／下りが判定できたポールは二上・楡下のように2文字目が「上」「下」。ポールごとのタブでは括弧内そのまま＋上り／下り）で表示します。人吉IC（人吉ＩＣ乗降口と統合）・八代IC（八代ＩＣ前と統合）・宇土市役所前・新八代駅（東口の高速バス乗り場と西口の一般路線バスを統合し、記号は「東A」「西A」、ポールごとのタブでは「東口（高速バス）」「西口（一般路線バス）」で区別）も同じ2文字記号で一体表示します。駅前・駅北口・駅南口・駅入口などで隣接する原水駅・光の森駅・長陽駅・水前寺駅・一勝地駅・宇土駅・大津駅・高森駅も1停留所に統合し、記号は区別の頭1文字＋ポール記号の2文字（前A・北A・南A、上り／下りが判定できれば前上・北下など）、ポールごとのタブでは駅前・駅北口などそのまま＋上り／下りを表示します。両方に停まる路線が存在しない国立病院・再春医療センター・天草中央総合病院・南熊本・藤崎宮前・阿蘇プラザホテル・菊水IC（菊水インターチェンジと統合）・武蔵ヶ丘（熊本）（武蔵ヶ丘高速バス停前と統合。武蔵ヶ丘（菊陽）側とは別停留所）も同じ方式で統合し、記号は前／構・前／－・駅／－・玄／－・高／イ・熊／高の頭1文字＋ポール記号の2文字、ポールごとのタブでは前・構内・駅前・駅・玄関前・無印・高速バス・インターチェンジ・熊本・高速バス停前と区別します。大津駅には肥後大津駅も含みます（記号は肥Aなど）。桜町バスターミナル・熊本駅前ののりば別タブと同じように、ひとつの乗場に対してタブが1つずつあります（乗場が1つの停留所でもその乗場のタブがあります）。表示便数は表示する乗り場数で変わり、発車予測5分以内の便は枠を超えて全部出します。GTFSで乗り場番号が設定されている乗り場（水道町・上熊本駅前・水前寺駅通り・阿蘇くまもと空港など）は「1番のりば」のように番号で表示します。降車専用・終点到着便は既定では出さず、件数注記の切替で「着」バッジ付きで表示できます。当日便が全て降車専用・終点到着の乗り場は、切替OFFではまとめのセクションも乗り場タブも出さず、ONで両方出します（桜町バスターミナル・熊本駅前も同じ）。");
     } else if (currentStop === "100002") {
       feat.innerHTML = "<strong>主な行先への次のバス：</strong>" +
         escapeHtml(common.replace("{DESTS}", "熊本駅前・通町筋・熊本城・二の丸駐車場・阿蘇くまもと空港")) +
@@ -7376,7 +7488,8 @@ if (typeof document !== "undefined") {
           const { picked } = pickStopSummary(group, nowUnix, limit);
           const label = arrivalOnly
             ? "降車専用"
-            : directionLabel(group) || pole.direction || "";
+            : directionLabel(group, tripsAll.stopNames) ||
+              pole.direction || "";
           const mapUrl = googleMapsUrl(pole.lat, pole.lon);
           const platformLabel = polePlatformLabel(pole);
           // 異なるバス停名の統合は、違う名称のバス停が分かるよう
@@ -7425,7 +7538,8 @@ if (typeof document !== "undefined") {
         const groupArr = arrivals.filter((d) => d.stopId === pole.id);
         const label = arrivalOnly
           ? "降車専用"
-          : directionLabel(group) || pole.direction || "";
+          : directionLabel(group, tripsAll.stopNames) ||
+            pole.direction || "";
         const mapUrl = googleMapsUrl(pole.lat, pole.lon);
         const { html, anchorDep } = allRowsHtml(
           group, groupArr, nowUnix, dayStart, {});
