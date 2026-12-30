@@ -600,16 +600,20 @@ def walk_distances():
 # platformReconstruction、便の振り分けは
 # classify_reconstructed_pole 参照。対象は植木ＩＣ（一般2方向＋
 # 高速バスの3乗り場）・山鹿バスセンター（5乗り場）・
-# 本渡バスセンター（4乗り場）。再構成ポールの座標はGTFSポールの
-# 座標を流用するため、道のりキャッシュ参照時は元のGTFSポールへ
-# 読み替える（乗り場ごとの実座標は確定できていない）。
-RECONSTRUCTED_BASES = {"101378", "101036", "104128"}
+# 本渡バスセンター（4乗り場）・南熊本駅前（1〜4のりば）・
+# 南熊本（5〜6のりば。2バス停共通の乗り場番号）。再構成ポールの
+# 座標はGTFSポールの座標を流用するため、道のりキャッシュ参照時は
+# 元のGTFSポールへ読み替える（乗り場ごとの実座標は確定できて
+# いない）。
+RECONSTRUCTED_BASES = {"101378", "101036", "104128", "100354", "100010"}
 RECONSTRUCTED_WALK_ORIGIN = {
     "101378_3": "101378_1",
     "101036_2": "101036_1", "101036_3": "101036_1",
     "101036_4": "101036_1", "101036_5": "101036_1",
     "104128_2": "104128_1", "104128_3": "104128_1",
     "104128_4": "104128_1",
+    "100354_4": "100354_2",
+    "100010_5": "100010_1", "100010_6": "100010_2",
 }
 
 
@@ -1010,13 +1014,15 @@ def reference_stops_data():
 
 def classify_reconstructed_pole(base, code, long_name, headsign,
                                 origin_name, dest_name,
-                                pickup_type, terminal):
+                                pickup_type, terminal,
+                                op=None, pole_id=None):
     """乗り場再構成対象停留所で、便の停車を実態の乗り場へ振り分ける。
 
     戻り値は再構成ポールID。対象外の基礎IDは None。
-    判定は系統コード・路線名・行先（終点名／headsign）・始発地・
-    乗降区分（終点到着・pickup_type=1）で行う。どれにも当たらない
-    便は方面の近い乗り場へ寄せる（表示から落とさない）。
+    判定は事業者・元のGTFSポール・系統コード・路線名・行先
+    （終点名／headsign）・始発地・乗降区分（終点到着・
+    pickup_type=1）で行う。どれにも当たらない便は方面の近い
+    乗り場へ寄せる（表示から落とさない）。
 
     - 植木ＩＣ（101378）: GTFSは方向別の2ポールで一般路線バスと
       高速バス（ひのくに号）が混在する。高速バスは方向によらず
@@ -1038,6 +1044,19 @@ def classify_reconstructed_pole(base, code, long_name, headsign,
       あまくさ号（天草産交行き）・各線到着（降車場）。系統番号の
       無い便は行先で判定し、到着便（終点・降車専用）は4番へ寄せる。
       循環バスの途中停車（乗車可）は1番、終点到着は4番。
+    - 南熊本駅前（100354）・南熊本（100010）: 2バス停共通の
+      乗り場番号（ユーザー指示2026-12-31）。南熊本駅前は
+      1番=熊本バス桜町バスターミナル方面（GTFS _1）、
+      2番=都市バス桜町バスターミナル・田崎橋経由熊本駅前方面
+      （GTFS _2）、3番=都市バス桜町バスターミナル発各方面・
+      県立劇場方面（GTFS _3）、4番=熊本バス御幸木部行き
+      （GTFS _2を事業者で分ける）。南熊本は5番=桜町
+      バスターミナル方面（GTFS _1）、6番=田迎方面（GTFS _2）。
+      元ポールが取れない場合は事業者・行先・始発地で判定し、
+      判定できない便は方面の近い乗り場へ寄せる（南熊本駅前は
+      御幸木部行きなら4番、県立劇場方面・桜町発なら3番、
+      それ以外は2番。南熊本は桜町・熊本駅前行きなら5番、
+      それ以外は6番）。
     """
     code = (code or "").strip()
     long_name = long_name or ""
@@ -1081,6 +1100,34 @@ def classify_reconstructed_pole(base, code, long_name, headsign,
                ("富岡", "鬼池", "通詞", "本渡バスセンター")):
             return "104128_1"
         return "104128_3"
+    if base == "100354":
+        # GTFS _2 は熊本バス（御幸木部行き=4番）と都市バス
+        # （桜町・熊本駅前方面=2番）が共有するため事業者で分ける
+        if op == "kumabus":
+            return ("100354_4" if "御幸木部" in dest
+                    or pole_id == "100354_2" else "100354_1")
+        if op == "toshibus":
+            if pole_id == "100354_3":
+                return "100354_3"
+            if pole_id == "100354_2":
+                return "100354_2"
+            if ("県立劇場" in dest or "桜町" in origin
+                    or dest in ("野越団地", "長溝団地", "済生会病院")):
+                return "100354_3"
+            return "100354_2"
+        if "御幸木部" in dest:
+            return "100354_4"
+        if "県立劇場" in dest or "桜町" in origin:
+            return "100354_3"
+        return "100354_2"
+    if base == "100010":
+        if pole_id == "100010_1":
+            return "100010_5"
+        if pole_id == "100010_2":
+            return "100010_6"
+        if "桜町" in dest or "熊本駅" in dest:
+            return "100010_5"
+        return "100010_6"
     return None
 
 
@@ -2721,7 +2768,8 @@ def main():
                 stops.get(info[1]["stop_id"], ""),
                 r.get("pickup_type"),
                 int(r["stop_sequence"])
-                >= int(info[1]["stop_sequence"]))
+                >= int(info[1]["stop_sequence"]),
+                op=op, pole_id=r["stop_id"])
             if pole:
                 code = route_code.get(trow_all["route_id"], "")
                 pole_route_codes.setdefault(pole, set()).add(
@@ -3001,7 +3049,8 @@ def main():
                         base, trip_obj["raw"], long_name, headsign,
                         stops.get(entries[0]["stop_id"], ""),
                         stops.get(entries[-1]["stop_id"], ""),
-                        r.get("pickup_type"), terminal) or sid
+                        r.get("pickup_type"), terminal,
+                        op=op, pole_id=r["stop_id"]) or sid
                 departure = {
                     "trip": trip_index,
                     "idx": i,
@@ -3145,9 +3194,9 @@ def main():
                 "direction": pole.get("direction", ""),
                 "synthetic": True,
             }
-    # 乗り場再構成（植木ＩＣ・山鹿バスセンター・本渡バスセンター。
-    # 2026-12-31 ユーザー指示）: GTFSポールを実態の乗り場へ
-    # 置き換える。座標・事業者はGTFSポールから流用する
+    # 乗り場再構成（植木ＩＣ・山鹿バスセンター・本渡バスセンター・
+    # 南熊本駅前・南熊本。2026-12-31 ユーザー指示）: GTFSポールを
+    # 実態の乗り場へ置き換える。座標・事業者はGTFSポールから流用する
     # （乗り場ごとの実座標は確定できていないため地図リンクは
     # 停留所代表点）。便の振り分けは classify_reconstructed_pole。
     reconstructed_poles = {}  # 基礎ID -> [再構成ポールID]
@@ -3419,8 +3468,9 @@ def main():
         if info.get("direction"):
             obj["direction"] = info["direction"]
         # 乗り場再構成ポールの乗り場名・方面ラベル・記号
-        # （植木ＩＣの一般／高速バス区別、山鹿・本渡バスセンターの
-        # 番号乗り場の方面。フロントはタブ・見出しに使う）
+        # （植木ＩＣの一般／高速バス区別、山鹿・本渡バスセンター・
+        # 南熊本駅前・南熊本の番号乗り場の方面。フロントはタブ・
+        # 見出しに使う）
         if info.get("label"):
             obj["label"] = info["label"]
         if info.get("dirLabel"):
