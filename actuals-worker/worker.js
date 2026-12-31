@@ -513,11 +513,17 @@ function recordVehiclePositions(blob, op, feed, nowUnix, windowLo, windowHi) {
 //                         終点無効化（tb）便・鮮度切れフィード由来は
 //                         対象外。lo はこの機能の追加前は保存されて
 //                         いないため、過去日への遡及はできない
-//   av                    異常区間除外ルールの版（8=通常日は
-//                         異常区間だけを除外し、区間の最後の停留所は
-//                         正常に戻った実績として数える。終点周りを
-//                         除く。2026-12-26 ユーザー訂正で通常日を
-//                         従来仕様へ戻した。7=2026-12-23 の
+//   av                    異常区間除外ルールの版（10=終点直前
+//                         だけが遅れて刻印された形を位置証拠で
+//                         除外する検知を追加（2026-12-31。
+//                         detectLatePenultimateStamp 参照）、
+//                         9=ゆめタウン（八代）・イオンモール宇城を
+//                         ランキング集計候補から外す（2026-12-30）、
+//                         8=通常日は異常区間だけを除外し、区間の
+//                         最後の停留所は正常に戻った実績として
+//                         数える。終点周りを除く。2026-12-26
+//                         ユーザー訂正で通常日を従来仕様へ戻した。
+//                         7=2026-12-23 の
 //                         バスロケサーバー不調への特別処理
 //                         （09:10までの一時無効化＋同日の一括刻印
 //                         区間は区間末も除外）、6=一斉刻印の時刻
@@ -632,7 +638,7 @@ function emptyRankingEntry(op) {
     lp: null, fs: null,
     run: false, p: null, vs: null, ans: [], tb: false, tbHow: null,
     rb: [],
-    av: 9, mv: 2 };
+    av: 10, mv: 2 };
 }
 
 // ---------- 最大増加区間（同点区間を全て保持） ----------
@@ -2132,6 +2138,93 @@ function detectCoordinateAnomalies(reps, meta, mt, track, terminusSeq) {
   return merged;
 }
 
+// 終点直前停留所だけが遅れて刻印された便の検知（2026-12-31
+// ユーザー指摘）。例: 都市 H1-1/W1-1 小峯営業所11:10発→
+// 小峯営業所13:32着は、月出小学校入口（定刻13:25発）を
+// 13:34:28に通過して9分遅れだったのに、終点直前の西小峯
+// （定刻13:27発）だけ14:34:06・67分遅れで記録され、終点
+// 実績は無くみなし終点到着14:35・63分遅れになっていた。
+// 車両位置では13:37頃に終点（営業所）付近へ到着しており、
+// 次便の運行開始準備のタイミングで終点直前の通過が刻印
+// された形とみられる。終点直前＋終点の2停刻印（2026-12-30）
+// は終点実績が無いため一括刻印の証拠の組が作れず、終点刻印
+// の位置判定（terminusStampSuspect）も終点実績が無いため
+// 働かず、座標裏取りも短時間集中の候補に当たらないため、
+// 既存判定では捕まらなかった。
+// 実際の通過時刻を異常扱いしない原則との境界として、形と
+// 位置証拠の両方がある場合だけ終点直前1停を異常区間
+// （src="pos"）として除外する:
+// - 終点実績が無く、終点直前とその手前の代表実績がある
+// - 手前→終点直前の区間が極端な形（lateTerminusStampSuspect
+//   と同条件: 定刻所要5分以内・直線1km以内、実績間隔が
+//   定刻より15分以上長く4倍以上）
+// - 車両位置記録が、手前の実績時刻（120秒の許容）以降・
+//   終点直前の刻印時刻の15分以上前に、終点から500m以内で
+//   終点直前→終点ベクトルの中点より終点側にあったことを
+//   示す（終点直前を通過して終点へ着いていた証拠。手前区間
+//   で実際に長時間止まっていた便は、位置が終点直前より手前
+//   にあるためこの証拠にならない。位置記録が無い・判定
+//   できない場合は拾わない片方向）
+// 証拠は単発のGPS跳びで拾わないよう、60秒以上離れた2点
+// 以上、または終点から200m以内の1点とする。
+// 除外すると異常区間が終点直前まで及ぶため終点無効化が立ち、
+// みなし終点到着でも復活しない（最大遅れ・最大増加は手前
+// までの実績で計算する。遅れを過大評価しない安全側）。
+// 当日蓄積分はブロブと座標記録から再判定して修復し、過去日
+// の確定分は座標が残っていないため遡及しない。
+function latePenultimateStampCandidate(reps, terminusSeq) {
+  if (!Array.isArray(reps) || !Number.isFinite(terminusSeq)) return null;
+  const bySeq = new Map(reps.map((r) => [r.seq, r]));
+  if (bySeq.has(terminusSeq)) return null;
+  const penult = bySeq.get(terminusSeq - 1);
+  const prev = bySeq.get(terminusSeq - 2);
+  if (!penult || !prev) return null;
+  const dist = (prev.pt && penult.pt)
+    ? haversineM(prev.pt[0], prev.pt[1], penult.pt[0], penult.pt[1])
+    : null;
+  if (!lateTerminusStampSuspect(prev.sched, prev.time,
+      penult.sched, penult.time, dist)) return null;
+  return { prev, penult };
+}
+function detectLatePenultimateStamp(reps, meta, mt, track, terminusSeq) {
+  const cand = latePenultimateStampCandidate(reps, terminusSeq);
+  if (!cand || !track || !track.length) return null;
+  const { prev, penult } = cand;
+  const penultPt = penult.pt || null;
+  const termPt = terminusStopPt(meta, mt, terminusSeq);
+  if (!penultPt || !termPt) return null;
+  // 終点直前→終点ベクトル（緯度・経度*100000の平面近似。
+  // 射影比だけを見るため距離換算は不要）
+  const vx = termPt[1] - penultPt[1];
+  const vy = termPt[0] - penultPt[0];
+  const segLen2 = vx * vx + vy * vy;
+  const evidence = [];
+  for (const p of track) {
+    if (p[0] < prev.time - 120) continue;
+    if (p[0] > penult.time - 900) break;
+    const distTerm = haversineM(p[1], p[2], termPt[0], termPt[1]);
+    if (distTerm > 500) continue;
+    // 終点直前と終点がほぼ同地点の場合は射影で分けられない
+    // ため、終点から300m以内だけを証拠にする
+    if (segLen2 < 2500) {
+      if (distTerm > 300) continue;
+    } else {
+      const ratio = ((p[2] - penultPt[1]) * vx +
+        (p[1] - penultPt[0]) * vy) / segLen2;
+      if (ratio < 0.5) continue;
+    }
+    evidence.push({ t: p[0], distTerm });
+  }
+  if (!evidence.length) return null;
+  const span = evidence[evidence.length - 1].t - evidence[0].t;
+  if (span < 60 && !evidence.some((e) => e.distTerm <= 200)) {
+    return null;
+  }
+  return { fs: penult.seq, ts: penult.seq,
+    f: penult.name, t: penult.name, n: 1,
+    tm: penult.time, te: penult.time, sp: 0, src: "pos" };
+}
+
 // 通過時刻の巻き戻り検出（2026-12-14 追加）。
 // 代表実績時刻は停留所順に単調非減少のはずだが、予測時刻が過ぎた
 // 時点で「実績」として固定され、その後フィードが予測を未来へ修正
@@ -2402,7 +2495,7 @@ function processRankingEvents(e, meta, mt, events, vehSeq, nowUnix,
   // 2026-12-26 ユーザー訂正で従来仕様へ戻した）
   const incident = rankingIncidentFor(meta && meta.serviceDate);
   const prevAv = e.av;
-  e.av = incident ? 7 : 9;
+  e.av = incident ? 7 : 10;
   // 通過時刻の巻き戻り検出と、予測固定の撤回（未来へ修正された
   // イベント）への追随。巻き戻った停留所の実績と、未来へ修正された
   // 実績で作られた蓄積済みの最大値・最大増加は無効化し、この観測の
@@ -2506,13 +2599,25 @@ function processRankingEvents(e, meta, mt, events, vehSeq, nowUnix,
       ? [] : detectRankingAnomalies(reps, originSeq, terminusSeq);
     let coordHits = [];
     if (!(opts && opts.skipAnomalyDetection) && opts && opts.posCtx &&
-        coordinateCandidates(reps, terminusSeq).length) {
+        (coordinateCandidates(reps, terminusSeq).length ||
+          latePenultimateStampCandidate(reps, terminusSeq))) {
       const track = opts.posCtx.getTrack(opts.id || null, e.op,
         opts.label || e.veh || null);
       coordHits = detectCoordinateAnomalies(reps, meta, mt, track,
         terminusSeq)
         .filter((hit) => !windowHits.some((w) =>
           hit.fs >= w.fs && hit.ts <= w.ts));
+      // 終点直前だけが遅れて刻印された形（detectLatePenultimateStamp
+      // 参照）。終点実績が無く一括刻印の証拠の組が作れないため、
+      // 位置証拠がある場合だけ座標裏取りとして追加する
+      const latePenult = detectLatePenultimateStamp(reps, meta, mt,
+        track, terminusSeq);
+      if (latePenult && !windowHits.some((w) =>
+          latePenult.fs >= w.fs && latePenult.ts <= w.ts) &&
+          !coordHits.some((w) =>
+            latePenult.fs >= w.fs && latePenult.ts <= w.ts)) {
+        coordHits.push(latePenult);
+      }
     }
     if (incident) {
       // 一時無効化対象日（2026-12-23 特別処理）は、明らかに
@@ -3436,7 +3541,7 @@ function repairRankingAnomalyWindow(state, meta, blob, nowUnix) {
     }
     const incidentRepair = !!incident && !(e.av >= 7);
     if (reps.length < 2 && !incidentRepair) {
-      if (!e.ans || !e.ans.length) e.av = incident ? 7 : 9;
+      if (!e.ans || !e.ans.length) e.av = incident ? 7 : 10;
       continue;
     }
     const hits = detectRankingAnomalies(reps, mt.s[0][0], terminusSeq);
@@ -3460,13 +3565,23 @@ function repairRankingAnomalyWindow(state, meta, blob, nowUnix) {
       terminusPositionCheckWorth(prevSched0, prevTime0, termSt0[2],
         termRep0.time - dayStart, !!e.tb));
     const track = (coordinateCandidates(reps, terminusSeq).length ||
-        needTerminusTrack)
+        needTerminusTrack ||
+        latePenultimateStampCandidate(reps, terminusSeq))
       ? posCtx.getTrack(id, e.op, e.veh || bt.vehLabel || null) : [];
     for (const hit of detectCoordinateAnomalies(reps, meta, mt, track,
         terminusSeq)) {
       if (!hits.some((w) => hit.fs >= w.fs && hit.ts <= w.ts)) {
         hits.push(hit);
       }
+    }
+    // 終点直前だけが遅れて刻印された形（detectLatePenultimateStamp
+    // 参照）。フィードから消えた便も当日ブロブと座標記録から
+    // 再判定して修復する
+    const latePenult = detectLatePenultimateStamp(reps, meta, mt,
+      track, terminusSeq);
+    if (latePenult && !hits.some((w) =>
+        latePenult.fs >= w.fs && latePenult.ts <= w.ts)) {
+      hits.push(latePenult);
     }
     hits.sort((a, b) => a.fs - b.fs || a.ts - b.ts);
     const oldAns = Array.isArray(e.ans) ? e.ans : [];
@@ -3598,7 +3713,7 @@ function repairRankingAnomalyWindow(state, meta, blob, nowUnix) {
       (rankingExcludedStop(e.mn) ||
         normalizeIncSegs(e).some((seg) =>
           rankingExcludedStop(seg[2]) || rankingExcludedStop(seg[3])));
-    e.av = incident ? 7 : 9;
+    e.av = incident ? 7 : 10;
     if (!hasNew && !hasStale && !tbStale && !hasInv &&
         !incidentRepair && !hasOldHow && !hasTbMismatch &&
         !hasExcludedStop) continue;
@@ -4622,9 +4737,11 @@ function rankingDetailCore(meta, mt, blobTrip, entry, finalized, dayStart,
   // 蓄積側の修復がまだ走っていなくても現在の検知で置き換える
   // （暫定実績で付いた区間末・旧仕様で区間より前まで広げた範囲の
   // 粘着ラベルを詳細・区間フィルターでも回復させるため。
-  // 座標裏取り由来の区間は位置記録で再判定できる場合だけ置き換える）
-  if (!rankingIncidentFor(meta.serviceDate) && ansRanges.length &&
-      blobTrip) {
+  // 座標裏取り由来の区間は位置記録で再判定できる場合だけ置き換える。
+  // 記録済み区間が無い便でも、蓄積側の修復がまだ走っていない
+  // 終点直前遅刻印（detectLatePenultimateStamp）を詳細・区間
+  // フィルターで先に除外できるよう再判定する）
+  if (!rankingIncidentFor(meta.serviceDate) && blobTrip) {
     const reps = [];
     for (const st of mt.s) {
       const seq = st[0];
@@ -4651,7 +4768,8 @@ function rankingDetailCore(meta, mt, blobTrip, entry, finalized, dayStart,
     if (rejudgeable) {
       const hits = detectRankingAnomalies(reps, originSeq, terminusSeq);
       if (opts && opts.posCtx &&
-          coordinateCandidates(reps, terminusSeq).length) {
+          (coordinateCandidates(reps, terminusSeq).length ||
+            latePenultimateStampCandidate(reps, terminusSeq))) {
         const track = opts.posCtx.getTrack(opts.id || null,
           e ? e.op : (opts.id || "").split(":")[0],
           opts.label || (e ? e.veh : null) || null);
@@ -4660,6 +4778,12 @@ function rankingDetailCore(meta, mt, blobTrip, entry, finalized, dayStart,
           if (!hits.some((w) => hit.fs >= w.fs && hit.ts <= w.ts)) {
             hits.push(hit);
           }
+        }
+        const latePenult = detectLatePenultimateStamp(reps, meta, mt,
+          track, terminusSeq);
+        if (latePenult && !hits.some((w) =>
+            latePenult.fs >= w.fs && latePenult.ts <= w.ts)) {
+          hits.push(latePenult);
         }
       }
       ansRanges = mergeAnomalyRanges(hits,
@@ -6436,7 +6560,7 @@ export class ActualsStore {
     // （運行終了確認時のアーカイブ後にルール修正をデプロイし、
     // 運行日切替時の再アーカイブで詳細だけ旧計算のまま残るのを
     // 防ぐ。2026-12-26 修正）
-    const targetAv = rankingIncidentFor(dateStr) ? 7 : 9;
+    const targetAv = rankingIncidentFor(dateStr) ? 7 : 10;
     if (existing && existing.epv === 1 && existing.av === targetAv &&
         Number.isFinite(existing.blobGeneratedAt) &&
         existing.blobGeneratedAt >= (blob.generatedAt || 0)) {
@@ -6705,7 +6829,7 @@ export class ActualsStore {
   // 過去日の確定分には触れない。
   repairStaleFinalizedRanking(nowUnix) {
     const sd = serviceDateOf(nowUnix);
-    const targetAv = rankingIncidentFor(sd) ? 7 : 9;
+    const targetAv = rankingIncidentFor(sd) ? 7 : 10;
     const namesRow = this.getJson(this.detailNamesKey(sd), null);
     if (namesRow && namesRow.av === targetAv) return false;
     // 観測中（確定アーカイブ前）は重いティックの修復に任せる。
@@ -7735,6 +7859,7 @@ export const __test = {
   repairRankingIncTies, repairRankingAnomalyWindow,
   detectCoordinateAnomalies, coordinateCandidates,
   coordContradiction, makePosContext,
+  latePenultimateStampCandidate, detectLatePenultimateStamp,
   earlyPseudoBeyond, earlyPseudoTime, determineEarlyPseudo,
   repairRankingEarlyPseudo,
   decodePosTrack, haversineM, mergeIncCandidates, normalizeIncSegs,
