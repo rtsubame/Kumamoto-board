@@ -513,7 +513,7 @@ function recordVehiclePositions(blob, op, feed, nowUnix, windowLo, windowHi) {
 //                         終点無効化（tb）便・鮮度切れフィード由来は
 //                         対象外。lo はこの機能の追加前は保存されて
 //                         いないため、過去日への遡及はできない
-//   av                    異常区間除外ルールの版（12=末尾群遅刻印の位置証拠を手前停留所→終点軸＋終点300m以内へ緩和（2027-01-01 本番で牛深市民病院行きが検知できなかったため）、11=終点付近の
+//   av                    異常区間除外ルールの版（13=末尾群遅刻印の位置証拠に「終点付近を通過して離れた」形を追加（2027-01-01、到着後に離れた車庫へ回送・休憩し再び終点へ回送して発車する運用では終点付近の位置記録が短時間だけになるため。detectLateTailStamp 参照）、12=末尾群遅刻印の位置証拠を手前停留所→終点軸＋終点300m以内へ緩和（2027-01-01 本番で牛深市民病院行きが検知できなかったため）、11=終点付近の
 //                         末尾停留所群が遅れて刻印された形を、
 //                         停数・終点実績の有無によらず位置証拠で
 //                         除外する一般ルールへ統合（2027-01-01。
@@ -2184,6 +2184,20 @@ function detectCoordinateAnomalies(reps, meta, mt, track, terminusSeq) {
 //   に来て証拠にならなかったため。2027-01-01 本番確認）
 // 証拠は単発のGPS跳びで拾わないよう、30秒以上離れた2点
 // 以上、または終点から200m以内の1点とする。
+// 到着後に終点付近へ短時間だけいて離れた車庫へ回送・休憩し、
+// 再び終点へ回送して次の便を発車する運用（2027-01-01
+// ユーザー情報、牛深市民病院行き）では、終点付近の位置記録が
+// 通過の短時間だけになり、1分間隔の観測では上記の2点に
+// 届かない場合がある。そのため「終点付近を通過して離れた」
+// 形も証拠にする（av=13）: 手前の実績の60秒前以降・刻印の
+// 15分以上前に終点付近（上記と同じ300m以内／500m以内で軸
+// 中点より終点側）の記録があり、その後・刻印の15分以上前に
+// 終点から1km以上離れた記録があり、接近・離脱とも直線速度
+// 80km/h以下で軌跡が連続している場合。手前→終点の定刻が
+// 10分を超える便（終点付近を通ってから大きく回る環状的な
+// 経路があり得る）にはこの形を使わない。実際に手前区間で
+// 長時間止まっていた便は終点付近の記録自体が無く、単発の
+// GPS跳びは接近・離脱の連続性で落ちる。
 // 候補が複数ある場合は、形と位置証拠の両方を満たす最も
 // 手前から始まる末尾群を除外する（跳ね上がりの境界より
 // 手前の正常な実績は数える）。
@@ -2263,16 +2277,55 @@ function detectLateTailStamp(reps, meta, mt, track, terminusSeq) {
           (p[1] - axisPt[0]) * vy) / segLen2;
         if (ratio < 0.5) continue;
       }
-      evidence.push({ t: p[0], distTerm });
+      evidence.push({ t: p[0], distTerm, lat: p[1], lon: p[2] });
     }
     if (!evidence.length) continue;
     const span = evidence[evidence.length - 1].t - evidence[0].t;
     // 位置記録は1分間隔の観測で拾うため、2点の間隔が60秒に
     // 届かない場合がある。30秒以上離れた2点、または終点から
     // 200m以内の1点を証拠とする（単発GPS跳び対策は維持）
-    if (span < 30 && !evidence.some((e) => e.distTerm <= 200)) {
-      continue;
+    let evidenced = span >= 30 ||
+      evidence.some((e) => e.distTerm <= 200);
+    if (!evidenced) {
+      // 「終点付近を通過して離れた」形（av=13、上記コメント
+      // 参照）。到着後に離れた車庫へ回送する運用では終点付近
+      // の記録が短時間だけになるため、離脱側の記録と合わせて
+      // 証拠にする。手前→終点の定刻10分超（終点付近を通って
+      // から大きく回る経路があり得る）では使わない
+      evidenced = last.sched - prev.sched <= 600 &&
+        evidence.some((e) => {
+          if (e.t < prev.time - 60) return false;
+          // 接近側の連続性: 直前の位置記録（300秒以内）から
+          // 直線速度80km/h以下で来ていること（単発GPS跳び除外）。
+          // 終点200m以内なら単独でも証拠になるためここでは
+          // 200m超の点だけが対象
+          let before = null;
+          for (const p of track) {
+            if (p[0] >= e.t) break;
+            before = p;
+          }
+          if (!before || e.t - before[0] > 300) return false;
+          const approachM = haversineM(before[1], before[2],
+            e.lat, e.lon);
+          if (approachM / Math.max(e.t - before[0], 1) * 3.6 > 80) {
+            return false;
+          }
+          // 離脱側: その後・刻印の15分以上前に終点から1km以上
+          // 離れた記録があり、直線速度80km/h以下で移れること
+          for (const p of track) {
+            if (p[0] <= e.t) continue;
+            if (p[0] > first.time - 900) break;
+            if (p[0] - e.t < 60 || p[0] - e.t > 1800) continue;
+            if (haversineM(p[1], p[2], termPt[0], termPt[1]) < 1000) {
+              continue;
+            }
+            const leaveM = haversineM(e.lat, e.lon, p[1], p[2]);
+            if (leaveM / (p[0] - e.t) * 3.6 <= 80) return true;
+          }
+          return false;
+        });
     }
+    if (!evidenced) continue;
     const times = tail.map((r) => r.time);
     return { fs: first.seq, ts: last.seq,
       f: first.name, t: last.name, n: last.seq - first.seq + 1,
@@ -2552,7 +2605,7 @@ function processRankingEvents(e, meta, mt, events, vehSeq, nowUnix,
   // 2026-12-26 ユーザー訂正で従来仕様へ戻した）
   const incident = rankingIncidentFor(meta && meta.serviceDate);
   const prevAv = e.av;
-  e.av = incident ? 7 : 12;
+  e.av = incident ? 7 : 13;
   // 通過時刻の巻き戻り検出と、予測固定の撤回（未来へ修正された
   // イベント）への追随。巻き戻った停留所の実績と、未来へ修正された
   // 実績で作られた蓄積済みの最大値・最大増加は無効化し、この観測の
@@ -3598,7 +3651,7 @@ function repairRankingAnomalyWindow(state, meta, blob, nowUnix) {
     }
     const incidentRepair = !!incident && !(e.av >= 7);
     if (reps.length < 2 && !incidentRepair) {
-      if (!e.ans || !e.ans.length) e.av = incident ? 7 : 12;
+      if (!e.ans || !e.ans.length) e.av = incident ? 7 : 13;
       continue;
     }
     const hits = detectRankingAnomalies(reps, mt.s[0][0], terminusSeq);
@@ -3770,7 +3823,7 @@ function repairRankingAnomalyWindow(state, meta, blob, nowUnix) {
       (rankingExcludedStop(e.mn) ||
         normalizeIncSegs(e).some((seg) =>
           rankingExcludedStop(seg[2]) || rankingExcludedStop(seg[3])));
-    e.av = incident ? 7 : 12;
+    e.av = incident ? 7 : 13;
     if (!hasNew && !hasStale && !tbStale && !hasInv &&
         !incidentRepair && !hasOldHow && !hasTbMismatch &&
         !hasExcludedStop) continue;
@@ -6617,7 +6670,7 @@ export class ActualsStore {
     // （運行終了確認時のアーカイブ後にルール修正をデプロイし、
     // 運行日切替時の再アーカイブで詳細だけ旧計算のまま残るのを
     // 防ぐ。2026-12-26 修正）
-    const targetAv = rankingIncidentFor(dateStr) ? 7 : 12;
+    const targetAv = rankingIncidentFor(dateStr) ? 7 : 13;
     if (existing && existing.epv === 1 && existing.av === targetAv &&
         Number.isFinite(existing.blobGeneratedAt) &&
         existing.blobGeneratedAt >= (blob.generatedAt || 0)) {
@@ -6886,7 +6939,7 @@ export class ActualsStore {
   // 過去日の確定分には触れない。
   repairStaleFinalizedRanking(nowUnix) {
     const sd = serviceDateOf(nowUnix);
-    const targetAv = rankingIncidentFor(sd) ? 7 : 12;
+    const targetAv = rankingIncidentFor(sd) ? 7 : 13;
     const namesRow = this.getJson(this.detailNamesKey(sd), null);
     if (namesRow && namesRow.av === targetAv) return false;
     // 観測中（確定アーカイブ前）は重いティックの修復に任せる。
