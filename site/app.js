@@ -7916,15 +7916,16 @@ if (typeof document !== "undefined") {
       const group = arrivalOnly && showArrivals
         ? (arrivals || []).filter((d) => d.platform === p)
         : deps.filter((d) => d.platform === p);
-      const { picked, upcomingCount } = pickSummary(group, nowUnix);
+      const { picked } = pickSummary(group, nowUnix);
       const rowsHtml = picked.length
         ? picked.map((d) => compactRowHtml(d, nowUnix, dayStart)).join("")
         : `<div class="group-end">本日分は終了しました</div>`;
       const mapUrl = terminalMapUrl(p);
+      // レールは数字＋「のりば」だけ（「地図」「残り1本」の表記は
+      // 2027-01-01 ユーザー指示で削除。タップで地図を開くリンクと
+      // 降車専用の明示は残す）
       const railInner = `<div class="num tnum">${escapeHtml(p)}</div><div class="cap">のりば</div>` +
-        (arrivalOnly ? `<div class="rest1">降車専用</div>` : "") +
-        (upcomingCount === 1 ? `<div class="rest1">残り1本</div>` : "") +
-        (mapUrl ? `<div class="rail-map">地図</div>` : "");
+        (arrivalOnly ? `<div class="rest1">降車専用</div>` : "");
       const rail = mapUrl
         ? `<a class="pf-rail rail-link" href="${escapeHtml(mapUrl)}" target="_blank" rel="noopener" aria-label="${escapeHtml(p)}のりばの位置をGoogleマップで開く">${railInner}</a>`
         : `<div class="pf-rail">${railInner}</div>`;
