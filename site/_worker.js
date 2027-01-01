@@ -191,7 +191,7 @@ const ACTUALS_CACHE_KEY_URL = "https://rt-cache.local/api/actuals";
 // （2026-12-26）、区間フィルター経路表記の道路名・地区名
 // viaWords 追加（2026-12-30）を確定日の長期キャッシュに残った
 // 旧応答へ阻まれないよう、キャッシュキーを更新
-const RANKING_CACHE_KEY_URL = "https://rt-cache.local/api/ranking-v23";
+const RANKING_CACHE_KEY_URL = "https://rt-cache.local/api/ranking-v24";
 const ACTUALS_CACHE_TTL_SECONDS = 90;
 
 // GET /api/actuals: 実績蓄積 Durable Object（actuals-worker/）の

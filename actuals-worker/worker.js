@@ -513,7 +513,7 @@ function recordVehiclePositions(blob, op, feed, nowUnix, windowLo, windowHi) {
 //                         終点無効化（tb）便・鮮度切れフィード由来は
 //                         対象外。lo はこの機能の追加前は保存されて
 //                         いないため、過去日への遡及はできない
-//   av                    異常区間除外ルールの版（11=終点付近の
+//   av                    異常区間除外ルールの版（12=末尾群遅刻印の位置証拠を手前停留所→終点軸＋終点300m以内へ緩和（2027-01-01 本番で牛深市民病院行きが検知できなかったため）、11=終点付近の
 //                         末尾停留所群が遅れて刻印された形を、
 //                         停数・終点実績の有無によらず位置証拠で
 //                         除外する一般ルールへ統合（2027-01-01。
@@ -641,7 +641,7 @@ function emptyRankingEntry(op) {
     lp: null, fs: null,
     run: false, p: null, vs: null, ans: [], tb: false, tbHow: null,
     rb: [],
-    av: 11, mv: 2 };
+    av: 12, mv: 2 };
 }
 
 // ---------- 最大増加区間（同点区間を全て保持） ----------
@@ -2173,13 +2173,16 @@ function detectCoordinateAnomalies(reps, meta, mt, track, terminusSeq) {
 //   +120秒と300秒の大きい方以内。定刻間隔を保ったまま
 //   遅れて刻印された形と、ほぼ同刻に一括刻印された形の
 //   両方を含む）
-// - 車両位置記録が、手前の実績時刻（120秒の許容）以降・
-//   末尾群先頭の刻印時刻の15分以上前に、終点から500m以内で
-//   末尾群先頭→終点ベクトルの中点より終点側にあったことを
-//   示す（末尾群を通過して終点へ着いていた証拠。手前区間で
-//   実際に長時間止まっていた便は、位置が末尾群より手前に
-//   あるためこの証拠にならない）
-// 証拠は単発のGPS跳びで拾わないよう、60秒以上離れた2点
+// - 車両位置記録が、手前の実績時刻（300秒の許容）以降・
+//   末尾群先頭の刻印時刻の15分以上前に、終点から300m以内、
+//   または終点から500m以内で手前停留所→終点ベクトルの
+//   中点より終点側にあったことを示す（末尾群を通過して
+//   終点へ着いていた証拠。手前区間で実際に長時間止まって
+//   いた便は、位置が末尾群より手前にあるためこの証拠に
+//   ならない。軸を末尾群先頭ではなく手前停留所から取るのは、
+//   末尾群先頭と終点が近い便で到着後の待機位置が軸の手前側
+//   に来て証拠にならなかったため。2027-01-01 本番確認）
+// 証拠は単発のGPS跳びで拾わないよう、30秒以上離れた2点
 // 以上、または終点から200m以内の1点とする。
 // 候補が複数ある場合は、形と位置証拠の両方を満たす最も
 // 手前から始まる末尾群を除外する（跳ね上がりの境界より
@@ -2229,31 +2232,45 @@ function detectLateTailStamp(reps, meta, mt, track, terminusSeq) {
     const { prev, tail, first, last } = cand;
     const firstPt = first.pt || null;
     if (!firstPt) continue;
-    // 末尾群先頭→終点ベクトル（緯度・経度*100000の平面近似。
-    // 射影比だけを見るため距離換算は不要）
-    const vx = termPt[1] - firstPt[1];
-    const vy = termPt[0] - firstPt[0];
+    // 接近方向の軸は手前停留所→終点で取る（2027-01-01 修正。
+    // 末尾群先頭と終点が100m程度しか離れていない便では、
+    // 末尾群先頭→終点軸の中点判定だと、終点到着後に待機場所
+    // へ回った車両が軸の手前側に来て証拠にならなかった。
+    // 牛深市民病院行きは宮崎〜終点が約95mで、到着後の待機
+    // 位置が終点の西側にあり本番で検知できなかった）。
+    // 手前停留所の座標が無い場合は末尾群先頭で代用する。
+    // 緯度・経度*100000の平面近似で射影比だけを見る
+    const axisPt = prev.pt || firstPt;
+    const vx = termPt[1] - axisPt[1];
+    const vy = termPt[0] - axisPt[0];
     const segLen2 = vx * vx + vy * vy;
     const evidence = [];
     for (const p of track) {
-      if (p[0] < prev.time - 120) continue;
+      // 手前の実績より前に終点付近へ着いている場合もあるため
+      // 窓の開始は手前実績の300秒前まで許容する
+      if (p[0] < prev.time - 300) continue;
       if (p[0] > first.time - 900) break;
       const distTerm = haversineM(p[1], p[2], termPt[0], termPt[1]);
       if (distTerm > 500) continue;
-      // 末尾群先頭と終点がほぼ同地点の場合は射影で分けられ
-      // ないため、終点から300m以内だけを証拠にする
-      if (segLen2 < 2500) {
-        if (distTerm > 300) continue;
-      } else {
-        const ratio = ((p[2] - firstPt[1]) * vx +
-          (p[1] - firstPt[0]) * vy) / segLen2;
+      // 終点から300m以内は接近方向によらず到着証拠にする
+      // （終点の待機場所が接近方向の反対側にある場合への対応）。
+      // それより遠い場合は手前停留所→終点軸の中点より終点側
+      // にあること。軸が短すぎて射影で分けられない場合は
+      // 300m以内だけを証拠にする
+      if (distTerm > 300) {
+        if (segLen2 < 2500) continue;
+        const ratio = ((p[2] - axisPt[1]) * vx +
+          (p[1] - axisPt[0]) * vy) / segLen2;
         if (ratio < 0.5) continue;
       }
       evidence.push({ t: p[0], distTerm });
     }
     if (!evidence.length) continue;
     const span = evidence[evidence.length - 1].t - evidence[0].t;
-    if (span < 60 && !evidence.some((e) => e.distTerm <= 200)) {
+    // 位置記録は1分間隔の観測で拾うため、2点の間隔が60秒に
+    // 届かない場合がある。30秒以上離れた2点、または終点から
+    // 200m以内の1点を証拠とする（単発GPS跳び対策は維持）
+    if (span < 30 && !evidence.some((e) => e.distTerm <= 200)) {
       continue;
     }
     const times = tail.map((r) => r.time);
@@ -2535,7 +2552,7 @@ function processRankingEvents(e, meta, mt, events, vehSeq, nowUnix,
   // 2026-12-26 ユーザー訂正で従来仕様へ戻した）
   const incident = rankingIncidentFor(meta && meta.serviceDate);
   const prevAv = e.av;
-  e.av = incident ? 7 : 11;
+  e.av = incident ? 7 : 12;
   // 通過時刻の巻き戻り検出と、予測固定の撤回（未来へ修正された
   // イベント）への追随。巻き戻った停留所の実績と、未来へ修正された
   // 実績で作られた蓄積済みの最大値・最大増加は無効化し、この観測の
@@ -3581,7 +3598,7 @@ function repairRankingAnomalyWindow(state, meta, blob, nowUnix) {
     }
     const incidentRepair = !!incident && !(e.av >= 7);
     if (reps.length < 2 && !incidentRepair) {
-      if (!e.ans || !e.ans.length) e.av = incident ? 7 : 11;
+      if (!e.ans || !e.ans.length) e.av = incident ? 7 : 12;
       continue;
     }
     const hits = detectRankingAnomalies(reps, mt.s[0][0], terminusSeq);
@@ -3753,7 +3770,7 @@ function repairRankingAnomalyWindow(state, meta, blob, nowUnix) {
       (rankingExcludedStop(e.mn) ||
         normalizeIncSegs(e).some((seg) =>
           rankingExcludedStop(seg[2]) || rankingExcludedStop(seg[3])));
-    e.av = incident ? 7 : 11;
+    e.av = incident ? 7 : 12;
     if (!hasNew && !hasStale && !tbStale && !hasInv &&
         !incidentRepair && !hasOldHow && !hasTbMismatch &&
         !hasExcludedStop) continue;
@@ -6600,7 +6617,7 @@ export class ActualsStore {
     // （運行終了確認時のアーカイブ後にルール修正をデプロイし、
     // 運行日切替時の再アーカイブで詳細だけ旧計算のまま残るのを
     // 防ぐ。2026-12-26 修正）
-    const targetAv = rankingIncidentFor(dateStr) ? 7 : 11;
+    const targetAv = rankingIncidentFor(dateStr) ? 7 : 12;
     if (existing && existing.epv === 1 && existing.av === targetAv &&
         Number.isFinite(existing.blobGeneratedAt) &&
         existing.blobGeneratedAt >= (blob.generatedAt || 0)) {
@@ -6869,7 +6886,7 @@ export class ActualsStore {
   // 過去日の確定分には触れない。
   repairStaleFinalizedRanking(nowUnix) {
     const sd = serviceDateOf(nowUnix);
-    const targetAv = rankingIncidentFor(sd) ? 7 : 11;
+    const targetAv = rankingIncidentFor(sd) ? 7 : 12;
     const namesRow = this.getJson(this.detailNamesKey(sd), null);
     if (namesRow && namesRow.av === targetAv) return false;
     // 観測中（確定アーカイブ前）は重いティックの修復に任せる。
