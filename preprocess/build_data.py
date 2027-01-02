@@ -903,6 +903,7 @@ def pole_walk_distance(pole_a, pole_b, pole_info, cache=None):
 
 
 def compute_nearby_poles(bases, pole_info, pole_route_codes=None,
+                         pole_excluded_codes=None,
                          in_pref_bases=None, exclusions=None,
                          walk_cache=None):
     """中心バス停ごとに併せて表示する近接バス停の全乗り場を計算する。
@@ -911,7 +912,10 @@ def compute_nearby_poles(bases, pole_info, pole_route_codes=None,
     {name,lat,lon,...}。pole_route_codes: ポールID ->
     {(事業者, 系統コード)}（全便分。参考行含む。ただし空港
     リムジン・都市間バスは呼び出し側で除いて渡す。
-    ユーザー指示2026-12-31）。
+    ユーザー指示2026-12-31）。pole_excluded_codes: ポールID ->
+    {(事業者, 系統コード)}（空港リムジン・都市間バス分。
+    候補バス停の停車系統がそれらのみの場合の併記判定用。
+    2027-01-03 ユーザー指摘）。
     in_pref_bases: 県内基礎ID集合。exclusions: 併せて表示しない
     基礎IDペア（reference_stops.json mergeExclusions。石原
     （県道側）と石原（バイパス）は位置関係の都合で互いに出さず、
@@ -947,8 +951,15 @@ def compute_nearby_poles(bases, pole_info, pole_route_codes=None,
     空港リムジン・都市間バスは「中心を通らない路線」の判定から
     除く（ユーザー指示2026-12-31。中心を通過して相手に停車する
     ことが自明なため、それらしか無い相手は出さない。例: 水道町
-    中心で通町筋は出ない）。部分集合条件も同じく一般路線の
-    系統集合だけで判定する。
+    中心で通町筋は出ない）。ただし候補バス停の停車系統が空港
+    リムジン・都市間バスのみで、その系統が中心バス停を通ら
+    ない場合は、中心からは乗れない便の乗り場として併記する
+    （2027-01-03 ユーザー指摘。例: 南小学校前・黒石原石油横
+    中心で、都市間バスのみ停車する西合志を併記する。一般路線
+    も停車する候補は従来どおり一般路線だけで判定するため、
+    水道町中心で通町筋は出ない）。部分集合条件では、この
+    空港リムジン・都市間バスのみの候補分は一般路線分と混ぜず、
+    同じ系統の候補同士でのみカバー判定する。
 
     部分集合条件は近接乗り場ごとの中心を通らない系統集合で
     判定し、候補の近接乗り場の系統集合が既に表示するバス停の
@@ -977,6 +988,7 @@ def compute_nearby_poles(bases, pole_info, pole_route_codes=None,
     組み合わせは None。
     """
     pole_route_codes = pole_route_codes or {}
+    pole_excluded_codes = pole_excluded_codes or {}
     in_pref_bases = in_pref_bases or set()
     excluded = {frozenset(pair) for pair in (exclusions or [])
                 if len(pair) == 2}
@@ -991,6 +1003,13 @@ def compute_nearby_poles(bases, pole_info, pole_route_codes=None,
         return (base in in_pref_bases
                 and not synthetic_base(base))
 
+    def excluded_only_base(base):
+        # 停車系統が空港リムジン・都市間バスのみのバス停か
+        return (any(pole_excluded_codes.get(pole)
+                    for pole in bases[base])
+                and not any(pole_route_codes.get(pole)
+                            for pole in bases[base]))
+
     # 相手乗り場の格子索引（道のり500m以内は直線も500m以内。
     # スナップ分を見て直線600mまで拾い、道のりで絞る）
     cell_lat, cell_lon = 0.006, 0.007
@@ -999,7 +1018,8 @@ def compute_nearby_poles(bases, pole_info, pole_route_codes=None,
         if not eligible_base(base):
             continue
         for pole in bases[base]:
-            if not pole_route_codes.get(pole):
+            if (not pole_route_codes.get(pole)
+                    and not pole_excluded_codes.get(pole)):
                 continue
             info = pole_info[pole]
             if info["lat"] is None or info["lon"] is None:
@@ -1041,8 +1061,10 @@ def compute_nearby_poles(bases, pole_info, pole_route_codes=None,
         if not eligible_base(center):
             continue
         center_codes = set()
+        center_excluded_codes = set()
         for pole in bases[center]:
             center_codes |= pole_route_codes.get(pole, set())
+            center_excluded_codes |= pole_excluded_codes.get(pole, set())
         # 中心の乗り場の周囲（直線600m目安）にある相手乗り場を集める
         nearby_poles = set()
         for pole in bases[center]:
@@ -1062,6 +1084,12 @@ def compute_nearby_poles(bases, pole_info, pole_route_codes=None,
             other_base = parent_of(other)
             if (other_base == center
                     or frozenset((center, other_base)) in excluded):
+                continue
+            if (not pole_route_codes.get(other)
+                    and not excluded_only_base(other_base)):
+                # 一般路線も停車するバス停の空港リムジン・都市間
+                # バス専用乗り場は、従来どおり候補判定に入れない
+                # （距離順・部分集合判定を変えないため）
                 continue
             straight_values = [
                 haversine_m(pole_info[center_pole]["lat"],
@@ -1090,6 +1118,18 @@ def compute_nearby_poles(bases, pole_info, pole_route_codes=None,
                      - center_codes)
             if extra:
                 entry["near_extras"].append(extra)
+            elif excluded_only_base(other_base):
+                # 空港リムジン・都市間バスのみのバス停は、中心を
+                # 通らないその系統があれば併記対象にする。一般
+                # 路線分と混ざらないよう印を付けて部分集合判定に
+                # 入れる（同じ系統の候補同士でのみカバーする）。
+                excluded_extra = {
+                    ("__excluded_only__", op, code)
+                    for op, code in
+                    pole_excluded_codes.get(other, set())
+                    - center_excluded_codes}
+                if excluded_extra:
+                    entry["near_extras"].append(excluded_extra)
         candidates = {base: entry for base, entry in candidates.items()
                       if entry["near_extras"]}
         if not candidates:
@@ -2946,6 +2986,7 @@ def main():
     shard_fares = {}      # 基礎ID -> {"<op>:<rid>|<pole>": {dest: 円}}
     count_by_base = {}    # 基礎ID -> 当日乗車可能便数（GTFS＋参考行）
     pole_route_codes = {}  # ポール -> {(事業者, 系統コード)}（全便、近接乗り場判定用）
+    pole_excluded_codes = {}  # ポール -> 空港リムジン・都市間バス分（同上）
     pole_dir_evidence = {}  # ポール -> [上り証拠便数, 下り証拠便数]（全便）
     pole_sakura_distances = {}  # ポール -> [桜町までのseq差]（全便）
     yamabiko_fares_by_pole = {}  # やまびこ号途中発運賃（産交 fare_rules）
@@ -3065,13 +3106,16 @@ def main():
                     slash_seq.setdefault(tid, []).append(r)
                 if ("/" not in code
                         and parent_of(r["stop_id"])
-                        not in RECONSTRUCTED_BASES
-                        and not is_airport_or_intercity_route(
+                        not in RECONSTRUCTED_BASES):
+                    target_codes = (
+                        pole_excluded_codes
+                        if is_airport_or_intercity_route(
                             code,
                             route_long.get(trips_all[tid]["route_id"], ""),
                             route_parent.get(
-                                trips_all[tid]["route_id"], ""))):
-                    pole_route_codes.setdefault(r["stop_id"], set()).add(
+                                trips_all[tid]["route_id"], ""))
+                        else pole_route_codes)
+                    target_codes.setdefault(r["stop_id"], set()).add(
                         (op, code or trips_all[tid]["route_id"]))
                 sq = int(r["stop_sequence"])
                 info = cat_info.get(tid)
@@ -3145,12 +3189,15 @@ def main():
                 # 空港リムジン・都市間バスは近接判定から除く
                 # （ユーザー指示2026-12-31）。スラッシュ併記便は
                 # 後段で区間コードに解決して集める
-                if ("/" not in code
-                        and not is_airport_or_intercity_route(
+                if "/" not in code:
+                    target_codes = (
+                        pole_excluded_codes
+                        if is_airport_or_intercity_route(
                             code,
                             route_long.get(trow_all["route_id"], ""),
-                            route_parent.get(trow_all["route_id"], ""))):
-                    pole_route_codes.setdefault(pole, set()).add(
+                            route_parent.get(trow_all["route_id"], ""))
+                        else pole_route_codes)
+                    target_codes.setdefault(pole, set()).add(
                         (op, code or trow_all["route_id"]))
         # スラッシュ併記便の系統集合は、停車位置の区間で有効な
         # コードで集める（併記文字列のままだと、中心を通る便でも
@@ -3162,6 +3209,9 @@ def main():
             if is_airport_or_intercity_route(
                     code, route_long.get(trow_all["route_id"], ""),
                     route_parent.get(trow_all["route_id"], "")):
+                for r in srows:
+                    pole_excluded_codes.setdefault(
+                        r["stop_id"], set()).add((op, code))
                 continue
             srows.sort(key=lambda r: int(r["stop_sequence"]))
             stop_ids = [r["stop_id"] for r in srows]
@@ -3695,14 +3745,16 @@ def main():
     # 入れる）。
     canonical = build_reference_canonical(target, yamabiko_gtfs_present)
     for canon in canonical:
-        if is_airport_or_intercity_reference(canon["route"]):
-            continue
+        target_codes = (
+            pole_excluded_codes
+            if is_airport_or_intercity_reference(canon["route"])
+            else pole_route_codes)
         for stop in canon["stops"]:
             if stop["pole"]:
                 # 植木ＩＣの参考行は高速バス乗り場（再構成ポール）へ
                 pole = ("101378_3" if parent_of(stop["pole"]) == "101378"
                         else stop["pole"])
-                pole_route_codes.setdefault(pole, set()).add(
+                target_codes.setdefault(pole, set()).add(
                     (canon["op"], canon["route"]))
     replicas = build_reference_replicas(
         canonical, in_pref_bases, yamabiko_fares_by_pole)
@@ -3733,10 +3785,12 @@ def main():
     # 共通系統があってもそのバス停を表示対象にし、表示対象に
     # なった相手バス停は全ての乗り場を出す。空港リムジン・
     # 都市間バスは判定から除く（2026-12-31ユーザー指示。
-    # pole_route_codes へ集める段階で除外済み）。
+    # ただし停車系統がそれらのみのバス停は、中心を通らない
+    # 場合に併記する。2027-01-03ユーザー指摘）。
     nearby_by_center, nearby_stats = compute_nearby_poles(
         bases, pole_info,
         pole_route_codes=pole_route_codes,
+        pole_excluded_codes=pole_excluded_codes,
         in_pref_bases=in_pref_bases,
         exclusions=reference_stops_data().get("mergeExclusions"))
     print(f"nearby centers: centers={nearby_stats['centers']} "
