@@ -626,6 +626,17 @@
   /* 降車専用・終点到着（着便）: 既定非表示、切替ONで薄い行＋着バッジ */
   .arrival-note { display: flex; align-items: center; gap: 0.625rem; flex-wrap: wrap; color: var(--dim); font-size: 0.75rem; padding: 0.375rem 0.25rem; }
   .arrival-note .arrival-toggle { margin-left: auto; }
+  /* すべてタブは停留所見出し〜表示バス停選択までを固定表示し、
+     便一覧だけをスクロールさせる（2027-01-03 ユーザー指示）。
+     固定ヘッダーの直下に貼り付くため、ヘッダー高さはJSが
+     --header-h に実測値を入れる。ぼかしはスクロール描画コスト
+     回避のため入れず、ヘッダーと同じ不透明の淡い色味＋影で
+     便一覧と分離する */
+  .all-tab-sticky { position: sticky; top: var(--header-h, 8.75rem); z-index: 15; background: color-mix(in srgb, var(--bg) 94%, var(--accent)); border-bottom: 1px solid color-mix(in srgb, var(--accent) 26%, var(--border)); box-shadow: 0 6px 20px rgba(0,0,0,.22); margin: -0.5rem -0.75rem 0; padding: 0.5rem 0.75rem 0.25rem; }
+  /* 固定表示が画面を圧迫しすぎないよう、内側の余白は詰める */
+  .all-tab-sticky .stop-page-head { padding-top: 0; padding-bottom: 0.25rem; }
+  .all-tab-sticky .arrival-note { padding-top: 0.25rem; padding-bottom: 0.25rem; }
+  .all-tab-sticky .pole-badge-legend { padding-top: 0.25rem; padding-bottom: 0; }
   .arr-badge { flex: 0 0 auto; border: 1px solid var(--dim); color: var(--dim); padding: 0 0.375rem; font-size: var(--badge-fs); font-weight: 900; line-height: 1rem; white-space: nowrap; }
   .row.arrival-row, .crow.arrival-row { opacity: 0.65; }
   .row.arrival-row.departed, .crow.arrival-row.departed { opacity: 0.45; }
