@@ -89,10 +89,14 @@ RESCUE_SNAP_MAX_M = 300.0     # 第2候補（大コンポーネント）を探�
 # --- 徒歩可能 highway の判断 -------------------------------------------------
 # 入れる: 歩道・歩行者専用・生活道路・一般道・農道・自転車道など、
 #         日本の一般道では原則歩行が認められるもの。
+#         trunk（幹線国道。国道387号など歩行可能な一般国道が大半で、
+#         除くと国道沿いの対向ポール同士まで数百m迂回になる。
+#         2027-01-02 西合志―南小学校前で判明）も入れる。
 #         primary/secondary/tertiary の _link（ランプ）も一般道の一部として入れる。
 #         road（種別不明）・bridleway（乗馬道、日本では歩行可が通常）も入れる。
 # 除く:   motorway / motorway_link（高速道路・歩行禁止）。
-#         trunk / trunk_link は自動車専用道路相当が多いため原則除き、
+#         motorroad=yes（自動車専用道路）は highway 種別によらず除く。
+#         trunk_link（幹線道路のランプ）は自動車専用相当が多いため原則除き、
 #         foot=yes/designated/permissive が明示された場合のみ入れる。
 #         busway（バス専用道）・raceway・construction・proposed も原則除き、
 #         foot 明示許可がある場合のみ入れる。
@@ -107,7 +111,7 @@ RESCUE_SNAP_MAX_M = 300.0     # 第2候補（大コンポーネント）を探�
 WALKABLE_HIGHWAY = {
     "footway", "path", "pedestrian", "steps", "corridor",
     "residential", "living_street", "unclassified", "service", "track",
-    "tertiary", "secondary", "primary",
+    "tertiary", "secondary", "primary", "trunk",
     "tertiary_link", "secondary_link", "primary_link",
     "cycleway", "bridleway", "road",
 }
@@ -167,6 +171,8 @@ MANUAL_PAIR_OVERRIDES = {
 def is_walkable(tags):
     """way のタグ dict から徒歩可能か判定する（判断根拠は上記コメント）。"""
     highway = tags.get("highway")
+    if tags.get("motorroad") == "yes":
+        return False
     foot = tags.get("foot")
     if foot in ("no", "private"):
         return False
