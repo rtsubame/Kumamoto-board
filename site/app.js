@@ -2232,12 +2232,13 @@ function poleSymbolsById(poles) {
   return out;
 }
 // すべてタブ左端ののりば表示（2027-01-03 ユーザー指示）。
-// 従来の頭1文字＋上／下の2文字記号ではどのバス停か分かりにくい
-// ため、表示領域（40px四方）のまま上段にバス停名（長い名前は
-// 略称＋段階縮小）、下段に上り／下り／○のりばを出す2段表示に
-// する。バス停ごとに色分けし、中心バス停だけアンバー塗りつぶし
-// （明暗反転）で色覚に依存せず区別できるようにする。左端の
-// 色バーは付けない（2027-01-03 ユーザー指示）。
+// 周辺バス停は表示領域（40px四方）のまま上段にバス停名（長い
+// 名前は略称＋段階縮小）、下段にのりばを出す2段表示にし、
+// バス停ごとに色分けする。中心バス停は塗りつぶしもバス停名も
+// 無くし、のりば表示のみにする（数字割り付けは大きな数字＋
+// 「のりば」、上り／下りは送り仮名付き、それ以外は
+// アルファベットのみ。植木ＩＣ高速バス乗り場は「高速」）。
+// 左端の色バーは付けない。
 const STOP_BADGE_COLOR_COUNT = 8;
 const STOP_BADGE_NAME_ALIASES = {
   "桜町バスターミナル": "桜町BT",
@@ -2281,10 +2282,11 @@ function shortStopBadgeName(name, peerNames) {
   const candidates = stopBadgeNameCandidates(name);
   return candidates.find((c) => !peers.has(c)) || candidates[0];
 }
-// ポールごとのバッジ情報 { name, poleLabel, colorIndex, center }。
+// ポールごとのバッジ情報
+// { name, poleLabel, centerLabel, colorIndex, center }。
 // 色は中心バス停を除く併記バス停へ表示順に割り当てる
-// （中心は塗りつぶしで色分け対象外）。selectedBaseId が無い
-// 場合は先頭のバス停を中心とみなす。
+// （中心はバス停名を出さず色分け対象外）。selectedBaseId が
+// 無い場合は先頭のバス停を中心とみなす。
 function poleBadgeInfoById(poles, selectedBaseId, fallbackName) {
   const sorted = sortedPoles(poles || []);
   const bases = [];
@@ -2322,15 +2324,31 @@ function poleBadgeInfoById(poles, selectedBaseId, fallbackName) {
     const base = (p && p.base) || parentOf(String((p && p.id) || ""));
     const n = countByBase[base] || 0;
     countByBase[base] = n + 1;
-    const poleLabel = polePlatformLabel(p) ||
+    const platformLabel = polePlatformLabel(p);
+    const poleLabel = platformLabel ||
+      (p && p.id === "101378_3" ? "高速" : "") ||
       (p && p.dir ? String(p.dir) : "") ||
       (p && p.label ? String(p.label).replace(/[（）()]/g, "") : "") ||
       `${poleSymbol(n)}ポール`;
+    // 中心バス停ののりば表示のみ（バス停名なし）。数字割り付け
+    // （山鹿・本渡バスセンター、南熊本／南熊本駅前等の再構成
+    // 番号含む）は「○のりば」、上り／下りは送り仮名付き、
+    // 植木ＩＣ高速バス乗り場は「高速」、それ以外は
+    // アルファベットのみ（A・B・C…）にする。
+    let centerLabel = platformLabel ||
+      (p && (p.dir === "上り" || p.dir === "下り") ? String(p.dir) : "") ||
+      (p && p.id === "101378_3" ? "高速" : "") ||
+      (p && p.sym === "上" ? "上り" : "") ||
+      (p && p.sym === "下" ? "下り" : "") ||
+      (p && (p.label === "上り" || p.label === "下り")
+        ? String(p.label) : "");
+    if (!centerLabel) centerLabel = poleSymbol(n);
     out[p.id] = {
       base,
       name: badgeNameByBase.get(base) || "",
       fullName: nameByBase.get(base) || "",
       poleLabel,
+      centerLabel,
       colorIndex: colorByBase.has(base) ? colorByBase.get(base) : null,
       center: base === centerBase,
     };
@@ -5543,16 +5561,30 @@ if (typeof document !== "undefined") {
     return segs.length ? `<span class="seg-chip">${segs.join("")}</span>` : "";
   }
 
-  // のりば表示バッジ（上段バス停名・下段のりばの2段表示。
-  // すべてタブ左端・まとめ見出し・まとめレール・主な行先
-  // チャンクで共通。2027-01-03 ユーザー指示）
+  // のりば表示バッジ（すべてタブ左端・まとめ見出し・まとめ
+  // レール・主な行先チャンクで共通。2027-01-03 ユーザー指示）。
+  // 周辺バス停は上段バス停名・下段のりばの2段表示＋色分け。
+  // 中心バス停は塗りつぶしもバス停名も無くし、のりば表示のみ
+  // （数字は大きな数字＋「のりば」、上り／下り／高速はそのまま、
+  // それ以外はアルファベットのみ）。
   function poleBadgeHtml(badgeInfo, extraClass) {
     if (!badgeInfo) return "";
+    const extra = extraClass ? " " + extraClass : "";
+    if (badgeInfo.center) {
+      const label = badgeInfo.centerLabel || badgeInfo.poleLabel || "";
+      const number = /^(\d+)のりば$/.exec(label);
+      const inner = number
+        ? `<span class="num tnum">${escapeHtml(number[1])}</span><span class="cap">のりば</span>`
+        : label === "上り" || label === "下り" || label === "高速"
+          ? `<span class="only-dir">${escapeHtml(label)}</span>`
+          : `<span class="only-alpha">${escapeHtml(label)}</span>`;
+      return `<span class="pole-badge pole-center${extra}" title="${escapeHtml(badgeInfo.fullName)}（中心バス停）">${inner}</span>`;
+    }
     const nameClass = "n" +
       Math.min(6, Math.max(1, [...badgeInfo.name].length));
     const poleClass = "n" +
       Math.min(6, Math.max(1, [...badgeInfo.poleLabel].length));
-    return `<span class="pole-badge pole-stop${extraClass ? " " + extraClass : ""}${badgeInfo.center ? " is-center" : ` stop-c${badgeInfo.colorIndex}`}" title="${escapeHtml(badgeInfo.fullName)}${badgeInfo.center ? "（中心バス停）" : ""}"><span class="stop-name ${nameClass}">${escapeHtml(badgeInfo.name)}</span><span class="stop-pole ${poleClass}">${escapeHtml(badgeInfo.poleLabel)}</span></span>`;
+    return `<span class="pole-badge pole-stop${extra} stop-c${badgeInfo.colorIndex}" title="${escapeHtml(badgeInfo.fullName)}"><span class="stop-name ${nameClass}">${escapeHtml(badgeInfo.name)}</span><span class="stop-pole ${poleClass}">${escapeHtml(badgeInfo.poleLabel)}</span></span>`;
   }
 
   // --- 全日行 ---
@@ -5590,9 +5622,9 @@ if (typeof document !== "undefined") {
     const disp = dep.reference ? null : delayDisplay(dep, nowUnix, dayStart);
     const delaySlot = dep.departed && disp && disp.kind === "unknown"
       ? "" : delayBadgeHtml(dep, nowUnix, dayStart);
-    // すべてタブ左端は上段バス停名・下段のりばの2段表示
-    // （2027-01-03 ユーザー指示）。中心バス停は塗りつぶし、
-    // 周辺バス停は名前の色で区別する。色バーは付けない。
+    // すべてタブ左端は、周辺バス停が上段バス停名・下段のりばの
+    // 2段表示＋色分け、中心バス停はのりば表示のみ
+    // （2027-01-03 ユーザー指示）。色バーは付けない。
     const badgeInfo = options.poleBadge || null;
     const poleBadge = badgeInfo
       ? poleBadgeHtml(badgeInfo)
@@ -5664,6 +5696,7 @@ if (typeof document !== "undefined") {
           (DATA.stops[currentStop] || {}).name || ""),
         fullName: (DATA.stops[currentStop] || {}).name || "",
         poleLabel: `${dep.platform}のりば`,
+        centerLabel: `${dep.platform}のりば`,
         colorIndex: null, center: true,
       }, "chunk-pf-badge") +
       (dep.route ? `<span class="mini-chip route">${escapeHtml(dep.route)}</span>` : "") +
@@ -6065,7 +6098,7 @@ if (typeof document !== "undefined") {
     const common = "まとめタブで、{DESTS}へ降車できる次のバスと到着時刻を表示（基本は到着予測順2便。発車予測5分以内は全便。表示中より早く着く便があれば最速便を追加する場合あり。位置不明も2便に数え、発車時刻後は表示しません。予測はその停留所自身のRT予測がある場合のみ）。";
     if (viewMode === "other") {
       feat.innerHTML = "<strong>その他の停留所：</strong>" +
-        escapeHtml("まとめは乗り場（ポール）ごとに分け、記号（A・B・C…。ポール2つの停留所で桜町バスターミナル・熊本駅前方面が判定できる場合は「上」「下」、ポールごとのタブでは「上り」「下り」。両方向とも中心経由で判定できない場合は桜町バスターミナルまでのバス停数が少ない方を上りとします。判定できない郊外同士・環状／循環などはA・Bのまま）と方向ラベル（その乗り場から出る当日便で最も多い経由地と最も多い行先。分岐が近く、その経由地を通らない路線もある場合は経由地2つ。分岐先の回廊が合流する主要バス停がある場合はその主要バス停で示します）で表示します。調べたバス停の乗り場から道のり500m以内にある他のバス停の乗り場のうち、調べたバス停を通らない路線がある乗り場を持つバス停も併せて表示し、そのバス停の乗り場は500mを超えるものも含めて全て出します。まとめではバス停名を見出しにして、その下に乗り場ごとの方面表示を並べます。すべてタブでは左端にバス停名（長い名前は略称）と乗り場（上り／下り／○のりば）を2段で出し、バス停ごとに色分けして、調べたバス停（中心）だけ塗りつぶしで示します。まとめタブの乗り場見出し（桜町バスターミナル・熊本駅前のレールと主な行先も含む）にも同じ2段表示を付けます。すべてタブで表示するバス停は一覧の上の凡例でオン／オフを切り替えられます（初期設定は中心バス停のみ表示、中心バス停はオフにできません）。表示オンのバス停を複数通る同じ便は1回だけ表示し、表示するバス停は原則中心バス停、中心を通らない便は表示オンの中で便の停車順で最初に通る方にします。同一名称のバス停でも固定して統合はしません（駅前・駅北口などの駅周辺、括弧書きで区別される停留所も同じです）。表示範囲は調べたバス停が中心で、例えばAB間300m・BC間400m・AC間650mの時はBで調べるとAとCも出ますが、Aで調べるとBだけでCは出ません。候補同士で、調べたバス停を通らない系統が近い候補でカバーできる候補は出しませんが、近い候補を通らない系統も持つ候補は併せて出します（例: 子飼橋で調べると薬園町と浄行寺の両方が出ます）。空港リムジン・都市間バスは併記の判定から除きますが、停車系統がそれらのみのバス停は、調べたバス停を通らない場合に併せて出します（例: 南小学校前で調べると西合志が出ます）。併記するバス停の乗り場には、調べたバス停の乗り場ごとの道のりを表示します（中心側も上り・下りで乗り場位置が離れている場合があるため。例: 上459m・下419m）。近隣バス停のまとめでは、調べたバス停を通る便は既定で省略し、通らない便を優先表示します（省略中の注記は省略した便が時系列で入る位置に塊ごとに置き、注記をタップすると表示でき、再度タップで省略に戻ります。乗り場別タブではその乗り場の全便を表示します）。道のりはOpenStreetMapの道路網で計算しています（© OpenStreetMap contributors、ODbL 1.0）。自作停留所（益城・人吉IC・八代IC・新八代駅東口）は併記の対象外です。桜町バスターミナル・熊本駅前ののりば別タブと同じように、ひとつの乗場に対してタブが1つずつあります（乗場が1つの停留所でもその乗場のタブがあります）。表示便数は表示する乗り場数で変わり、発車予測5分以内の便は枠を超えて全部出します。GTFSで乗り場番号が設定されている乗り場（水道町・上熊本駅前・水前寺駅通り・阿蘇くまもと空港など）は「1のりば」のように番号で表示します。降車専用・終点到着便は既定では出さず、件数注記の切替で「着」バッジ付きで表示できます。当日便が全て降車専用・終点到着の乗り場は、切替OFFではまとめのセクションも乗り場タブも出さず、ONで両方出します（桜町バスターミナル・熊本駅前も同じ）。植木ＩＣ・山鹿バスセンター・本渡バスセンター・南熊本駅前・南熊本はGTFSのポール配置が実際の乗り場配置と合わないため、実態の乗り場へ自作で再構成して表示します（植木ＩＣは桜町方面・山鹿方面の一般路線バスと高速バスの3乗り場、山鹿バスセンターは1〜5のりばで1・5のりばは降車専用、本渡バスセンターは1〜4のりばで4のりばは到着・天草産交方面、南熊本駅前と南熊本は共通の乗り場番号で南熊本駅前が1〜4のりば、南熊本が5〜6のりば）。便の振り分けは事業者・系統・行先・乗降区分によるため、実際の乗り場と異なる場合があります。停留所ページのタブ列先頭の「← 検索」やヘッダーの「その他の停留所」を押すと、停留所検索（お気に入り・最近見た停留所を含む）へすぐ戻れます。都市バスの第一環状線・中央環状線（一周する便）・島崎保田窪線（荒尾橋を通る便）・八王寺環状線は、運行経路に合わせて乗車位置で変わる行先表示にしています（環状線は先にある近い2地点を組み合わせた方面表示で、熊本駅止め便は熊本駅が入ると「止め」表示）。停留所検索の「現在位置から探す」「地図で位置を指定」では、基準位置から直線距離で近い順にバス停の発車案内を直接表示し、「続きへ」で次のバス停を追加します（距離は直線距離で、実際の歩行距離とは異なります。乗り場ごとの「経路」で基準位置からその乗り場へのGoogleマップ徒歩経路案内を開けます。位置情報は端末内だけで処理し、経路案内を開いた時だけ基準位置と乗り場の座標がGoogleへ渡ります。地図はOpenStreetMapのタイルを使っています（© OpenStreetMap contributors）。");
+        escapeHtml("まとめは乗り場（ポール）ごとに分け、記号（A・B・C…。ポール2つの停留所で桜町バスターミナル・熊本駅前方面が判定できる場合は「上」「下」、ポールごとのタブでは「上り」「下り」。両方向とも中心経由で判定できない場合は桜町バスターミナルまでのバス停数が少ない方を上りとします。判定できない郊外同士・環状／循環などはA・Bのまま）と方向ラベル（その乗り場から出る当日便で最も多い経由地と最も多い行先。分岐が近く、その経由地を通らない路線もある場合は経由地2つ。分岐先の回廊が合流する主要バス停がある場合はその主要バス停で示します）で表示します。調べたバス停の乗り場から道のり500m以内にある他のバス停の乗り場のうち、調べたバス停を通らない路線がある乗り場を持つバス停も併せて表示し、そのバス停の乗り場は500mを超えるものも含めて全て出します。まとめではバス停名を見出しにして、その下に乗り場ごとの方面表示を並べます。すべてタブでは左端に、周辺バス停はバス停名（長い名前は略称）と乗り場を2段で出してバス停ごとに色分けし、調べたバス停（中心）はバス停名を出さず乗り場のみ（数字割り付けは大きな数字＋「のりば」、上り／下りは送り仮名付き、植木ＩＣ高速バス乗り場は「高速」、それ以外はアルファベットのみ）で示します。まとめタブの乗り場見出し（桜町バスターミナル・熊本駅前のレールと主な行先も含む）にも同じ表示を付けます。すべてタブで表示するバス停は一覧の上の凡例でオン／オフを切り替えられます（初期設定は中心バス停のみ表示、中心バス停はオフにできません）。表示オンのバス停を複数通る同じ便は1回だけ表示し、表示するバス停は原則中心バス停、中心を通らない便は表示オンの中で便の停車順で最初に通る方にします。同一名称のバス停でも固定して統合はしません（駅前・駅北口などの駅周辺、括弧書きで区別される停留所も同じです）。表示範囲は調べたバス停が中心で、例えばAB間300m・BC間400m・AC間650mの時はBで調べるとAとCも出ますが、Aで調べるとBだけでCは出ません。候補同士で、調べたバス停を通らない系統が近い候補でカバーできる候補は出しませんが、近い候補を通らない系統も持つ候補は併せて出します（例: 子飼橋で調べると薬園町と浄行寺の両方が出ます）。空港リムジン・都市間バスは併記の判定から除きますが、停車系統がそれらのみのバス停は、調べたバス停を通らない場合に併せて出します（例: 南小学校前で調べると西合志が出ます）。併記するバス停の乗り場には、調べたバス停の乗り場ごとの道のりを表示します（中心側も上り・下りで乗り場位置が離れている場合があるため。例: 上459m・下419m）。近隣バス停のまとめでは、調べたバス停を通る便は既定で省略し、通らない便を優先表示します（省略中の注記は省略した便が時系列で入る位置に塊ごとに置き、注記をタップすると表示でき、再度タップで省略に戻ります。乗り場別タブではその乗り場の全便を表示します）。道のりはOpenStreetMapの道路網で計算しています（© OpenStreetMap contributors、ODbL 1.0）。自作停留所（益城・人吉IC・八代IC・新八代駅東口）は併記の対象外です。桜町バスターミナル・熊本駅前ののりば別タブと同じように、ひとつの乗場に対してタブが1つずつあります（乗場が1つの停留所でもその乗場のタブがあります）。表示便数は表示する乗り場数で変わり、発車予測5分以内の便は枠を超えて全部出します。GTFSで乗り場番号が設定されている乗り場（水道町・上熊本駅前・水前寺駅通り・阿蘇くまもと空港など）は「1のりば」のように番号で表示します。降車専用・終点到着便は既定では出さず、件数注記の切替で「着」バッジ付きで表示できます。当日便が全て降車専用・終点到着の乗り場は、切替OFFではまとめのセクションも乗り場タブも出さず、ONで両方出します（桜町バスターミナル・熊本駅前も同じ）。植木ＩＣ・山鹿バスセンター・本渡バスセンター・南熊本駅前・南熊本はGTFSのポール配置が実際の乗り場配置と合わないため、実態の乗り場へ自作で再構成して表示します（植木ＩＣは桜町方面・山鹿方面の一般路線バスと高速バスの3乗り場、山鹿バスセンターは1〜5のりばで1・5のりばは降車専用、本渡バスセンターは1〜4のりばで4のりばは到着・天草産交方面、南熊本駅前と南熊本は共通の乗り場番号で南熊本駅前が1〜4のりば、南熊本が5〜6のりば）。便の振り分けは事業者・系統・行先・乗降区分によるため、実際の乗り場と異なる場合があります。停留所ページのタブ列先頭の「← 検索」やヘッダーの「その他の停留所」を押すと、停留所検索（お気に入り・最近見た停留所を含む）へすぐ戻れます。都市バスの第一環状線・中央環状線（一周する便）・島崎保田窪線（荒尾橋を通る便）・八王寺環状線は、運行経路に合わせて乗車位置で変わる行先表示にしています（環状線は先にある近い2地点を組み合わせた方面表示で、熊本駅止め便は熊本駅が入ると「止め」表示）。停留所検索の「現在位置から探す」「地図で位置を指定」では、基準位置から直線距離で近い順にバス停の発車案内を直接表示し、「続きへ」で次のバス停を追加します（距離は直線距離で、実際の歩行距離とは異なります。乗り場ごとの「経路」で基準位置からその乗り場へのGoogleマップ徒歩経路案内を開けます。位置情報は端末内だけで処理し、経路案内を開いた時だけ基準位置と乗り場の座標がGoogleへ渡ります。地図はOpenStreetMapのタイルを使っています（© OpenStreetMap contributors）。");
     } else if (currentStop === "100002") {
       feat.innerHTML = "<strong>主な行先への次のバス：</strong>" +
         escapeHtml(common.replace("{DESTS}", "熊本駅前・通町筋・熊本城・二の丸駐車場・阿蘇くまもと空港")) +
@@ -8015,7 +8048,7 @@ if (typeof document !== "undefined") {
     return { html, anchorDep, rowCount: rows.length };
   }
   // すべてタブの色とバス停名の対応凡例＋表示オン／オフ切替
-  // （2027-01-03 ユーザー指示）。中心バス停は塗りつぶしで
+  // （2027-01-03 ユーザー指示）。中心バス停は枠線のみのチップで
   // オフにできず、周辺バス停はタップで表示を切り替える
   // （初期設定は中心バス停のみオン）。
   function poleBadgeLegendHtml(poles, selectedBaseId, fallbackName,
@@ -8514,9 +8547,10 @@ if (typeof document !== "undefined") {
           }
           return `<div class="pf-section pole-section"><div class="pf-rows">` +
             `<div class="pole-head">` +
-            // まとめ見出しにもすべてタブと同じ2段のりば表示を
-            // 付ける（見出しの高さに収まる小さい版。中心だけ
-            // 塗りつぶし、周辺は色分け。2027-01-03 ユーザー指示）
+            // まとめ見出しにもすべてタブと同じのりば表示を
+            // 付ける（見出しの高さに収まる小さい版。中心は
+            // のりば表示のみ、周辺はバス停名＋色分け。
+            // 2027-01-03 ユーザー指示）
             poleBadgeHtml(summaryBadges[pole.id], "pole-stop-summary") +
             (platformLabel
               ? `<span class="pole-platform">${escapeHtml(platformLabel)}</span>` : "") +
@@ -8820,9 +8854,9 @@ if (typeof document !== "undefined") {
       const arrRows = currentTab === "all"
         ? arrivals
         : arrivals.filter((d) => d.platform === currentTab.slice(2));
-      // ターミナルのすべてタブも上段バス停名・下段○のりばの
-      // 2段表示にする（中心バス停＝そのターミナル自身のため
-      // 塗りつぶし。2027-01-03 ユーザー指示）
+      // ターミナルのすべてタブも中心バス停扱いで、バス停名を
+      // 出さず大きな数字＋「のりば」のみにする
+      // （2027-01-03 ユーザー指示）
       const terminalName = (DATA.stops[currentStop] || {}).name || "";
       const terminalBadges = {};
       if (currentTab === "all") {
@@ -8832,6 +8866,7 @@ if (typeof document !== "undefined") {
               name: shortStopBadgeName(terminalName),
               fullName: terminalName,
               poleLabel: `${d.platform}のりば`,
+              centerLabel: `${d.platform}のりば`,
               colorIndex: null,
               center: true,
             };
@@ -8929,15 +8964,16 @@ if (typeof document !== "undefined") {
         ? picked.map((d) => compactRowHtml(d, nowUnix, dayStart)).join("")
         : `<div class="group-end">本日分は終了しました</div>`;
       const mapUrl = terminalMapUrl(p);
-      // レールはすべてタブと同じ2段のりば表示（上段ターミナル名・
-      // 下段○のりば、中心＝そのターミナル自身のため塗りつぶし。
-      // 2027-01-03 ユーザー指示）。「地図」「残り1本」の表記は
+      // レールはすべてタブと同じ中心バス停表示（バス停名なし、
+      // 大きな数字＋「のりば」。2027-01-03 ユーザー指示）。
+      // 「地図」「残り1本」の表記は
       // 無く、タップで地図を開くリンクと降車専用の明示は残す
       const terminalName = (DATA.stops[currentStop] || {}).name || "";
       const railInner = poleBadgeHtml({
         name: shortStopBadgeName(terminalName),
         fullName: terminalName,
         poleLabel: `${p}のりば`,
+        centerLabel: `${p}のりば`,
         colorIndex: null, center: true,
       }, "pole-stop-rail") +
         (arrivalOnly ? `<div class="rest1">降車専用</div>` : "");
