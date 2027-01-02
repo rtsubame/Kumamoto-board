@@ -2327,6 +2327,7 @@ function poleBadgeInfoById(poles, selectedBaseId, fallbackName) {
       (p && p.label ? String(p.label).replace(/[（）()]/g, "") : "") ||
       `${poleSymbol(n)}ポール`;
     out[p.id] = {
+      base,
       name: badgeNameByBase.get(base) || "",
       fullName: nameByBase.get(base) || "",
       poleLabel,
@@ -2344,13 +2345,78 @@ function poleBadgeLegend(poles, selectedBaseId, fallbackName) {
   for (const p of sortedPoles(poles || [])) {
     const entry = info[p.id];
     if (!entry) continue;
-    const key = entry.fullName + "|" + entry.center;
+    const key = entry.base || (entry.fullName + "|" + entry.center);
     if (!seen.has(key)) seen.set(key, entry);
   }
   const entries = [...seen.values()];
   if (entries.length < 2) return [];
   return entries.sort((a, b) =>
     (b.center ? 1 : 0) - (a.center ? 1 : 0));
+}
+// すべてタブで表示するバス停の並び（中心→周辺の併記順）。
+// オン／オフ切替と重複排除の順序定義に使う。
+function allTabBaseOrder(poles, selectedBaseId) {
+  const bases = [];
+  for (const pole of poles || []) {
+    const base = (pole && pole.base) ||
+      parentOf(String((pole && pole.id) || ""));
+    if (base && !bases.includes(base)) bases.push(base);
+  }
+  if (selectedBaseId && bases.includes(selectedBaseId)) {
+    return [selectedBaseId, ...bases.filter((b) => b !== selectedBaseId)];
+  }
+  return bases;
+}
+// すべてタブの重複排除（2027-01-03 ユーザー指示）。表示オンの
+// バス停を複数通る同じ便は1回だけ表示する。表示するバス停は
+// 原則中心バス停、中心を通らない便は表示オンのバス停の中で
+// 便の停車順で最初に通る方（同順位は併記順で先の方）。
+// 選んだバス停で複数回停まる便（環状線が同じバス停を2回通る等）
+// はそのバス停分の行をすべて残す。発車便と着便を合わせて判定
+// するため、片方で降車専用・もう片方で乗車可の便も1回だけになる。
+function dedupeAllTabEntries(deps, arrivals, baseByPoleId,
+    centerBase, baseOrder) {
+  const orderIndex = new Map((baseOrder || []).map((b, i) => [b, i]));
+  const baseOf = (d) => (baseByPoleId && baseByPoleId[d.stopId]) ||
+    parentOf(String(d.stopId || ""));
+  const groups = new Map();
+  for (const d of [...(deps || []), ...(arrivals || [])]) {
+    const key = d.trip && d.trip.id !== undefined && d.trip.id !== null
+      ? "trip:" + d.trip.id : "dep:" + d.stopId + "|" + d.seq;
+    if (!groups.has(key)) groups.set(key, []);
+    groups.get(key).push(d);
+  }
+  const chosenBaseByKey = new Map();
+  for (const [key, entries] of groups) {
+    const bases = [...new Set(entries.map(baseOf))];
+    let chosen;
+    if (centerBase && bases.includes(centerBase)) {
+      chosen = centerBase;
+    } else {
+      const rank = (d) => [
+        Number.isFinite(d.idx) ? d.idx
+          : Number.isFinite(d.seq) ? d.seq : Number.MAX_SAFE_INTEGER,
+        orderIndex.has(baseOf(d)) ? orderIndex.get(baseOf(d))
+          : Number.MAX_SAFE_INTEGER,
+      ];
+      chosen = entries.reduce((best, d) => {
+        const r = rank(d);
+        const br = rank(best);
+        return r[0] < br[0] || (r[0] === br[0] && r[1] < br[1]) ? d : best;
+      }, entries[0]);
+      chosen = baseOf(chosen);
+    }
+    chosenBaseByKey.set(key, chosen);
+  }
+  const keep = (d) => {
+    const key = d.trip && d.trip.id !== undefined && d.trip.id !== null
+      ? "trip:" + d.trip.id : "dep:" + d.stopId + "|" + d.seq;
+    return baseOf(d) === chosenBaseByKey.get(key);
+  };
+  return {
+    deps: (deps || []).filter(keep),
+    arrivals: (arrivals || []).filter(keep),
+  };
 }
 // ポールごとのタブ（桜町BT・熊本駅前ののりば別タブと同じ形で、
 // ポール1つにつきタブ1つ。スペース版の stopView="pole:<stop_id>" と
@@ -4132,7 +4198,7 @@ if (typeof module !== "undefined" && module.exports) {
     tripPassesBase, partitionNearbySummary,
     visiblePoles, poleSymbolsById, poleFullLabel, poleTabLabels,
     stopBadgeNameCandidates, shortStopBadgeName, poleBadgeInfoById,
-    poleBadgeLegend,
+    poleBadgeLegend, allTabBaseOrder, dedupeAllTabEntries,
     summaryLimitForPoleCount, pickStopSummary,
     directionDests, directionViaPoints, directionLabel, destLabelAt,
     DIRECTION_MAJOR_STOPS, isDirectionMajorStop,
@@ -4201,6 +4267,10 @@ if (typeof document !== "undefined") {
   // 近隣バス停併記時の省略解除（乗り場ごと。端末保存はしない。
   // 2027-01-02 ユーザー指示）
   const otherOmitExpanded = new Set();
+  // すべてタブで表示するバス停のオン／オフ（停留所ページごと。
+  // 初期設定は中心バス停のみオン、中心バス停はオフにできない。
+  // 端末保存はしない。2027-01-03 ユーザー指示）
+  const otherAllEnabledBases = new Map(); // otherStopId -> Set(base)
   let favoriteStops = loadIdList("board-favorite-stops", 10);
   let recentStops = loadIdList("board-recent-stops", RECENT_STOPS_MAX);
   let stopQuery = "";
@@ -5473,6 +5543,18 @@ if (typeof document !== "undefined") {
     return segs.length ? `<span class="seg-chip">${segs.join("")}</span>` : "";
   }
 
+  // のりば表示バッジ（上段バス停名・下段のりばの2段表示。
+  // すべてタブ左端・まとめ見出し・まとめレール・主な行先
+  // チャンクで共通。2027-01-03 ユーザー指示）
+  function poleBadgeHtml(badgeInfo, extraClass) {
+    if (!badgeInfo) return "";
+    const nameClass = "n" +
+      Math.min(6, Math.max(1, [...badgeInfo.name].length));
+    const poleClass = "n" +
+      Math.min(6, Math.max(1, [...badgeInfo.poleLabel].length));
+    return `<span class="pole-badge pole-stop${extraClass ? " " + extraClass : ""}${badgeInfo.center ? " is-center" : ` stop-c${badgeInfo.colorIndex}`}" title="${escapeHtml(badgeInfo.fullName)}${badgeInfo.center ? "（中心バス停）" : ""}"><span class="stop-name ${nameClass}">${escapeHtml(badgeInfo.name)}</span><span class="stop-pole ${poleClass}">${escapeHtml(badgeInfo.poleLabel)}</span></span>`;
+  }
+
   // --- 全日行 ---
   function rowHtml(dep, showPole, nowUnix, dayStart, opts) {
     const options = opts || {};
@@ -5512,12 +5594,8 @@ if (typeof document !== "undefined") {
     // （2027-01-03 ユーザー指示）。中心バス停は塗りつぶし、
     // 周辺バス停は名前の色で区別する。色バーは付けない。
     const badgeInfo = options.poleBadge || null;
-    const badgeNameClass = badgeInfo
-      ? "n" + Math.min(6, Math.max(1, [...badgeInfo.name].length)) : "";
-    const badgePoleClass = badgeInfo
-      ? "n" + Math.min(6, Math.max(1, [...badgeInfo.poleLabel].length)) : "";
     const poleBadge = badgeInfo
-      ? `<span class="pole-badge pole-stop${badgeInfo.center ? " is-center" : ` stop-c${badgeInfo.colorIndex}`}" title="${escapeHtml(badgeInfo.fullName)}${badgeInfo.center ? "（中心バス停）" : ""}"><span class="stop-name ${badgeNameClass}">${escapeHtml(badgeInfo.name)}</span><span class="stop-pole ${badgePoleClass}">${escapeHtml(badgeInfo.poleLabel)}</span></span>`
+      ? poleBadgeHtml(badgeInfo)
       : options.poleSymbol
         ? `<span class="pole-badge pole-symbol"><span class="num">${escapeHtml(options.poleSymbol)}</span></span>`
         : showPole
@@ -5581,7 +5659,13 @@ if (typeof document !== "undefined") {
     const posSaysPrevLoop = dep.position &&
       (dep.position.startsWith("前の周回") || dep.position === "到着");
     return `<div class="${cls}" data-dep="${escapeHtml(depKeyOf(dep))}">` +
-      `<span class="chunk-pf"><span class="num tnum">${escapeHtml(dep.platform)}</span><span class="cap">のりば</span></span>` +
+      poleBadgeHtml({
+        name: shortStopBadgeName(
+          (DATA.stops[currentStop] || {}).name || ""),
+        fullName: (DATA.stops[currentStop] || {}).name || "",
+        poleLabel: `${dep.platform}のりば`,
+        colorIndex: null, center: true,
+      }, "chunk-pf-badge") +
       (dep.route ? `<span class="mini-chip route">${escapeHtml(dep.route)}</span>` : "") +
       (dep.lateNight ? `<span class="mini-chip late">深夜バス</span>` : "") +
       (dep.continuation && !posSaysPrevLoop ? `<span class="cont-badge">連続運行</span>` : "") +
@@ -5981,7 +6065,7 @@ if (typeof document !== "undefined") {
     const common = "まとめタブで、{DESTS}へ降車できる次のバスと到着時刻を表示（基本は到着予測順2便。発車予測5分以内は全便。表示中より早く着く便があれば最速便を追加する場合あり。位置不明も2便に数え、発車時刻後は表示しません。予測はその停留所自身のRT予測がある場合のみ）。";
     if (viewMode === "other") {
       feat.innerHTML = "<strong>その他の停留所：</strong>" +
-        escapeHtml("まとめは乗り場（ポール）ごとに分け、記号（A・B・C…。ポール2つの停留所で桜町バスターミナル・熊本駅前方面が判定できる場合は「上」「下」、ポールごとのタブでは「上り」「下り」。両方向とも中心経由で判定できない場合は桜町バスターミナルまでのバス停数が少ない方を上りとします。判定できない郊外同士・環状／循環などはA・Bのまま）と方向ラベル（その乗り場から出る当日便で最も多い経由地と最も多い行先。分岐が近く、その経由地を通らない路線もある場合は経由地2つ。分岐先の回廊が合流する主要バス停がある場合はその主要バス停で示します）で表示します。調べたバス停の乗り場から道のり500m以内にある他のバス停の乗り場のうち、調べたバス停を通らない路線がある乗り場を持つバス停も併せて表示し、そのバス停の乗り場は500mを超えるものも含めて全て出します。まとめではバス停名を見出しにして、その下に乗り場ごとの方面表示を並べます。すべてタブでは左端にバス停名（長い名前は略称）と乗り場（上り／下り／○のりば）を2段で出し、バス停ごとに色分けして、調べたバス停（中心）だけ塗りつぶしで示します（色とバス停名の対応は一覧の上に凡例を出します）。同一名称のバス停でも固定して統合はしません（駅前・駅北口などの駅周辺、括弧書きで区別される停留所も同じです）。表示範囲は調べたバス停が中心で、例えばAB間300m・BC間400m・AC間650mの時はBで調べるとAとCも出ますが、Aで調べるとBだけでCは出ません。候補同士で、調べたバス停を通らない系統が近い候補でカバーできる候補は出しませんが、近い候補を通らない系統も持つ候補は併せて出します（例: 子飼橋で調べると薬園町と浄行寺の両方が出ます）。空港リムジン・都市間バスは併記の判定から除きますが、停車系統がそれらのみのバス停は、調べたバス停を通らない場合に併せて出します（例: 南小学校前で調べると西合志が出ます）。併記するバス停の乗り場には、調べたバス停の乗り場ごとの道のりを表示します（中心側も上り・下りで乗り場位置が離れている場合があるため。例: 上459m・下419m）。近隣バス停のまとめでは、調べたバス停を通る便は既定で省略し、通らない便を優先表示します（省略中の注記は省略した便が時系列で入る位置に塊ごとに置き、注記をタップすると表示でき、再度タップで省略に戻ります。すべて／乗り場別タブでは全便表示します）。道のりはOpenStreetMapの道路網で計算しています（© OpenStreetMap contributors、ODbL 1.0）。自作停留所（益城・人吉IC・八代IC・新八代駅東口）は併記の対象外です。桜町バスターミナル・熊本駅前ののりば別タブと同じように、ひとつの乗場に対してタブが1つずつあります（乗場が1つの停留所でもその乗場のタブがあります）。表示便数は表示する乗り場数で変わり、発車予測5分以内の便は枠を超えて全部出します。GTFSで乗り場番号が設定されている乗り場（水道町・上熊本駅前・水前寺駅通り・阿蘇くまもと空港など）は「1のりば」のように番号で表示します。降車専用・終点到着便は既定では出さず、件数注記の切替で「着」バッジ付きで表示できます。当日便が全て降車専用・終点到着の乗り場は、切替OFFではまとめのセクションも乗り場タブも出さず、ONで両方出します（桜町バスターミナル・熊本駅前も同じ）。植木ＩＣ・山鹿バスセンター・本渡バスセンター・南熊本駅前・南熊本はGTFSのポール配置が実際の乗り場配置と合わないため、実態の乗り場へ自作で再構成して表示します（植木ＩＣは桜町方面・山鹿方面の一般路線バスと高速バスの3乗り場、山鹿バスセンターは1〜5のりばで1・5のりばは降車専用、本渡バスセンターは1〜4のりばで4のりばは到着・天草産交方面、南熊本駅前と南熊本は共通の乗り場番号で南熊本駅前が1〜4のりば、南熊本が5〜6のりば）。便の振り分けは事業者・系統・行先・乗降区分によるため、実際の乗り場と異なる場合があります。停留所ページのタブ列先頭の「← 検索」やヘッダーの「その他の停留所」を押すと、停留所検索（お気に入り・最近見た停留所を含む）へすぐ戻れます。都市バスの第一環状線・中央環状線（一周する便）・島崎保田窪線（荒尾橋を通る便）・八王寺環状線は、運行経路に合わせて乗車位置で変わる行先表示にしています（環状線は先にある近い2地点を組み合わせた方面表示で、熊本駅止め便は熊本駅が入ると「止め」表示）。停留所検索の「現在位置から探す」「地図で位置を指定」では、基準位置から直線距離で近い順にバス停の発車案内を直接表示し、「続きへ」で次のバス停を追加します（距離は直線距離で、実際の歩行距離とは異なります。乗り場ごとの「経路」で基準位置からその乗り場へのGoogleマップ徒歩経路案内を開けます。位置情報は端末内だけで処理し、経路案内を開いた時だけ基準位置と乗り場の座標がGoogleへ渡ります。地図はOpenStreetMapのタイルを使っています（© OpenStreetMap contributors）。");
+        escapeHtml("まとめは乗り場（ポール）ごとに分け、記号（A・B・C…。ポール2つの停留所で桜町バスターミナル・熊本駅前方面が判定できる場合は「上」「下」、ポールごとのタブでは「上り」「下り」。両方向とも中心経由で判定できない場合は桜町バスターミナルまでのバス停数が少ない方を上りとします。判定できない郊外同士・環状／循環などはA・Bのまま）と方向ラベル（その乗り場から出る当日便で最も多い経由地と最も多い行先。分岐が近く、その経由地を通らない路線もある場合は経由地2つ。分岐先の回廊が合流する主要バス停がある場合はその主要バス停で示します）で表示します。調べたバス停の乗り場から道のり500m以内にある他のバス停の乗り場のうち、調べたバス停を通らない路線がある乗り場を持つバス停も併せて表示し、そのバス停の乗り場は500mを超えるものも含めて全て出します。まとめではバス停名を見出しにして、その下に乗り場ごとの方面表示を並べます。すべてタブでは左端にバス停名（長い名前は略称）と乗り場（上り／下り／○のりば）を2段で出し、バス停ごとに色分けして、調べたバス停（中心）だけ塗りつぶしで示します。まとめタブの乗り場見出し（桜町バスターミナル・熊本駅前のレールと主な行先も含む）にも同じ2段表示を付けます。すべてタブで表示するバス停は一覧の上の凡例でオン／オフを切り替えられます（初期設定は中心バス停のみ表示、中心バス停はオフにできません）。表示オンのバス停を複数通る同じ便は1回だけ表示し、表示するバス停は原則中心バス停、中心を通らない便は表示オンの中で便の停車順で最初に通る方にします。同一名称のバス停でも固定して統合はしません（駅前・駅北口などの駅周辺、括弧書きで区別される停留所も同じです）。表示範囲は調べたバス停が中心で、例えばAB間300m・BC間400m・AC間650mの時はBで調べるとAとCも出ますが、Aで調べるとBだけでCは出ません。候補同士で、調べたバス停を通らない系統が近い候補でカバーできる候補は出しませんが、近い候補を通らない系統も持つ候補は併せて出します（例: 子飼橋で調べると薬園町と浄行寺の両方が出ます）。空港リムジン・都市間バスは併記の判定から除きますが、停車系統がそれらのみのバス停は、調べたバス停を通らない場合に併せて出します（例: 南小学校前で調べると西合志が出ます）。併記するバス停の乗り場には、調べたバス停の乗り場ごとの道のりを表示します（中心側も上り・下りで乗り場位置が離れている場合があるため。例: 上459m・下419m）。近隣バス停のまとめでは、調べたバス停を通る便は既定で省略し、通らない便を優先表示します（省略中の注記は省略した便が時系列で入る位置に塊ごとに置き、注記をタップすると表示でき、再度タップで省略に戻ります。乗り場別タブではその乗り場の全便を表示します）。道のりはOpenStreetMapの道路網で計算しています（© OpenStreetMap contributors、ODbL 1.0）。自作停留所（益城・人吉IC・八代IC・新八代駅東口）は併記の対象外です。桜町バスターミナル・熊本駅前ののりば別タブと同じように、ひとつの乗場に対してタブが1つずつあります（乗場が1つの停留所でもその乗場のタブがあります）。表示便数は表示する乗り場数で変わり、発車予測5分以内の便は枠を超えて全部出します。GTFSで乗り場番号が設定されている乗り場（水道町・上熊本駅前・水前寺駅通り・阿蘇くまもと空港など）は「1のりば」のように番号で表示します。降車専用・終点到着便は既定では出さず、件数注記の切替で「着」バッジ付きで表示できます。当日便が全て降車専用・終点到着の乗り場は、切替OFFではまとめのセクションも乗り場タブも出さず、ONで両方出します（桜町バスターミナル・熊本駅前も同じ）。植木ＩＣ・山鹿バスセンター・本渡バスセンター・南熊本駅前・南熊本はGTFSのポール配置が実際の乗り場配置と合わないため、実態の乗り場へ自作で再構成して表示します（植木ＩＣは桜町方面・山鹿方面の一般路線バスと高速バスの3乗り場、山鹿バスセンターは1〜5のりばで1・5のりばは降車専用、本渡バスセンターは1〜4のりばで4のりばは到着・天草産交方面、南熊本駅前と南熊本は共通の乗り場番号で南熊本駅前が1〜4のりば、南熊本が5〜6のりば）。便の振り分けは事業者・系統・行先・乗降区分によるため、実際の乗り場と異なる場合があります。停留所ページのタブ列先頭の「← 検索」やヘッダーの「その他の停留所」を押すと、停留所検索（お気に入り・最近見た停留所を含む）へすぐ戻れます。都市バスの第一環状線・中央環状線（一周する便）・島崎保田窪線（荒尾橋を通る便）・八王寺環状線は、運行経路に合わせて乗車位置で変わる行先表示にしています（環状線は先にある近い2地点を組み合わせた方面表示で、熊本駅止め便は熊本駅が入ると「止め」表示）。停留所検索の「現在位置から探す」「地図で位置を指定」では、基準位置から直線距離で近い順にバス停の発車案内を直接表示し、「続きへ」で次のバス停を追加します（距離は直線距離で、実際の歩行距離とは異なります。乗り場ごとの「経路」で基準位置からその乗り場へのGoogleマップ徒歩経路案内を開けます。位置情報は端末内だけで処理し、経路案内を開いた時だけ基準位置と乗り場の座標がGoogleへ渡ります。地図はOpenStreetMapのタイルを使っています（© OpenStreetMap contributors）。");
     } else if (currentStop === "100002") {
       feat.innerHTML = "<strong>主な行先への次のバス：</strong>" +
         escapeHtml(common.replace("{DESTS}", "熊本駅前・通町筋・熊本城・二の丸駐車場・阿蘇くまもと空港")) +
@@ -7930,15 +8014,22 @@ if (typeof document !== "undefined") {
     })).join("");
     return { html, anchorDep, rowCount: rows.length };
   }
-  // すべてタブの色とバス停名の対応凡例（2027-01-03 ユーザー
-  // 指示）。中心バス停は塗りつぶし、周辺は名前の色で示す。
-  function poleBadgeLegendHtml(poles, selectedBaseId, fallbackName) {
+  // すべてタブの色とバス停名の対応凡例＋表示オン／オフ切替
+  // （2027-01-03 ユーザー指示）。中心バス停は塗りつぶしで
+  // オフにできず、周辺バス停はタップで表示を切り替える
+  // （初期設定は中心バス停のみオン）。
+  function poleBadgeLegendHtml(poles, selectedBaseId, fallbackName,
+      enabledBases) {
     const entries = poleBadgeLegend(poles, selectedBaseId, fallbackName);
     if (!entries.length) return "";
-    return `<div class="pole-badge-legend">` +
-      entries.map((entry) =>
-        `<span class="pole-badge-legend-item${entry.center ? " is-center" : ` stop-c${entry.colorIndex}`}">${escapeHtml(entry.fullName)}${entry.center ? "（中心）" : ""}</span>`
-      ).join("") + `</div>`;
+    return `<div class="pole-badge-legend" role="group" aria-label="表示するバス停の切替">` +
+      entries.map((entry) => {
+        if (entry.center) {
+          return `<span class="pole-badge-legend-item is-center" title="中心バス停はオフにできません">${escapeHtml(entry.fullName)}（中心）</span>`;
+        }
+        const enabled = !enabledBases || enabledBases.has(entry.base);
+        return `<button class="pole-badge-legend-item pole-badge-toggle stop-c${entry.colorIndex}${enabled ? "" : " is-off"}" type="button" data-all-base-toggle="${escapeHtml(entry.base)}" aria-pressed="${enabled ? "true" : "false"}" title="${escapeHtml(entry.fullName)}の便を${enabled ? "非表示" : "表示"}にする">${enabled ? "●" : "○"}${escapeHtml(entry.fullName)}</button>`;
+      }).join("") + `</div>`;
   }
   // 04:00前は前運行日分（prev/）を表示するのが通常で、この注記は
   // prev/ が無く翌運行日分へフォールバックした場合だけ出す。
@@ -8084,6 +8175,8 @@ if (typeof document !== "undefined") {
           !upcomingArrivals.length) {
         body = `<div class="group-end">本日の運行は終了しました</div>`;
       } else {
+        const nearestBadges = poleBadgeInfoById(
+          visiblePoleList, near.id, near.name);
         const poleSections = visiblePoleList.map((pole) => {
           const arrivalOnly = isArrivalOnlyPole(pole, arrivalOnlyIds);
           const group = arrivalOnly && showArrivals
@@ -8106,9 +8199,7 @@ if (typeof document !== "undefined") {
             `<button class="pole-head-btn" type="button" ` +
             `data-nearest-pole="${escapeHtml(near.id)}|${escapeHtml(pole.id)}" ` +
             `aria-label="${escapeHtml(near.name)}のこの乗り場のタブを開く">` +
-            (ownPoles.length > 1 &&
-                !(platformLabel && pole.variant === undefined)
-              ? `<span class="pole-sym">${escapeHtml(poleSymbols[pole.id] || "")}</span>` : "") +
+            poleBadgeHtml(nearestBadges[pole.id], "pole-stop-summary") +
             (platformLabel
               ? `<span class="pole-platform">${escapeHtml(platformLabel)}</span>` : "") +
             (pole.dir && !platformLabel
@@ -8362,6 +8453,8 @@ if (typeof document !== "undefined") {
           (q) => q && q.base === selectedBaseId);
         const centerName = centerPole
           ? memberDisplayName(centerPole) || stopName : stopName;
+        const summaryBadges = poleBadgeInfoById(
+          visiblePoleList, selectedBaseId, stopName);
         const poleSectionHtml = (pole) => {
           const arrivalOnly = isArrivalOnlyPole(pole, arrivalOnlyIds);
           // 降車専用の乗り場は着便ONの時だけセクションを出し、
@@ -8421,9 +8514,10 @@ if (typeof document !== "undefined") {
           }
           return `<div class="pf-section pole-section"><div class="pf-rows">` +
             `<div class="pole-head">` +
-            (poles.length > 1 &&
-                !(platformLabel && pole.variant === undefined)
-              ? `<span class="pole-sym">${escapeHtml(poleSymbols[pole.id] || "")}</span>` : "") +
+            // まとめ見出しにもすべてタブと同じ2段のりば表示を
+            // 付ける（見出しの高さに収まる小さい版。中心だけ
+            // 塗りつぶし、周辺は色分け。2027-01-03 ユーザー指示）
+            poleBadgeHtml(summaryBadges[pole.id], "pole-stop-summary") +
             (platformLabel
               ? `<span class="pole-platform">${escapeHtml(platformLabel)}</span>` : "") +
             (pole.dir && !platformLabel
@@ -8523,19 +8617,47 @@ if (typeof document !== "undefined") {
         }
       }
     } else {
-      const { html, anchorDep } = allRowsHtml(deps, arrivals, nowUnix, dayStart, {
+      // 表示するバス停のオン／オフ（初期設定は中心バス停のみ
+      // オン、中心バス停はオフにできない）と、同じ便の重複排除
+      // （原則中心バス停、中心を通らない便は表示オンの中で便の
+      // 停車順で最初に通る方。2027-01-03 ユーザー指示）
+      const baseOrder = allTabBaseOrder(visiblePoleList, selectedBaseId);
+      const centerBase = selectedBaseId &&
+          baseOrder.includes(selectedBaseId)
+        ? selectedBaseId : baseOrder[0];
+      let enabledBases = otherAllEnabledBases.get(otherStopId);
+      if (!enabledBases) {
+        enabledBases = new Set(centerBase ? [centerBase] : []);
+        otherAllEnabledBases.set(otherStopId, enabledBases);
+      }
+      if (centerBase) enabledBases.add(centerBase);
+      const baseByPoleId = {};
+      for (const pole of poles) {
+        baseByPoleId[pole.id] = pole.base || parentOf(pole.id);
+      }
+      const enabledDeps = deps.filter(
+        (d) => enabledBases.has(baseByPoleId[d.stopId] ||
+          parentOf(d.stopId)));
+      const enabledArrivals = arrivals.filter(
+        (d) => enabledBases.has(baseByPoleId[d.stopId] ||
+          parentOf(d.stopId)));
+      const deduped = dedupeAllTabEntries(
+        enabledDeps, enabledArrivals, baseByPoleId, centerBase, baseOrder);
+      const { html, anchorDep } = allRowsHtml(
+        deduped.deps, deduped.arrivals, nowUnix, dayStart, {
         poleSymbols, poleCount: poles.length,
         poleBadges: poles.length > 1
           ? poleBadgeInfoById(visiblePoleList, selectedBaseId, stopName)
           : null,
       });
-      const allDone = deps.length > 0 &&
-        deps.every((d) => d.departed || d.cancelled || d.skipped) &&
-        deps.some((d) => d.departed && !d.cancelled && !d.skipped);
+      const allDone = deduped.deps.length > 0 &&
+        deduped.deps.every((d) => d.departed || d.cancelled || d.skipped) &&
+        deduped.deps.some((d) => d.departed && !d.cancelled && !d.skipped);
       bodyHtml = noteHtml +
-        poleBadgeLegendHtml(visiblePoleList, selectedBaseId, stopName) +
+        poleBadgeLegendHtml(
+          visiblePoleList, selectedBaseId, stopName, enabledBases) +
         (html ||
-        `<div class="empty">${deps.length ? "現在、表示できる発車情報はありません。" : "本日の発車はありません。"}</div>`);
+        `<div class="empty">${deduped.deps.length ? "現在、表示できる発車情報はありません。" : "本日の発車はありません。"}</div>`);
       if (allDone) {
         bodyHtml += `<div class="final-notice"${anchorDep ? "" : ' data-anchor="1"'}>` +
           `<div class="final-msg">${escapeHtml(stopName)}の本日の最終便は発車しました</div>` +
@@ -8807,10 +8929,17 @@ if (typeof document !== "undefined") {
         ? picked.map((d) => compactRowHtml(d, nowUnix, dayStart)).join("")
         : `<div class="group-end">本日分は終了しました</div>`;
       const mapUrl = terminalMapUrl(p);
-      // レールは数字＋「のりば」だけ（「地図」「残り1本」の表記は
-      // 2027-01-01 ユーザー指示で削除。タップで地図を開くリンクと
-      // 降車専用の明示は残す）
-      const railInner = `<div class="num tnum">${escapeHtml(p)}</div><div class="cap">のりば</div>` +
+      // レールはすべてタブと同じ2段のりば表示（上段ターミナル名・
+      // 下段○のりば、中心＝そのターミナル自身のため塗りつぶし。
+      // 2027-01-03 ユーザー指示）。「地図」「残り1本」の表記は
+      // 無く、タップで地図を開くリンクと降車専用の明示は残す
+      const terminalName = (DATA.stops[currentStop] || {}).name || "";
+      const railInner = poleBadgeHtml({
+        name: shortStopBadgeName(terminalName),
+        fullName: terminalName,
+        poleLabel: `${p}のりば`,
+        colorIndex: null, center: true,
+      }, "pole-stop-rail") +
         (arrivalOnly ? `<div class="rest1">降車専用</div>` : "");
       const rail = mapUrl
         ? `<a class="pf-rail rail-link" href="${escapeHtml(mapUrl)}" target="_blank" rel="noopener" aria-label="${escapeHtml(p)}のりばの位置をGoogleマップで開く">${railInner}</a>`
@@ -9198,6 +9327,19 @@ if (typeof document !== "undefined") {
       const nearestStopBtn = ev.target.closest("[data-nearest-stop]");
       if (nearestStopBtn) {
         selectOtherStop(nearestStopBtn.getAttribute("data-nearest-stop"));
+        return;
+      }
+      const allBaseBtn = ev.target.closest("[data-all-base-toggle]");
+      if (allBaseBtn) {
+        const base = allBaseBtn.getAttribute("data-all-base-toggle");
+        let enabled = otherAllEnabledBases.get(otherStopId);
+        if (!enabled) {
+          enabled = new Set();
+          otherAllEnabledBases.set(otherStopId, enabled);
+        }
+        if (enabled.has(base)) enabled.delete(base);
+        else enabled.add(base);
+        render();
         return;
       }
       const omitBtn = ev.target.closest("[data-omit-toggle]");

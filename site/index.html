@@ -181,8 +181,11 @@
 
   /* ===== まとめ行 ===== */
   .pf-section { border-bottom: 3px solid var(--separator); display: flex; min-width: 0; }
-  .pf-rail { flex: 0 0 auto; width: 2.25rem; padding: 0.375rem 0.25rem; text-align: center; }
+  .pf-rail { flex: 0 0 auto; width: 2.5rem; padding: 0.375rem 0; text-align: center; }
   @media (min-width: 420px) { .pf-rail { width: 2.75rem; } }
+  /* まとめレールの2段のりば表示はレール幅いっぱいに広げる */
+  .pf-rail .pole-badge.pole-stop-rail { width: 100%; height: 2.5rem; }
+  @media (min-width: 420px) { .pf-rail .pole-badge.pole-stop-rail { height: 2.75rem; } }
   .pf-rail .num { font-size: 1.125rem; font-weight: 900; color: var(--accent); line-height: 1; }
   @media (min-width: 420px) { .pf-rail .num { font-size: 1.25rem; } }
   .pf-rail .cap { font-size: 0.5rem; font-weight: 700; color: var(--dim); }
@@ -590,6 +593,26 @@
   .pole-badge-legend { display: flex; flex-wrap: wrap; gap: 0.25rem 0.625rem; padding: 0.375rem 0.375rem 0.125rem; font-size: 0.75rem; font-weight: 700; }
   .pole-badge-legend-item { color: var(--stop-color, var(--dim)); white-space: nowrap; }
   .pole-badge-legend-item.is-center { background: #f5b921; color: #1a1405; padding: 0 0.375rem; border-radius: 0.25rem; }
+  /* まとめ見出しの2段のりば表示は見出しの高さ（記号1.75rem）に
+     収まる小さい版にし、行高を増やさない */
+  .pole-badge.pole-stop-summary { width: 2.5rem; height: 1.75rem; }
+  .pole-badge.pole-stop-summary .stop-name.n1,
+  .pole-badge.pole-stop-summary .stop-name.n2,
+  .pole-badge.pole-stop-summary .stop-name.n3 { font-size: 0.625rem; }
+  .pole-badge.pole-stop-summary .stop-name.n4 { font-size: 0.53125rem; }
+  .pole-badge.pole-stop-summary .stop-name.n5 { font-size: 0.4375rem; }
+  .pole-badge.pole-stop-summary .stop-name.n6 { font-size: 0.375rem; }
+  .pole-badge.pole-stop-summary .stop-pole.n1,
+  .pole-badge.pole-stop-summary .stop-pole.n2,
+  .pole-badge.pole-stop-summary .stop-pole.n3 { font-size: 0.5rem; }
+  .pole-badge.pole-stop-summary .stop-pole.n4 { font-size: 0.46875rem; }
+  .pole-badge.pole-stop-summary .stop-pole.n5 { font-size: 0.40625rem; }
+  .pole-badge.pole-stop-summary .stop-pole.n6 { font-size: 0.375rem; }
+  /* 主な行先チャンクの2段のりば表示はチャンク行の高さに収める */
+  .pole-badge.chunk-pf-badge { width: 2.5rem; height: 2.5rem; }
+  /* すべてタブの表示オン／オフ切替（凡例をボタンにする） */
+  button.pole-badge-toggle { background: none; border: 1px solid currentColor; border-radius: 0.25rem; padding: 0 0.375rem; font-family: inherit; font-size: inherit; font-weight: inherit; cursor: pointer; }
+  button.pole-badge-toggle.is-off { opacity: 0.45; }
   .rail-link { text-decoration: none; display: block; }
   /* 降車専用・終点到着（着便）: 既定非表示、切替ONで薄い行＋着バッジ */
   .arrival-note { display: flex; align-items: center; gap: 0.625rem; flex-wrap: wrap; color: var(--dim); font-size: 0.75rem; padding: 0.375rem 0.25rem; }
