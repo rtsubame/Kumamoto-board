@@ -4158,7 +4158,7 @@ def main():
 
     for center in sorted(in_pref_bases, key=base_sort_key):
         display = display_poles_for(center)
-        display_pole_ids = {pole for pole, _d in display}
+        display_pole_ids = {pole for pole, _d, _w in display}
         display_bases = []
         for pole, _d, _w in display:
             base = parent_of(pole)
