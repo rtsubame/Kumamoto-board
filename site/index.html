@@ -632,7 +632,7 @@
      --header-h に実測値を入れる。ぼかしはスクロール描画コスト
      回避のため入れず、ヘッダーと同じ不透明の淡い色味＋影で
      便一覧と分離する */
-  .all-tab-sticky { position: sticky; top: var(--header-h, 8.75rem); z-index: 15; background: color-mix(in srgb, var(--bg) 94%, var(--accent)); border-bottom: 1px solid color-mix(in srgb, var(--accent) 26%, var(--border)); box-shadow: 0 6px 20px rgba(0,0,0,.22); margin: -0.5rem -0.75rem 0; padding: 0.5rem 0.75rem 0.25rem; }
+  .all-tab-sticky { position: -webkit-sticky; position: sticky; top: var(--header-h, 8.75rem); z-index: 15; background: color-mix(in srgb, var(--bg) 94%, var(--accent)); border-bottom: 1px solid color-mix(in srgb, var(--accent) 26%, var(--border)); box-shadow: 0 6px 20px rgba(0,0,0,.22); margin: -0.5rem -0.75rem 0; padding: 0.5rem 0.75rem 0.25rem; }
   /* 固定表示が画面を圧迫しすぎないよう、内側の余白は詰める */
   .all-tab-sticky .stop-page-head { padding-top: 0; padding-bottom: 0.25rem; }
   .all-tab-sticky .arrival-note { padding-top: 0.25rem; padding-bottom: 0.25rem; }

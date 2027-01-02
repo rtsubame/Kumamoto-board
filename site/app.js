@@ -8267,8 +8267,11 @@ if (typeof document !== "undefined") {
   function syncHeaderHeight() {
     const header = document.querySelector("header");
     if (header) {
-      document.documentElement.style.setProperty(
-        "--header-h", `${header.offsetHeight}px`);
+      const value = `${header.offsetHeight}px`;
+      if (document.documentElement.style.getPropertyValue("--header-h") !==
+          value) {
+        document.documentElement.style.setProperty("--header-h", value);
+      }
     }
   }
   function renderOther(nowUnix) {
@@ -9247,6 +9250,10 @@ if (typeof document !== "undefined") {
         text.textContent = "デバッグモード：12時間前の記録を読み込み中…";
       }
     }
+    // デバッグバナーの表示・文言の折り返しでヘッダー高さが
+    // 変わるため、すべてタブ固定表示の貼り付き位置を即座に
+    // 追随させる（再描画を伴わない文言更新でもずらさない）
+    syncHeaderHeight();
   }
   function setDebugMode(on) {
     if (on === debugMode) return;
@@ -9755,6 +9762,15 @@ if (typeof document !== "undefined") {
           $("detail-overlay").classList.contains("open")) closeDetail();
     });
     setupTabBar();
+    // ヘッダー高さが変わるたびに（デバッグバナー表示・文言の
+    // 折り返し・タブ列の増減・フォント読み込み等）すべてタブ
+    // 固定表示の貼り付き位置を追随させる。描画経路に依らず
+    // --header-h を実測値に保つための保険
+    syncHeaderHeight();
+    if (typeof ResizeObserver !== "undefined") {
+      const headerEl = document.querySelector("header");
+      if (headerEl) new ResizeObserver(syncHeaderHeight).observe(headerEl);
+    }
     window.addEventListener("resize", () => {
       syncHeaderHeight();
       if (((DATA && viewMode === "stop" && currentTab === "summary") ||
