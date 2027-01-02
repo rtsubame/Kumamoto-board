@@ -54,15 +54,18 @@
 //   取得できるまでは seq と遅れ（秒）・時刻だけを最新値で記録し、
 //   取得後に表示用フィールドを補完する。遅れ（分）は表示時刻同士の差
 //   floor((定刻+遅れ秒)/60)-floor(定刻/60)。
-//   実績はスペース版と同方式で、毎回の観測でフィード内の過去実績を
+//   実績はスペース版と同方式で、毎回の観測でフィード内の過去候補を
 //   再評価して最大遅れ・最大増加だけを単調更新する（フィードの上方
-//   修正に追随する）。ただし予測時刻が過ぎて「実績」化した後に
-//   フィードが時刻を未来へ修正した場合は、その実績を撤回して
-//   最大値・最大増加を作り直す（2026-12-14、終点到着が手前停留所
-//   より早い「巻き戻り」対策。detectRollbackSeqs 参照）。通過時刻が
-//   巻き戻った停留所の実績は最大遅れ・最大増加の計算から除外し、
-//   終点が巻き戻った便はみなし終点到着の対象に戻す（最後に観測した
-//   時刻が手前実績より早い場合はみなさない）。系統表示名は愛称
+//   修正に追随する）。ただし TripUpdate の時刻は予測であり、時刻が
+//   過ぎただけでは実績にしない（2027-01-02 ユーザー指示。遅延
+//   ランキングは実績値のみ）。車両が停留所を通過したこと
+//   （current_stop_sequence がその停留所より先、車両座標が停留所より
+//   先／終点近く、または便の終了確認）で裏取りでき、かつ前後の
+//   確定実績と時刻順が矛盾しない候補だけを実績化する。裏取り
+//   できない候補は保留し、詳細では未観測として扱う。予測が未来へ
+//   修正された場合や、確定後に矛盾が判明した場合は実績を撤回して
+//   最大値・最大増加を作り直す。巻き戻り検出は旧蓄積分・確定済み
+//   過去日への保険として残す。系統表示名は愛称
 //   変換済み（r）、系統別集計用の
 //   生コードは rr に分けて保持する。
 //   保存キー: "ranking"（当日分の作業コピー）、
@@ -218,7 +221,7 @@ function emptyBlob(serviceDate) {
 // 注意: activeTrips は対象停留所（桜町BT・熊本駅前）を通る便だけでなく
 // 4事業者フィードの全便を数える。運行終了判定は全便対象であり、
 // 遅延ランキング（全便対象）もこの観測停止条件で漏れない。
-function accumulate(blob, feeds, nowUnix) {
+function accumulate(blob, feeds, nowUnix, meta = null) {
   const sd = blob.serviceDate;
   const dayStart = dayStartUnix(sd);
   const windowLo = dayStart - 3600; // 妥当性ウィンドウ（別運行日の混入防止）
@@ -227,6 +230,11 @@ function accumulate(blob, feeds, nowUnix) {
   let activeTrips = 0;
   let lastEta = null;
   const seenNow = new Set();
+  // 旧方式で予測時刻が実績として蓄積された当日分を、観測のたびに
+  // 裏取り済み実績と保留候補へ分け直す（2027-01-02 修正）。
+  for (const bt of Object.values(blob.trips || {})) {
+    gateBlobTripActuals(bt);
+  }
 
   for (const op of OPERATORS) {
     const feed = feeds[op];
@@ -255,6 +263,12 @@ function accumulate(blob, feeds, nowUnix) {
       }
       let tripActive = false;
       let tripEta = null;
+      const veh = feed.vpStale ? null : feed.vehicles.get(rawId);
+      const vehSeq = veh && veh.currentStopSequence !== null &&
+        veh.currentStopSequence !== undefined
+        ? veh.currentStopSequence : null;
+      const candidateEvents = [];
+      const futureKeys = new Set();
       for (const [seq, u] of tu.updates) {
         const dep = u.departure ? u.departure.time : null;
         const arr = u.arrival ? u.arrival.time : null;
@@ -263,28 +277,61 @@ function accumulate(blob, feeds, nowUnix) {
         }
         if (plausible(arr) && (tripEta === null || arr > tripEta)) tripEta = arr;
         if (tu.canceled || u.scheduleRelationship === 1) continue; // 運休・通過は実績にしない
-        // 実績は毎回最新の観測値で上書きする（フィードの後修正に追随し、
-        // 古い応答に固定されていた間の誤記録も新鮮な観測で直る）。
-        // 逆に、一度「実績」として記録した時刻が後の観測で未来へ
-        // 修正された場合は、それは実績ではなく予測が時刻を過ぎて
-        // 固定されたものなので記録を撤回する（2026-12-14、終点到着
-        // 予測18:09が過ぎて実績化した後に到着予測が18:28へ修正され、
-        // 手前停留所の実績18:16より終点到着が早い「巻き戻り」が
-        // 残った事例への対策。撤回しないと修正後の時刻が過ぎる前に
-        // 便がフィードから消えた場合に古い予測が実績として残る）。
-        if (plausible(dep) && dep <= nowUnix) {
-          ensureTrip(blob, id).actuals[String(seq)] = dep;
-        } else if (plausible(dep) && dep > nowUnix && blob.trips[id]) {
-          delete blob.trips[id].actuals[String(seq)];
-        }
-        if (plausible(arr) && arr <= nowUnix) {
-          ensureTrip(blob, id).arrivals[String(seq)] = arr;
-        } else if (plausible(arr) && arr > nowUnix && blob.trips[id]) {
-          delete blob.trips[id].arrivals[String(seq)];
+        // TripUpdate の時刻は予測であり、現在時刻を過ぎただけでは
+        // 実績にしない。過去候補として集め、車両通過・座標・便終了の
+        // 裏取りと時刻順の整合が取れたものだけを実績へ昇格させる。
+        // 未来へ修正された候補は実績・保留とも撤回する。
+        for (const [kind, t] of [["dep", dep], ["arr", arr]]) {
+          if (plausible(t) && t <= nowUnix) {
+            candidateEvents.push({ seq, kind, time: t });
+          } else if (plausible(t) && t > nowUnix) {
+            futureKeys.add(actualEventKey(seq, kind));
+          }
         }
       }
+      if (candidateEvents.length || futureKeys.size) {
+        const bt = ensureTrip(blob, id);
+        normalizeBlobTripActuals(bt);
+        const mt = meta && meta.serviceDate === sd && meta.trips
+          ? meta.trips[id] : null;
+        const terminusSeq = mt && mt.s && mt.s.length
+          ? mt.s[mt.s.length - 1][0] : maxSeq;
+        const positionKeys = mt
+          ? positionConfirmedActualKeys(candidateEvents, meta, mt, veh,
+              vehSeq, terminusSeq)
+          : new Set();
+        const gated = filterConfirmedActualEvents(candidateEvents, vehSeq, {
+          originSeq: mt && mt.s && mt.s.length ? mt.s[0][0] : null,
+          vehStopped: !!veh && veh.currentStatus === 1,
+          positionConfirmedKeys: positionKeys,
+        });
+        for (const ev of gated.events) {
+          const src = ev.kind === "arr" ? bt.arrivals : bt.actuals;
+          const pend = ev.kind === "arr" ? bt.pendArrivals : bt.pendActuals;
+          src[String(ev.seq)] = ev.time;
+          delete pend[String(ev.seq)];
+        }
+        for (const key of gated.withdrawnKeys) {
+          const [seqStr, kind] = key.split(":");
+          const src = kind === "arr" ? bt.arrivals : bt.actuals;
+          const pend = kind === "arr" ? bt.pendArrivals : bt.pendActuals;
+          const ev = candidateEvents.find((x) =>
+            actualEventKey(x.seq, x.kind) === key);
+          delete src[seqStr];
+          if (ev) pend[seqStr] = ev.time;
+        }
+        for (const key of futureKeys) {
+          const [seqStr, kind] = key.split(":");
+          delete (kind === "arr" ? bt.arrivals : bt.actuals)[seqStr];
+          delete (kind === "arr" ? bt.pendArrivals : bt.pendActuals)[seqStr];
+        }
+        // フィードから落ちた保留候補も、車両が先へ進んでいれば昇格する
+        gateBlobTripActuals(bt, {
+          originSeq: mt && mt.s && mt.s.length ? mt.s[0][0] : null,
+          vehSeq,
+        });
+      }
       if (tripEta !== null && (lastEta === null || tripEta > lastEta)) lastEta = tripEta;
-      const veh = feed.vpStale ? null : feed.vehicles.get(rawId);
       if (veh) tripActive = true;
       if (tripActive) activeTrips++;
       if (maxSeq !== null || veh) {
@@ -307,16 +354,20 @@ function accumulate(blob, feeds, nowUnix) {
         const lastArrFuture = lastUpdate && lastUpdate.arrival &&
           plausible(lastUpdate.arrival.time) &&
           lastUpdate.arrival.time > nowUnix;
+        // 終点到着候補の時刻が過ぎただけでは到着実績にしない。
+        // 座標で終点近くにいることが裏取りできて実績へ昇格した
+        // 場合、または終点で停車中と分かる場合だけ直接観測とする。
+        // それ以外は便の消失＋終点到着予測経過で終了確認し、その
+        // 時点で保留候補を時刻順が矛盾しない範囲で昇格させる。
         if ((lastArr !== undefined && lastArr <= nowUnix) ||
             (veh && veh.currentStopSequence >= maxSeq && veh.currentStatus === 1)) {
           e.terminus = true;
           e.terminusInferred = false;
-        } else if (lastArrFuture) {
+          gateBlobTripActuals(e, { finished: true });
+        } else if (lastArrFuture || tripActive || veh) {
           e.terminus = false;
           e.terminusInferred = false;
-        } else if (e.terminusInferred && (tripActive || veh)) {
-          e.terminus = false; // 推定後に再出現したら撤回
-          e.terminusInferred = false;
+          gateBlobTripActuals(e, { vehSeq });
         }
       }
     }
@@ -339,6 +390,10 @@ function accumulate(blob, feeds, nowUnix) {
       if (e.terminusEta !== null && e.terminusEta !== undefined && e.terminusEta <= nowUnix) {
         e.terminus = true;
         e.terminusInferred = true;
+        // 便終了で裏取りできた保留候補を昇格させる。時刻順が
+        // 矛盾する候補（定刻のまま残った予測等）は保留のまま残し、
+        // 詳細・ランキングでは未観測として扱う。
+        gateBlobTripActuals(e, { finished: true });
       }
     }
   }
@@ -351,7 +406,8 @@ function accumulate(blob, feeds, nowUnix) {
 function ensureTrip(blob, id) {
   let e = blob.trips[id];
   if (!e) {
-    e = { actuals: {}, arrivals: {}, terminus: false, terminusInferred: false,
+    e = { actuals: {}, arrivals: {}, pendActuals: {}, pendArrivals: {},
+      terminus: false, terminusInferred: false,
       terminusEta: null, vehSeq: null, vehStatus: null, maxSeq: null,
       vehLabel: null, pos: null, pl: null };
     blob.trips[id] = e;
@@ -641,7 +697,7 @@ function emptyRankingEntry(op) {
     lp: null, fs: null,
     run: false, p: null, vs: null, ans: [], tb: false, tbHow: null,
     rb: [],
-    av: 12, mv: 2 };
+    av: 14, mv: 2 };
 }
 
 // ---------- 最大増加区間（同点区間を全て保持） ----------
@@ -1135,9 +1191,21 @@ function buildSegmentTravelMin(meta, blob, entries, dayStart) {
   if (!meta || !Array.isArray(meta.names) || !meta.trips ||
       !blob || !blob.trips || !Number.isFinite(dayStart)) return map;
   for (const [id, mt] of Object.entries(meta.trips)) {
-    const bt = blob.trips[id];
+    let bt = blob.trips[id];
     if (!bt || !mt || !Array.isArray(mt.s) || mt.s.length < 2) continue;
     const entry = entries ? entries[id] : null;
+    // 予測時刻が実績として残った旧蓄積分は下限集計へ入れない
+    if (!rankingIncidentFor(meta.serviceDate)) {
+      bt = { ...bt,
+        actuals: { ...(bt.actuals || {}) },
+        arrivals: { ...(bt.arrivals || {}) },
+        pendActuals: { ...(bt.pendActuals || {}) },
+        pendArrivals: { ...(bt.pendArrivals || {}) } };
+      gateBlobTripActuals(bt, {
+        originSeq: mt.s[0][0],
+        finished: !!((entry && entry.fin) || bt.terminus),
+      });
+    }
     const ansRanges = entry && Array.isArray(entry.ans) ? entry.ans : [];
     const rollbackSeqs = new Set(
       entry && Array.isArray(entry.rb) ? entry.rb : []);
@@ -2365,6 +2433,171 @@ function detectRollbackSeqs(reps, originSeq) {
   return excluded;
 }
 
+// ---------- 予測時刻を実績にしないための裏取り（2027-01-02） ----------
+// TripUpdate の stop_time_update は予測であり、予測時刻を過ぎた
+// だけでは通過実績にならない。一部停留所の予測が定刻のまま更新
+// されないと、手前停留所より早い「巻き戻り」や、定刻ちょうどの
+// まま残る予測固定が実績として残る（事例: 2027-01-02 ひのくに号
+// 熊本駅前07:19発、自衛隊前08:03実績に対し益城インター口が
+// 定刻08:00、武蔵ヶ丘08:18実績に対し西合志が定刻08:12）。
+// 一般ルールとして、過去候補は次の裏取りがある場合だけ実績化する:
+// - 車両の current_stop_sequence がその停留所より先にある
+//   （後続停留所へ進んだ＝通過した）
+// - 車両座標が停留所より先（発車）／停留所近く（到着）にある
+// - 便の終了確認（両フィードから消え終点到着予測を過ぎた等）
+// 加えて、確定実績同士の時刻順が矛盾する候補は実績化しない
+// （始発だけは次の実績より遅い候補を外す。detectRollbackSeqs と
+// 同じ向き）。裏取りできない候補は保留し、詳細では未観測として
+// 扱う。巻き戻り検出自体は、旧蓄積分と確定済み過去日への保険
+// として残す。
+function actualEventKey(seq, kind) {
+  return `${seq}:${kind}`;
+}
+function filterConfirmedActualEvents(events, vehSeq, opts = {}) {
+  const sorted = [...(events || [])]
+    .filter((ev) => ev && Number.isFinite(ev.seq) &&
+      Number.isFinite(ev.time) && (ev.kind === "arr" || ev.kind === "dep"))
+    .sort((a, b) => a.seq - b.seq ||
+      (a.kind === "arr" ? 0 : 1) - (b.kind === "arr" ? 0 : 1));
+  const positionKeys = opts.positionConfirmedKeys || new Set();
+  const kept = [];
+  const withdrawnKeys = new Set();
+  for (const ev of sorted) {
+    const confirmed = !!opts.finished ||
+      (Number.isFinite(vehSeq) && ev.seq < vehSeq) ||
+      positionKeys.has(actualEventKey(ev.seq, ev.kind)) ||
+      (ev.kind === "arr" && Number.isFinite(vehSeq) &&
+        ev.seq === vehSeq && opts.vehStopped);
+    if (confirmed) kept.push(ev);
+    else withdrawnKeys.add(actualEventKey(ev.seq, ev.kind));
+  }
+  // 時刻順の整合。始発発車候補が次の確定実績より遅い場合は始発側を
+  // 外し、それ以外は手前より早い候補を外す。外した候補は保留へ戻し、
+  // フィードが実際の通過時刻へ修正すれば改めて実績化できる。
+  const result = [];
+  let start = 0;
+  // 始発 seq が分からない場合は先頭候補を始発扱いしない
+  // （途中停留所の実績を始発の巻き戻りとして外してしまうため）
+  const originSeq = Number.isFinite(opts.originSeq) ? opts.originSeq : null;
+  if (kept.length >= 2 && kept[0].seq === originSeq &&
+      kept[0].kind === "dep" && kept[1].seq > originSeq &&
+      kept[1].time < kept[0].time) {
+    withdrawnKeys.add(actualEventKey(kept[0].seq, kept[0].kind));
+    start = 1;
+  }
+  let maxTime = -Infinity;
+  for (let i = start; i < kept.length; i++) {
+    const ev = kept[i];
+    if (ev.time < maxTime) {
+      withdrawnKeys.add(actualEventKey(ev.seq, ev.kind));
+    } else {
+      result.push(ev);
+      maxTime = ev.time;
+    }
+  }
+  return { events: result, withdrawnKeys };
+}
+// 車両座標による通過裏取り。候補時刻の前後で、発車は停留所より
+// 先、到着は停留所近くに車両があった場合だけ確定する。位置時刻が
+// 候補から大きく離れている場合は使わない（古い座標で予測を
+// 実績化しない）。
+function positionConfirmedActualKeys(events, meta, mt, veh, vehSeq,
+    terminusSeq) {
+  const keys = new Set();
+  if (!veh || !Number.isFinite(veh.latitude) ||
+      !Number.isFinite(veh.longitude) ||
+      !Number.isFinite(veh.positionTimestamp) ||
+      !meta || !Array.isArray(meta.pts) || !mt) return keys;
+  const point = [Math.round(veh.latitude * 100000),
+    Math.round(veh.longitude * 100000)];
+  const stopPtOf = (seq) => {
+    const st = metaStopOf(mt, seq);
+    return st && Number.isInteger(st[4]) && st[4] >= 0
+      ? meta.pts[st[4]] : null;
+  };
+  const terminusPt = Number.isFinite(terminusSeq)
+    ? stopPtOf(terminusSeq) : null;
+  for (const ev of events || []) {
+    if (Number.isFinite(vehSeq) && ev.seq < vehSeq) continue;
+    const posTs = veh.positionTimestamp;
+    if (posTs < ev.time - 120 || posTs > ev.time + 900) continue;
+    const stopPt = stopPtOf(ev.seq);
+    const nextPt = stopPtOf(ev.seq + 1);
+    let confirmed = false;
+    if (stopPt && nextPt &&
+        earlyPseudoBeyond(point, stopPt, nextPt)) {
+      confirmed = true; // 停留所より先へ進んでいる
+    } else if (ev.kind === "arr" && stopPt &&
+        haversineM(point[0], point[1], stopPt[0], stopPt[1]) <= 500) {
+      confirmed = true; // 到着停留所の近くにいる
+    } else if (terminusPt &&
+        (ev.seq === terminusSeq || ev.seq === terminusSeq - 1) &&
+        haversineM(point[0], point[1],
+          terminusPt[0], terminusPt[1]) <= 500) {
+      confirmed = true; // 終点近く＝ひとつ前を通過し終点へ着いた
+    }
+    if (confirmed) keys.add(actualEventKey(ev.seq, ev.kind));
+  }
+  return keys;
+}
+function normalizeBlobTripActuals(bt) {
+  if (!bt.actuals || typeof bt.actuals !== "object") bt.actuals = {};
+  if (!bt.arrivals || typeof bt.arrivals !== "object") bt.arrivals = {};
+  if (!bt.pendActuals || typeof bt.pendActuals !== "object") {
+    bt.pendActuals = {};
+  }
+  if (!bt.pendArrivals || typeof bt.pendArrivals !== "object") {
+    bt.pendArrivals = {};
+  }
+  return bt;
+}
+// ブロブの実績・保留候補を裏取り済み実績と保留へ分け直す。
+// 旧方式で予測が実績として入った当日分の修復と、便終了時の
+// 保留昇格の両方に使う。追加の行読みは無く、メモリ内処理のみ。
+function gateBlobTripActuals(bt, opts = {}) {
+  if (!bt) return bt;
+  normalizeBlobTripActuals(bt);
+  const byKey = new Map();
+  const collect = (src, kind, pending) => {
+    for (const [seqStr, t] of Object.entries(src)) {
+      const seq = Number(seqStr);
+      if (!Number.isFinite(seq) || !Number.isFinite(t)) continue;
+      const key = actualEventKey(seq, kind);
+      // 保留側が最新候補。実績側に古い値が残っていても保留を優先し、
+      // 裏取りできればその値で実績化、できなければ実績から外す。
+      if (pending || !byKey.has(key)) {
+        byKey.set(key, { seq, kind, time: t });
+      }
+    }
+  };
+  collect(bt.actuals, "dep", false);
+  collect(bt.arrivals, "arr", false);
+  collect(bt.pendActuals, "dep", true);
+  collect(bt.pendArrivals, "arr", true);
+  const vehSeq = Number.isFinite(opts.vehSeq) ? opts.vehSeq : bt.vehSeq;
+  const gated = filterConfirmedActualEvents([...byKey.values()], vehSeq, {
+    originSeq: opts.originSeq ?? null,
+    finished: opts.finished ?? !!bt.terminus,
+    vehStopped: bt.vehStatus === "STOPPED_AT",
+    positionConfirmedKeys: opts.positionConfirmedKeys || new Set(),
+  });
+  bt.actuals = {};
+  bt.arrivals = {};
+  bt.pendActuals = {};
+  bt.pendArrivals = {};
+  for (const ev of gated.events) {
+    (ev.kind === "arr" ? bt.arrivals : bt.actuals)[String(ev.seq)] =
+      ev.time;
+  }
+  for (const key of gated.withdrawnKeys) {
+    const ev = byKey.get(key);
+    if (!ev) continue;
+    (ev.kind === "arr" ? bt.pendArrivals : bt.pendActuals)[String(ev.seq)] =
+      ev.time;
+  }
+  return bt;
+}
+
 // ---------- みなし早着（2026-12-19 ユーザー指示） ----------
 // 公式フィードの実績・予測は遅れ0秒未満にならず定刻に張り付くため、
 // 都市間・空港リムジンの降車専用停で早着・定刻前発車しても定刻
@@ -2605,7 +2838,7 @@ function processRankingEvents(e, meta, mt, events, vehSeq, nowUnix,
   // 2026-12-26 ユーザー訂正で従来仕様へ戻した）
   const incident = rankingIncidentFor(meta && meta.serviceDate);
   const prevAv = e.av;
-  e.av = incident ? 7 : 13;
+  e.av = incident ? 7 : 14;
   // 通過時刻の巻き戻り検出と、予測固定の撤回（未来へ修正された
   // イベント）への追随。巻き戻った停留所の実績と、未来へ修正された
   // 実績で作られた蓄積済みの最大値・最大増加は無効化し、この観測の
@@ -2623,7 +2856,7 @@ function processRankingEvents(e, meta, mt, events, vehSeq, nowUnix,
       if (ev.seq === originSeq) {
         const proven = (vehSeq !== null && vehSeq !== undefined &&
             vehSeq > originSeq) ||
-          nowUnix >= Math.floor(ev.time / 60) * 60 + 60;
+          !!(opts && (opts.blobActuals || opts.confirmedEvents));
         if (!proven) continue;
       }
       repTime.set(ev.seq, ev.time);
@@ -2682,7 +2915,7 @@ function processRankingEvents(e, meta, mt, events, vehSeq, nowUnix,
       if (ev.time === null || ev.time === undefined) continue;
       if (ev.seq === originSeq) {
         const proven = (vehSeq !== null && vehSeq !== undefined && vehSeq > originSeq) ||
-          nowUnix >= Math.floor(ev.time / 60) * 60 + 60;
+          !!(opts && (opts.blobActuals || opts.confirmedEvents));
         if (!proven) continue;
       }
       const st = metaStopOf(mt, ev.seq);
@@ -2959,7 +3192,8 @@ function processRankingEvents(e, meta, mt, events, vehSeq, nowUnix,
   const epDayStart = meta && meta.serviceDate
     ? dayStartUnix(meta.serviceDate) : null;
   const newEp = epDayStart !== null
-    ? determineEarlyPseudo(e, meta, mt, ordered, rollbackSeqs,
+    ? determineEarlyPseudo(e, meta, mt,
+        (opts && opts.candidateEvents) || ordered, rollbackSeqs,
         revisedKeys, opts, epDayStart)
     : (e.ep || {});
   {
@@ -3000,11 +3234,10 @@ function processRankingEvents(e, meta, mt, events, vehSeq, nowUnix,
     if (ev.seq === originSeq && ev.kind === "arr") continue;
     if (ev.seq === terminusSeq && ev.kind === "dep") continue;
     if (ev.seq < originSeq || ev.seq > terminusSeq) continue;
-    // 始発発車は車両位置か表示分の終了で確定するまで数えない
+    // 始発発車は通過裏取りで確定するまで数えない
     if (ev.seq === originSeq && ev.kind === "dep") {
       const proven = (vehSeq !== null && vehSeq !== undefined && vehSeq > originSeq) ||
-        (ev.time !== null && ev.time !== undefined &&
-          nowUnix >= Math.floor(ev.time / 60) * 60 + 60);
+        !!(opts && (opts.blobActuals || opts.confirmedEvents));
       if (!proven) continue;
     }
     // 巻き戻った終点到着は到着の直接観測とみなさない（みなし終点
@@ -3100,7 +3333,8 @@ function processRankingEvents(e, meta, mt, events, vehSeq, nowUnix,
 // - 終点に到着済みで次停留所が無い場合は terminusArrived=true を返し、
 //   呼び出し側で運行終了（運行中バッジなし）にする
 function clearRankingPosition(e) { e.nx = null; e.cd = null; }
-function updateRankingPosition(e, meta, mt, tu, veh, nowUnix, dayStart) {
+function updateRankingPosition(e, meta, mt, tu, veh, nowUnix, dayStart,
+    confirmedKeys = null) {
   clearRankingPosition(e);
   if (!mt || !mt.s || !mt.s.length || tu.canceled) return { terminusArrived: false };
   const originSeq = mt.s[0][0];
@@ -3120,8 +3354,13 @@ function updateRankingPosition(e, meta, mt, tu, veh, nowUnix, dayStart) {
     const dep = u && u.departure ? u.departure.time : null;
     const arrDelay = u && u.arrival ? u.arrival.delay : null;
     const depDelay = u && u.departure ? u.departure.delay : null;
-    const arrived = plausible(arr) && arr <= nowUnix;
-    const departed = plausible(dep) && dep <= nowUnix;
+    // 予測時刻が過ぎただけでは到着・発車済みにしない。通過裏取り
+    // （車両が先の停留所へ進んだ／座標で先・近くにいる）が取れた
+    // 候補だけを実績として扱う。
+    const confirmed = (kind) => !!confirmedKeys &&
+      confirmedKeys.has(actualEventKey(seq, kind));
+    const arrived = plausible(arr) && arr <= nowUnix && confirmed("arr");
+    const departed = plausible(dep) && dep <= nowUnix && confirmed("dep");
     if (seq === terminusSeq && (arrived ||
         (vehSeq !== null && vehSeq >= terminusSeq && vehStopped))) {
       terminusArrived = true;
@@ -3130,10 +3369,8 @@ function updateRankingPosition(e, meta, mt, tu, veh, nowUnix, dayStart) {
     const passed = departed || (vehSeq !== null &&
       (seq < vehSeq || (seq === vehSeq && vehStopped && seq !== originSeq)));
     if (passed || (arrived && plausible(dep) && dep > nowUnix)) {
-      // 通過済み／停車中: 実績 delay を直近値として控える。
-      // 時刻が現在以前のものだけが実績（車両位置だけで通過と判定した
-      // 停留所の未来時刻は予測なので使わない）。始発地の到着は実績に
-      // しない（発車実績のみ）
+      // 通過済み／停車中: 裏取り済み実績 delay を直近値として控える。
+      // 始発地の到着は実績にしない（発車実績のみ）
       if (departed && depDelay !== null && depDelay !== undefined && Math.abs(depDelay) <= 6 * 3600 &&
           !anomalyStampExcludes(seq, dep, e.ans || []) &&
           !inAnomalyExclusion(seq, e.ans || [], terminusSeq, dep)) {
@@ -3182,8 +3419,15 @@ function collapsePendingRanking(state, meta, nowUnix, blob = null) {
         events.push({ seq, kind: "dep", delaySec: rec[1], time: rec[3] ?? null });
       }
     }
-    if (processRankingEvents(e, meta, mt, events, e.vs, nowUnix, null,
-        posCtx ? { id, posCtx } : null)) {
+    // 旧方式で予測候補が p に残っていた場合も、時刻順が矛盾する
+    // 候補は実績化しない
+    const gated = filterConfirmedActualEvents(events, e.vs, {
+      originSeq: mt.s[0][0], finished: true,
+    });
+    if (processRankingEvents(e, meta, mt, gated.events, e.vs, nowUnix,
+        null,
+        { id, posCtx, candidateEvents: events,
+          confirmedEvents: true })) {
       e.termObs = true;
       e.fin = true;
     }
@@ -3242,7 +3486,7 @@ function accumulateRanking(state, feeds, nowUnix, meta, blob = null) {
         const terminusSeq = mt && mt.s && mt.s.length
           ? mt.s[mt.s.length - 1][0]
           : (tu.updates.size ? Math.max(...tu.updates.keys()) : null);
-        const events = [];
+        const candidateEvents = [];
         const revisedKeys = new Set(); // 未来へ修正されたイベント
         let eta = null;
         const seqs = [...tu.updates.keys()].sort((a, b) => a - b);
@@ -3269,11 +3513,29 @@ function accumulateRanking(state, feeds, nowUnix, meta, blob = null) {
             if (Math.abs(ev.delay) > 6 * 3600) continue;
             const sched = t - ev.delay;
             if (sched < dayStart - 2 * 3600 || sched > dayStart + 32 * 3600) continue;
-            events.push({ seq, kind, delaySec: ev.delay, time: t });
+            candidateEvents.push({ seq, kind, delaySec: ev.delay, time: t });
           }
         }
+        // 予測時刻が過ぎた候補だけでは実績にしない。通過裏取りと
+        // 時刻順の整合が取れた候補だけをランキングへ入れる。
+        // 裏取りできない候補は撤回対象として扱い、以前に実績化
+        // していた最大値・最大増加があれば作り直す。
+        const originSeq0 = mt && mt.s && mt.s.length ? mt.s[0][0] : null;
+        const positionKeys = mt
+          ? positionConfirmedActualKeys(candidateEvents, metaOk, mt, veh,
+              vehSeq, terminusSeq)
+          : new Set();
+        const gated = filterConfirmedActualEvents(candidateEvents, vehSeq, {
+          originSeq: originSeq0,
+          vehStopped: !!veh && veh.currentStatus === 1,
+          positionConfirmedKeys: positionKeys,
+        });
+        const events = gated.events;
+        const confirmedKeys = new Set(events.map((ev) =>
+          actualEventKey(ev.seq, ev.kind)));
+        for (const key of gated.withdrawnKeys) revisedKeys.add(key);
         let e = state.entries[id];
-        if (!e && !events.length) continue; // 実績を1停も観測していない便は作らない
+        if (!e && !candidateEvents.length) continue; // 候補を1停も観測していない便は作らない
         if (!e) { e = emptyRankingEntry(op); state.entries[id] = e; }
         normalizeRankingEntry(e);
         // 終点到着時刻が未来へ修正されたら、到着の直接観測判定を
@@ -3324,7 +3586,7 @@ function accumulateRanking(state, feeds, nowUnix, meta, blob = null) {
         // （到着後の残存を運行中と誤認しないため）。
         if (!tu.canceled && !e.termObs &&
             (eta === null || nowUnix < eta) &&
-            !events.some((ev) => terminusSeq !== null &&
+            !candidateEvents.some((ev) => terminusSeq !== null &&
               ev.seq === terminusSeq && ev.kind === "arr")) {
           const seenAt = Math.min(nowUnix,
             Number.isFinite(feed.tuHeaderTs) ? feed.tuHeaderTs : nowUnix);
@@ -3344,7 +3606,7 @@ function accumulateRanking(state, feeds, nowUnix, meta, blob = null) {
           if (mt) {
             if (processRankingEvents(e, metaOk, mt, events, vehSeq, nowUnix,
                 revisedKeys,
-                posCtx ? { id, posCtx } : null)) {
+                { id, posCtx, candidateEvents, confirmedEvents: true })) {
               e.termObs = true;
               e.fin = true;
             }
@@ -3365,7 +3627,8 @@ function accumulateRanking(state, feeds, nowUnix, meta, blob = null) {
         // 現在位置（次停留所・現在の遅れ分）。終点到着済みで次停留所が
         // 無い便は運行終了とし、運行中バッジを付けない
         if (mt && !tu.canceled) {
-          const pos = updateRankingPosition(e, metaOk, mt, tu, veh, nowUnix, dayStart);
+          const pos = updateRankingPosition(e, metaOk, mt, tu, veh, nowUnix,
+            dayStart, confirmedKeys);
           if (pos.terminusArrived) { e.termObs = true; e.fin = true; }
         } else {
           clearRankingPosition(e);
@@ -3399,10 +3662,39 @@ function accumulateRanking(state, feeds, nowUnix, meta, blob = null) {
         if (e.op !== op) continue;
         normalizeRankingEntry(e);
         if (!seen.has(id)) clearRankingPosition(e); // 消失便の位置は出さない
-        if (e.fin || e.canc || seen.has(id) || e.md === null) continue;
+        if (e.fin || e.canc || seen.has(id)) continue;
         if (e.eta !== null && nowUnix >= e.eta) {
           e.fin = true;
           e.run = false;
+          // 便終了で裏取りできた保留候補をブロブから昇格し、
+          // ランキングへ反映する。時刻順が矛盾する候補は
+          // 保留のまま未観測として残る。
+          const mt2 = metaOk ? metaOk.trips[id] : null;
+          const bt2 = blob && blob.serviceDate === sd && blob.trips
+            ? blob.trips[id] : null;
+          if (mt2 && bt2) {
+            gateBlobTripActuals(bt2, { finished: true });
+            const finEvents = [];
+            for (const st of mt2.s) {
+              for (const kind of ["arr", "dep"]) {
+                const src = kind === "arr" ? bt2.arrivals : bt2.actuals;
+                const t = src ? src[String(st[0])] : undefined;
+                if (!Number.isFinite(t)) continue;
+                const sched = kind === "arr" ? st[2] : st[3];
+                finEvents.push({ seq: st[0], kind,
+                  delaySec: t - (dayStart + sched), time: t });
+              }
+            }
+            if (finEvents.length &&
+                processRankingEvents(e, metaOk, mt2, finEvents, e.vs,
+                  nowUnix, null,
+                  { id, posCtx, candidateEvents: finEvents,
+                    blobActuals: true })) {
+              e.termObs = true;
+            }
+            e.fin = true;
+            e.run = false;
+          }
         }
       }
     }
@@ -3423,6 +3715,14 @@ function accumulateRanking(state, feeds, nowUnix, meta, blob = null) {
 // 実績もブロブにはあるため、汚染されていない便の最大値は触らない）、
 // 終点が巻き戻った便は到着の直接観測判定を外してみなし終点到着の
 // 対象に戻す。修復した便数を返す。
+//
+// 2027-01-02（av=14）: 予測時刻を実績にしない一般ルールへの
+// 当日分修復もここで行う。ブロブの実績・保留候補を裏取り済み
+// 実績と保留へ分け直し、av が古い entry は確定実績だけで
+// 最大値・最大増加・異常区間・みなし終点を作り直す。当日ブロブが
+// 残っている運行日だけが対象で、確定済み過去日は座標・車両 seq・
+// 保留候補の由来が残っていないため遡及しない（巻き戻り注記と
+// 最大値計算からの除外は従来どおり）。
 function repairRankingRollbacks(state, meta, blob, nowUnix) {
   if (!state || !meta || meta.serviceDate !== state.serviceDate ||
       !meta.trips || !Array.isArray(meta.names) ||
@@ -3439,6 +3739,58 @@ function repairRankingRollbacks(state, meta, blob, nowUnix) {
     const originSeq = mt.s[0][0];
     const terminusSeq = mt.s[mt.s.length - 1][0];
     const noPickup = new Set(Array.isArray(mt.np) ? mt.np : []);
+    const incident = rankingIncidentFor(state.serviceDate);
+    gateBlobTripActuals(bt, {
+      originSeq,
+      finished: !!(e.fin || bt.terminus),
+    });
+    if (!incident && (e.av ?? 0) < 14) {
+      const gatedEvents = [];
+      const candidateEvents = [];
+      for (const st of mt.s) {
+        for (const kind of ["arr", "dep"]) {
+          const sched = kind === "arr" ? st[2] : st[3];
+          const src = kind === "arr" ? bt.arrivals : bt.actuals;
+          const pend = kind === "arr" ? bt.pendArrivals : bt.pendActuals;
+          const t = src ? src[String(st[0])] : undefined;
+          if (Number.isFinite(t) && t >= dayStart - 3600 &&
+              t <= dayStart + 28 * 3600) {
+            const ev = { seq: st[0], kind,
+              delaySec: t - (dayStart + sched), time: t };
+            gatedEvents.push(ev);
+            candidateEvents.push(ev);
+          }
+          const pt = pend ? pend[String(st[0])] : undefined;
+          if (Number.isFinite(pt) && pt >= dayStart - 3600 &&
+              pt <= dayStart + 28 * 3600) {
+            candidateEvents.push({ seq: st[0], kind,
+              delaySec: pt - (dayStart + sched), time: pt });
+          }
+        }
+      }
+      const wasFin = e.fin;
+      const wasCanc = e.canc;
+      e.md = null; e.ms = null; e.mn = null; e.msc = null; e.mk = null;
+      e.iM = null; e.iF = null; e.iT = null; e.iO = false;
+      e.iS = null; e.iA = null; e.isg = null;
+      e.pv = null; e.tsq = null; e.tb = null;
+      e.ans = []; e.an = false; e.ep = null; e.rb = [];
+      e.termObs = false;
+      if (gatedEvents.length &&
+          processRankingEvents(e, meta, mt, gatedEvents,
+            bt.vehSeq ?? null, nowUnix, null,
+            { id, label: e.veh || bt.vehLabel || null,
+              posCtx: makePosContext(blob), blobActuals: true,
+              candidateEvents })) {
+        e.termObs = true;
+      }
+      e.av = 14;
+      e.fin = wasFin || e.termObs;
+      e.canc = wasCanc;
+      e.run = !e.fin && !e.canc;
+      repaired++;
+      continue;
+    }
     const reps = [];
     const events = [];
     for (const st of mt.s) {
@@ -3651,7 +4003,7 @@ function repairRankingAnomalyWindow(state, meta, blob, nowUnix) {
     }
     const incidentRepair = !!incident && !(e.av >= 7);
     if (reps.length < 2 && !incidentRepair) {
-      if (!e.ans || !e.ans.length) e.av = incident ? 7 : 13;
+      if (!e.ans || !e.ans.length) e.av = incident ? 7 : 14;
       continue;
     }
     const hits = detectRankingAnomalies(reps, mt.s[0][0], terminusSeq);
@@ -3823,7 +4175,7 @@ function repairRankingAnomalyWindow(state, meta, blob, nowUnix) {
       (rankingExcludedStop(e.mn) ||
         normalizeIncSegs(e).some((seg) =>
           rankingExcludedStop(seg[2]) || rankingExcludedStop(seg[3])));
-    e.av = incident ? 7 : 13;
+    e.av = incident ? 7 : 14;
     if (!hasNew && !hasStale && !tbStale && !hasInv &&
         !incidentRepair && !hasOldHow && !hasTbMismatch &&
         !hasExcludedStop) continue;
@@ -4835,6 +5187,19 @@ function rankingDetailCore(meta, mt, blobTrip, entry, finalized, dayStart,
   const originSeq = mt.s[0][0];
   const terminusSeq = mt.s[mt.s.length - 1][0];
   const noPickup = new Set(Array.isArray(mt.np) ? mt.np : []);
+  // 予測時刻が実績として残った旧蓄積分でも、詳細・区間フィルターへ
+  // 通過時刻として出さない。裏取りできない候補は未観測になる。
+  if (blobTrip && !rankingIncidentFor(meta.serviceDate)) {
+    blobTrip = { ...blobTrip,
+      actuals: { ...(blobTrip.actuals || {}) },
+      arrivals: { ...(blobTrip.arrivals || {}) },
+      pendActuals: { ...(blobTrip.pendActuals || {}) },
+      pendArrivals: { ...(blobTrip.pendArrivals || {}) } };
+    gateBlobTripActuals(blobTrip, {
+      originSeq,
+      finished: !!(finalized || (e && e.fin) || blobTrip.terminus),
+    });
+  }
   let ansRanges = e && Array.isArray(e.ans) ? e.ans : [];
   // 通常日は異常区間そのものだけを除外し、区間の最後の停留所は
   // 正常に戻った実績として数える（終点周りを除く。2026-12-26
@@ -6670,7 +7035,7 @@ export class ActualsStore {
     // （運行終了確認時のアーカイブ後にルール修正をデプロイし、
     // 運行日切替時の再アーカイブで詳細だけ旧計算のまま残るのを
     // 防ぐ。2026-12-26 修正）
-    const targetAv = rankingIncidentFor(dateStr) ? 7 : 13;
+    const targetAv = rankingIncidentFor(dateStr) ? 7 : 14;
     if (existing && existing.epv === 1 && existing.av === targetAv &&
         Number.isFinite(existing.blobGeneratedAt) &&
         existing.blobGeneratedAt >= (blob.generatedAt || 0)) {
@@ -6755,8 +7120,20 @@ export class ActualsStore {
             rr: mt.rr ?? null, r: mt.r ?? null, o: mt.o, ot: mt.ot,
             d: mt.d, dt: mt.dt, of: mt.of ?? null, pattern });
           const entry = state.entries ? state.entries[id] : null;
-          const bt = blob.trips[id];
+          let bt = blob.trips[id];
           if (!bt) continue;
+          // 1便ずれ判定の始発・次停実績も裏取り済みだけを使う
+          if (!rankingIncidentFor(sd)) {
+            bt = { ...bt,
+              actuals: { ...(bt.actuals || {}) },
+              arrivals: { ...(bt.arrivals || {}) },
+              pendActuals: { ...(bt.pendActuals || {}) },
+              pendArrivals: { ...(bt.pendArrivals || {}) } };
+            gateBlobTripActuals(bt, {
+              originSeq: mt.s[0][0],
+              finished: !!((entry && entry.fin) || bt.terminus),
+            });
+          }
           const terminusSeq = mt.s[mt.s.length - 1][0];
           const noPickup = new Set(Array.isArray(mt.np) ? mt.np : []);
           const ansRanges = entry && Array.isArray(entry.ans)
@@ -6939,7 +7316,7 @@ export class ActualsStore {
   // 過去日の確定分には触れない。
   repairStaleFinalizedRanking(nowUnix) {
     const sd = serviceDateOf(nowUnix);
-    const targetAv = rankingIncidentFor(sd) ? 7 : 13;
+    const targetAv = rankingIncidentFor(sd) ? 7 : 14;
     const namesRow = this.getJson(this.detailNamesKey(sd), null);
     if (namesRow && namesRow.av === targetAv) return false;
     // 観測中（確定アーカイブ前）は重いティックの修復に任せる。
@@ -7605,9 +7982,13 @@ export class ActualsStore {
       let blob = this.getJson("blob", null);
       if (!blob || blob.serviceDate !== sd) blob = emptyBlob(sd);
       // 座標記録（pos/pl）は異常区間の座標裏取り専用で、フロント
-      // 表示には不要なため配信から落とす
+      // 表示には不要なため配信から落とす。保留候補（予測時刻）も
+      // 実績として配信しない。旧蓄積分は配信前に分け直す。
       if (blob.trips) {
         for (const bt of Object.values(blob.trips)) {
+          gateBlobTripActuals(bt);
+          delete bt.pendActuals;
+          delete bt.pendArrivals;
           delete bt.pos;
           delete bt.pl;
         }
@@ -7860,7 +8241,7 @@ export class ActualsStore {
       console.warn("stale GTFS-RT feed(s) excluded from accumulation:",
         JSON.stringify(feedHealth.stale));
     }
-    const obs = accumulate(blob, feeds, nowUnix);
+    const obs = accumulate(blob, feeds, nowUnix, rankingMeta);
     blob.feedHealth = feedHealth;
     this.putJson("blob", blob);
     this.blobCache = blob;
@@ -7876,6 +8257,9 @@ export class ActualsStore {
         repairRankingIncTies(ranking, rankingMeta, blob, nowUnix);
         repairRankingEarlyPseudo(ranking, rankingMeta, blob, nowUnix);
         repairRankingSegmentTravel(ranking, rankingMeta, blob, nowUnix);
+        // 修復で実績・保留へ分け直したブロブも保存する
+        this.putJson("blob", blob);
+        this.blobCache = blob;
       }
       this.putJsonChunked("ranking", ranking, { serviceDate: sd });
     }
@@ -7965,7 +8349,9 @@ export const __test = {
   rankingDisplayRoute, refreshRankingDisplayFields, updateRankingPosition,
   rankingIncSchedSecFromMeta,
   rankingDetailCore, rankingDetailToApi, rankingDetailArchiveRecord,
-  detectRollbackSeqs, repairRankingRollbacks, repairRankingAnomalyLast,
+  detectRollbackSeqs, filterConfirmedActualEvents,
+  gateBlobTripActuals, positionConfirmedActualKeys,
+  repairRankingRollbacks, repairRankingAnomalyLast,
   repairRankingIncTies, repairRankingAnomalyWindow,
   detectCoordinateAnomalies, coordinateCandidates,
   coordContradiction, makePosContext,
