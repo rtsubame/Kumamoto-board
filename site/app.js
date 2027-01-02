@@ -2648,6 +2648,48 @@ function googleMapsUrl(lat, lon) {
   return "https://www.google.com/maps/search/?api=1&query=" +
     encodeURIComponent(lat + "," + lon);
 }
+// 基準位置からその乗り場へのGoogleマップ徒歩経路案内
+// （2027-01-03 ユーザー指示。経路案内リンクは乗り場ごと）。
+// 基準位置の座標がGoogleへ渡るのはこのリンクをタップした時だけ。
+function googleMapsDirectionsUrl(fromLat, fromLon, toLat, toLon) {
+  if (![fromLat, fromLon, toLat, toLon].every(Number.isFinite)) return null;
+  return "https://www.google.com/maps/dir/?api=1&origin=" +
+    encodeURIComponent(fromLat + "," + fromLon) +
+    "&destination=" + encodeURIComponent(toLat + "," + toLon) +
+    "&travelmode=walking";
+}
+// 位置基準の最寄りバス停（2027-01-03 ユーザー指示）。
+// 道のり計算は外部API依存になるため直線距離基準とし、表示でも
+// 「直線距離」と明示する。バス停ごとに、降車専用でない乗り場
+// （ポール）のうち基準位置に最も近いものまでの直線距離で
+// 並べ替える。降車専用ポールしか無いバス停は候補にしない。
+// 基準位置は端末内だけで処理し、外部へ送らない。
+function nearestStopsByLocation(stops, lat, lon) {
+  if (!Number.isFinite(lat) || !Number.isFinite(lon)) return [];
+  const out = [];
+  for (const stop of stops || []) {
+    if (!stop || !stop.id) continue;
+    let best = null;
+    for (const pole of stop.poles || []) {
+      if (!pole || pole.arrivalOnly) continue;
+      const d = haversineM(lat, lon, pole.lat, pole.lon);
+      if (d !== null && (best === null || d < best)) best = d;
+    }
+    if (best === null) continue;
+    out.push({ id: stop.id, name: stop.name || stop.id,
+      count: stop.count || 0, distanceM: best });
+  }
+  out.sort((a, b) => a.distanceM - b.distanceM ||
+    (b.count || 0) - (a.count || 0) ||
+    String(a.name).localeCompare(String(b.name), "ja"));
+  return out;
+}
+function formatStraightDistanceM(distanceM) {
+  if (!Number.isFinite(distanceM)) return "";
+  const rounded = Math.round(distanceM);
+  if (rounded < 1000) return `${rounded}m`;
+  return `${(distanceM / 1000).toFixed(distanceM < 10000 ? 2 : 1)}km`;
+}
 // 降車専用・終点到着エントリを data.trips から生成する
 // （桜町BT・熊本駅前の着表示用。任意停留所はシャード側で判定済み）。
 // 参考行は停車停留所ごとに複製され、降車専用は np=[1]。
@@ -3973,7 +4015,9 @@ if (typeof module !== "undefined" && module.exports) {
     DIRECTION_MAJOR_STOPS, isDirectionMajorStop,
     directionRoutesRejoin,
     toggleFavoriteList, pushRecentList,
-    splitParenName, googleMapsUrl, buildArrivals, buildShardDepartures,
+    splitParenName, googleMapsUrl, googleMapsDirectionsUrl,
+    nearestStopsByLocation, formatStraightDistanceM,
+    buildArrivals, buildShardDepartures,
     enrichArrival,
   };
 }
@@ -4018,6 +4062,19 @@ if (typeof document !== "undefined") {
   let otherScreen = otherStopId &&
       localStorage.getItem("board-other-screen") === "page" ? "page" : "search";
   let otherTab = "summary"; // summary | all | pole:<ポールID>（ポールごとのタブ）
+  // 位置基準の最寄りバス停（2027-01-03 ユーザー指示）。
+  // otherScreen は search | page | map（地図で位置を指定） |
+  // nearest（最寄りの発車案内）。基準位置・最寄り一覧は端末内
+  // だけで保持し、保存も外部送信もしない（経路案内タップ時だけ
+  // Googleへ座標が渡る）。
+  let nearestBasis = null; // {lat, lon, label, accuracy}
+  let nearestList = []; // nearestStopsByLocation の結果
+  let nearestShown = 1; // 続きへで増やす表示件数
+  let nearestNotice = "";
+  let locating = false;
+  // 地図指定の状態（中心・ピン・ズーム）。初期表示は基準位置が
+  // あればそこ、無ければ熊本市中心部。
+  let mapPick = null; // {centerLat, centerLon, pinLat, pinLon, zoom}
   // 近隣バス停併記時の省略解除（乗り場ごと。端末保存はしない。
   // 2027-01-02 ユーザー指示）
   const otherOmitExpanded = new Set();
@@ -4174,15 +4231,21 @@ if (typeof document !== "undefined") {
         ensureStopsIndex(true);
       } else if (kind === "trips" && tripsAllState.status === "error") {
         ensureTripsAll(true);
-      } else if (kind === "shard" && otherScreen === "page" &&
-          otherStopId === id) {
+      } else if (kind === "shard" &&
+          ((otherScreen === "page" && otherStopId === id) ||
+            (otherScreen === "nearest" &&
+              nearestList.slice(0, nearestShown).some((n) => n.id === id)))) {
         const st = shardStates.get(id);
         if (st && st.status === "error") ensureShard(id, true);
       }
     }, 10000);
   }
   function ensureStopsIndex(force) {
-    if (!force && stopsIndexState.status !== "idle") return;
+    // 置き場所判定中のプレースホルダ（tokenなしloading）は
+    // 取得が始まっていないため、ここで取得を開始する
+    if (!force && stopsIndexState.status !== "idle" &&
+        !(stopsIndexState.status === "loading" &&
+          !stopsIndexState.token)) return;
     const token = {};
     stopsIndexState = { status: "loading", data: stopsIndexState.data, token, startedAt: Date.now() };
     fetchStaticJson(staticBase + "stops-index.json").then((json) => {
@@ -4205,6 +4268,15 @@ if (typeof document !== "undefined") {
     }).finally(() => {
       if (stopsIndexState.token && stopsIndexState.token !== token) return;
       migrateStopIds();
+      if (viewMode === "other" && otherScreen === "nearest" &&
+          nearestBasis && stopsIndexState.status === "ok") {
+        if (!nearestList.length) {
+          nearestList = nearestStopsByLocation(
+            stopsIndexState.data.stops, nearestBasis.lat, nearestBasis.lon);
+        }
+        ensureOtherData();
+        render();
+      }
       if (viewMode === "other" && otherScreen === "search") {
         if (!updateSearchResults()) render();
         // 一覧が出た後に trips-all を先読みする（同時取得で
@@ -4232,7 +4304,9 @@ if (typeof document !== "undefined") {
     return json;
   }
   function ensureTripsAll(force) {
-    if (!force && tripsAllState.status !== "idle") return;
+    if (!force && tripsAllState.status !== "idle" &&
+        !(tripsAllState.status === "loading" &&
+          !tripsAllState.token)) return;
     const token = {};
     tripsAllState = { status: "loading", data: tripsAllState.data, token, startedAt: Date.now() };
     fetchStaticJson(staticBase + "trips-all.json").then((json) => {
@@ -4248,7 +4322,8 @@ if (typeof document !== "undefined") {
       scheduleOtherRetry("trips");
     }).finally(() => {
       if (tripsAllState.token && tripsAllState.token !== token) return;
-      if (viewMode === "other" && otherScreen === "page") render();
+      if (viewMode === "other" &&
+          (otherScreen === "page" || otherScreen === "nearest")) render();
     });
   }
   function ensureShard(id, force) {
@@ -4288,6 +4363,10 @@ if (typeof document !== "undefined") {
         renderTabs();
         render();
       }
+      if (viewMode === "other" && otherScreen === "nearest" &&
+          nearestList.slice(0, nearestShown).some((n) => n.id === id)) {
+        render();
+      }
     });
   }
   let otherRefetchAtMs = 0;
@@ -4300,8 +4379,8 @@ if (typeof document !== "undefined") {
           stopsIndexState.status !== "loading") {
         stopsIndexState = { status: "loading", data: null, startedAt: Date.now() };
       }
-      if (otherScreen === "page" && !tripsAllState.data &&
-          tripsAllState.status !== "loading") {
+      if ((otherScreen === "page" || otherScreen === "nearest") &&
+          !tripsAllState.data && tripsAllState.status !== "loading") {
         tripsAllState = { status: "loading", data: null, startedAt: Date.now() };
       }
       const promise = resolveStaticBase();
@@ -4325,6 +4404,9 @@ if (typeof document !== "undefined") {
       if (stale(tripsAllState)) {
         ensureTripsAll(true);
         if (otherStopId) ensureShard(otherStopId, true);
+        for (const n of nearestList.slice(0, nearestShown)) {
+          ensureShard(n.id, true);
+        }
       }
     }
     // 読み込み中のまま期限を過ぎた取得は捨てて取り直す
@@ -4337,13 +4419,24 @@ if (typeof document !== "undefined") {
     if (otherStopId && stuck(shardStates.get(otherStopId))) {
       ensureShard(otherStopId, true);
     }
-    if (otherScreen === "search") {
+    for (const n of nearestList.slice(0, nearestShown)) {
+      if (stuck(shardStates.get(n.id))) ensureShard(n.id, true);
+    }
+    if (otherScreen === "search" || otherScreen === "map") {
       ensureStopsIndex(!!force);
       // trips-all の先読みは停留所一覧の取得が終わってから
       // （同時取得だとモバイル回線で一覧表示が遅れるため。
       // 一覧取得完了時にも先読みを開始する）
       if (viewMode === "other" && stopsIndexState.status === "ok") {
         ensureTripsAll(!!force);
+      }
+    }
+    else if (otherScreen === "nearest") {
+      ensureStopsIndex(!!force);
+      ensureTripsAll(!!force);
+      for (const n of nearestList.slice(0, nearestShown)) {
+        const shardStale = stale(shardStates.get(n.id));
+        ensureShard(n.id, !!force || shardStale);
       }
     }
     else if (otherStopId) {
@@ -5420,7 +5513,7 @@ if (typeof document !== "undefined") {
           // 停留所ページ表示中に押したら停留所検索へ戻る
           // （お気に入り・最近見た停留所も検索画面に並ぶ。
           // 2026-12-31 ユーザー指示）
-          if (viewMode === "other" && otherScreen === "page") {
+          if (viewMode === "other" && otherScreen !== "search") {
             openStopSearch();
             return;
           }
@@ -5755,7 +5848,7 @@ if (typeof document !== "undefined") {
     const common = "まとめタブで、{DESTS}へ降車できる次のバスと到着時刻を表示（基本は到着予測順2便。発車予測5分以内は全便。表示中より早く着く便があれば最速便を追加する場合あり。位置不明も2便に数え、発車時刻後は表示しません。予測はその停留所自身のRT予測がある場合のみ）。";
     if (viewMode === "other") {
       feat.innerHTML = "<strong>その他の停留所：</strong>" +
-        escapeHtml("まとめは乗り場（ポール）ごとに分け、記号（A・B・C…。ポール2つの停留所で桜町バスターミナル・熊本駅前方面が判定できる場合は「上」「下」、ポールごとのタブでは「上り」「下り」。両方向とも中心経由で判定できない場合は桜町バスターミナルまでのバス停数が少ない方を上りとします。判定できない郊外同士・環状／循環などはA・Bのまま）と方向ラベル（その乗り場から出る当日便で最も多い経由地と最も多い行先。分岐が近く、その経由地を通らない路線もある場合は経由地2つ。分岐先の回廊が合流する主要バス停がある場合はその主要バス停で示します）で表示します。調べたバス停の乗り場から道のり500m以内にある他のバス停の乗り場のうち、調べたバス停を通らない路線がある乗り場を持つバス停も併せて表示し、そのバス停の乗り場は500mを超えるものも含めて全て出します。まとめではバス停名を見出しにして、その下に乗り場ごとの方面表示を並べます。同一名称のバス停でも固定して統合はしません（駅前・駅北口などの駅周辺、括弧書きで区別される停留所も同じです）。表示範囲は調べたバス停が中心で、例えばAB間300m・BC間400m・AC間650mの時はBで調べるとAとCも出ますが、Aで調べるとBだけでCは出ません。候補同士で、調べたバス停を通らない系統が近い候補でカバーできる候補は出しませんが、近い候補を通らない系統も持つ候補は併せて出します（例: 子飼橋で調べると薬園町と浄行寺の両方が出ます）。空港リムジン・都市間バスは併記の判定から除きますが、停車系統がそれらのみのバス停は、調べたバス停を通らない場合に併せて出します（例: 南小学校前で調べると西合志が出ます）。併記するバス停の乗り場には、調べたバス停の乗り場ごとの道のりを表示します（中心側も上り・下りで乗り場位置が離れている場合があるため。例: 上459m・下419m）。近隣バス停のまとめでは、調べたバス停を通る便は既定で省略し、通らない便を優先表示します（省略中の注記は省略した便が時系列で入る位置に塊ごとに置き、注記をタップすると表示でき、再度タップで省略に戻ります。すべて／乗り場別タブでは全便表示します）。道のりはOpenStreetMapの道路網で計算しています（© OpenStreetMap contributors、ODbL 1.0）。自作停留所（益城・人吉IC・八代IC・新八代駅東口）は併記の対象外です。桜町バスターミナル・熊本駅前ののりば別タブと同じように、ひとつの乗場に対してタブが1つずつあります（乗場が1つの停留所でもその乗場のタブがあります）。表示便数は表示する乗り場数で変わり、発車予測5分以内の便は枠を超えて全部出します。GTFSで乗り場番号が設定されている乗り場（水道町・上熊本駅前・水前寺駅通り・阿蘇くまもと空港など）は「1のりば」のように番号で表示します。降車専用・終点到着便は既定では出さず、件数注記の切替で「着」バッジ付きで表示できます。当日便が全て降車専用・終点到着の乗り場は、切替OFFではまとめのセクションも乗り場タブも出さず、ONで両方出します（桜町バスターミナル・熊本駅前も同じ）。植木ＩＣ・山鹿バスセンター・本渡バスセンター・南熊本駅前・南熊本はGTFSのポール配置が実際の乗り場配置と合わないため、実態の乗り場へ自作で再構成して表示します（植木ＩＣは桜町方面・山鹿方面の一般路線バスと高速バスの3乗り場、山鹿バスセンターは1〜5のりばで1・5のりばは降車専用、本渡バスセンターは1〜4のりばで4のりばは到着・天草産交方面、南熊本駅前と南熊本は共通の乗り場番号で南熊本駅前が1〜4のりば、南熊本が5〜6のりば）。便の振り分けは事業者・系統・行先・乗降区分によるため、実際の乗り場と異なる場合があります。停留所ページのタブ列先頭の「← 検索」やヘッダーの「その他の停留所」を押すと、停留所検索（お気に入り・最近見た停留所を含む）へすぐ戻れます。都市バスの第一環状線・中央環状線（一周する便）・島崎保田窪線（荒尾橋を通る便）・八王寺環状線は、運行経路に合わせて乗車位置で変わる行先表示にしています（環状線は先にある近い2地点を組み合わせた方面表示で、熊本駅止め便は熊本駅が入ると「止め」表示）。");
+        escapeHtml("まとめは乗り場（ポール）ごとに分け、記号（A・B・C…。ポール2つの停留所で桜町バスターミナル・熊本駅前方面が判定できる場合は「上」「下」、ポールごとのタブでは「上り」「下り」。両方向とも中心経由で判定できない場合は桜町バスターミナルまでのバス停数が少ない方を上りとします。判定できない郊外同士・環状／循環などはA・Bのまま）と方向ラベル（その乗り場から出る当日便で最も多い経由地と最も多い行先。分岐が近く、その経由地を通らない路線もある場合は経由地2つ。分岐先の回廊が合流する主要バス停がある場合はその主要バス停で示します）で表示します。調べたバス停の乗り場から道のり500m以内にある他のバス停の乗り場のうち、調べたバス停を通らない路線がある乗り場を持つバス停も併せて表示し、そのバス停の乗り場は500mを超えるものも含めて全て出します。まとめではバス停名を見出しにして、その下に乗り場ごとの方面表示を並べます。同一名称のバス停でも固定して統合はしません（駅前・駅北口などの駅周辺、括弧書きで区別される停留所も同じです）。表示範囲は調べたバス停が中心で、例えばAB間300m・BC間400m・AC間650mの時はBで調べるとAとCも出ますが、Aで調べるとBだけでCは出ません。候補同士で、調べたバス停を通らない系統が近い候補でカバーできる候補は出しませんが、近い候補を通らない系統も持つ候補は併せて出します（例: 子飼橋で調べると薬園町と浄行寺の両方が出ます）。空港リムジン・都市間バスは併記の判定から除きますが、停車系統がそれらのみのバス停は、調べたバス停を通らない場合に併せて出します（例: 南小学校前で調べると西合志が出ます）。併記するバス停の乗り場には、調べたバス停の乗り場ごとの道のりを表示します（中心側も上り・下りで乗り場位置が離れている場合があるため。例: 上459m・下419m）。近隣バス停のまとめでは、調べたバス停を通る便は既定で省略し、通らない便を優先表示します（省略中の注記は省略した便が時系列で入る位置に塊ごとに置き、注記をタップすると表示でき、再度タップで省略に戻ります。すべて／乗り場別タブでは全便表示します）。道のりはOpenStreetMapの道路網で計算しています（© OpenStreetMap contributors、ODbL 1.0）。自作停留所（益城・人吉IC・八代IC・新八代駅東口）は併記の対象外です。桜町バスターミナル・熊本駅前ののりば別タブと同じように、ひとつの乗場に対してタブが1つずつあります（乗場が1つの停留所でもその乗場のタブがあります）。表示便数は表示する乗り場数で変わり、発車予測5分以内の便は枠を超えて全部出します。GTFSで乗り場番号が設定されている乗り場（水道町・上熊本駅前・水前寺駅通り・阿蘇くまもと空港など）は「1のりば」のように番号で表示します。降車専用・終点到着便は既定では出さず、件数注記の切替で「着」バッジ付きで表示できます。当日便が全て降車専用・終点到着の乗り場は、切替OFFではまとめのセクションも乗り場タブも出さず、ONで両方出します（桜町バスターミナル・熊本駅前も同じ）。植木ＩＣ・山鹿バスセンター・本渡バスセンター・南熊本駅前・南熊本はGTFSのポール配置が実際の乗り場配置と合わないため、実態の乗り場へ自作で再構成して表示します（植木ＩＣは桜町方面・山鹿方面の一般路線バスと高速バスの3乗り場、山鹿バスセンターは1〜5のりばで1・5のりばは降車専用、本渡バスセンターは1〜4のりばで4のりばは到着・天草産交方面、南熊本駅前と南熊本は共通の乗り場番号で南熊本駅前が1〜4のりば、南熊本が5〜6のりば）。便の振り分けは事業者・系統・行先・乗降区分によるため、実際の乗り場と異なる場合があります。停留所ページのタブ列先頭の「← 検索」やヘッダーの「その他の停留所」を押すと、停留所検索（お気に入り・最近見た停留所を含む）へすぐ戻れます。都市バスの第一環状線・中央環状線（一周する便）・島崎保田窪線（荒尾橋を通る便）・八王寺環状線は、運行経路に合わせて乗車位置で変わる行先表示にしています（環状線は先にある近い2地点を組み合わせた方面表示で、熊本駅止め便は熊本駅が入ると「止め」表示）。停留所検索の「現在位置から探す」「地図で位置を指定」では、基準位置から直線距離で近い順にバス停の発車案内を直接表示し、「続きへ」で次のバス停を追加します（距離は直線距離で、実際の歩行距離とは異なります。乗り場ごとの「経路」で基準位置からその乗り場へのGoogleマップ徒歩経路案内を開けます。位置情報は端末内だけで処理し、経路案内を開いた時だけ基準位置と乗り場の座標がGoogleへ渡ります。地図はOpenStreetMapのタイルを使っています（© OpenStreetMap contributors）。");
     } else if (currentStop === "100002") {
       feat.innerHTML = "<strong>主な行先への次のバス：</strong>" +
         escapeHtml(common.replace("{DESTS}", "熊本駅前・通町筋・熊本城・二の丸駐車場・阿蘇くまもと空港")) +
@@ -7420,25 +7513,30 @@ if (typeof document !== "undefined") {
       render();
     }
   }
-  function selectOtherStop(id) {
+  // poleId 指定時は、その乗り場のタブを開いた扱いにする
+  // （最寄り表示ののりばタップ。2027-01-03 ユーザー指示）。
+  // バス停名タップ（poleId なし）はそのバス停を中心バス停に
+  // したまとめ表示を開く。
+  function selectOtherStop(id, poleId) {
     if (id === "100002" || id === "100339") {
       // 既存2ターミナルは従来の発車案内で表示する
       viewMode = "stop";
       currentStop = id;
-      currentTab = "summary";
+      const platform = poleId ? platformOf(poleId) : "";
+      currentTab = platform ? "pf" + platform : "summary";
       localStorage.setItem("board-view", "stop");
       localStorage.setItem("board-terminal",
         id === "100339" ? "ekimae" : "sakuramachi");
       updateStopUrl(null);
-      pendingAnchor = false;
+      pendingAnchor = currentTab !== "summary";
       renderStopTabs(); renderTabs(); renderLegendTerminal(); render();
-      window.scrollTo(0, 0);
+      if (!pendingAnchor) window.scrollTo(0, 0);
       return;
     }
     viewMode = "other";
     otherStopId = id;
     otherScreen = "page";
-    otherTab = "summary";
+    otherTab = poleId ? "pole:" + poleId : "summary";
     favNotice = "";
     localStorage.setItem("board-view", "other");
     localStorage.setItem("board-other-stop", id);
@@ -7446,10 +7544,10 @@ if (typeof document !== "undefined") {
     recentStops = pushRecentList(recentStops, id, RECENT_STOPS_MAX);
     saveIdList("board-recent-stops", recentStops);
     updateStopUrl(id);
-    pendingAnchor = false;
+    pendingAnchor = otherTab !== "summary";
     ensureOtherData();
     renderStopTabs(); renderTabs(); renderLegendTerminal(); render();
-    window.scrollTo(0, 0);
+    if (!pendingAnchor) window.scrollTo(0, 0);
   }
   function openStopSearch() {
     viewMode = "other";
@@ -7462,6 +7560,214 @@ if (typeof document !== "undefined") {
     ensureOtherData();
     renderStopTabs(); renderTabs(); renderLegendTerminal(); render();
     window.scrollTo(0, 0);
+  }
+  // --- 位置基準の最寄りバス停（2027-01-03 ユーザー指示） ---
+  // 検索画面の「現在位置から探す」「地図で位置を指定」から入る。
+  // 基準位置は端末内だけで処理する。距離は直線距離基準で明示し、
+  // バス停リストではなく最寄りの発車案内（まとめ）を直接出し、
+  // 「続きへ」で2番目、3番目…を追加する。乗り場ごとの表示
+  // 本数は最低2本、経路案内リンクは乗り場ごとに置く。
+  function startNearest(basis) {
+    nearestBasis = basis;
+    nearestShown = 1;
+    nearestNotice = "";
+    nearestList = stopsIndexState.data
+      ? nearestStopsByLocation(
+          stopsIndexState.data.stops, basis.lat, basis.lon)
+      : [];
+    viewMode = "other";
+    otherScreen = "nearest";
+    localStorage.setItem("board-view", "other");
+    localStorage.setItem("board-other-screen", "search");
+    updateStopUrl(null);
+    pendingAnchor = false;
+    ensureOtherData();
+    renderStopTabs(); renderTabs(); renderLegendTerminal(); render();
+    window.scrollTo(0, 0);
+  }
+  function locateAndStartNearest() {
+    if (locating) return;
+    if (!navigator.geolocation) {
+      nearestNotice =
+        "この端末・ブラウザでは位置情報を取得できません。" +
+        "「地図で位置を指定」をご利用ください。";
+      render();
+      return;
+    }
+    locating = true;
+    nearestNotice = "現在位置を取得中…";
+    render();
+    navigator.geolocation.getCurrentPosition((pos) => {
+      locating = false;
+      startNearest({
+        lat: pos.coords.latitude,
+        lon: pos.coords.longitude,
+        label: "現在位置",
+        accuracy: Number.isFinite(pos.coords.accuracy)
+          ? Math.round(pos.coords.accuracy) : null,
+      });
+    }, () => {
+      locating = false;
+      nearestNotice =
+        "現在位置を取得できませんでした。位置情報の許可を確認するか、" +
+        "「地図で位置を指定」をご利用ください。";
+      if (viewMode === "other" && otherScreen === "search") render();
+    }, { enableHighAccuracy: true, timeout: 10000, maximumAge: 60000 });
+  }
+  function openMapPick() {
+    const base = nearestBasis ||
+      { lat: 32.8031, lon: 130.7079 }; // 熊本市中心部
+    mapPick = {
+      centerLat: base.lat, centerLon: base.lon,
+      pinLat: base.lat, pinLon: base.lon, zoom: 15,
+    };
+    viewMode = "other";
+    otherScreen = "map";
+    localStorage.setItem("board-view", "other");
+    localStorage.setItem("board-other-screen", "search");
+    updateStopUrl(null);
+    pendingAnchor = false;
+    ensureOtherData();
+    renderStopTabs(); renderTabs(); renderLegendTerminal(); render();
+    window.scrollTo(0, 0);
+  }
+  // 地図タイル（OpenStreetMap標準タイル。自前描画でCDN依存なし。
+  // 帰属表示を常時出し、タイルは表示範囲分だけ取得する）
+  function lonToTileX(lon, zoom) {
+    return (lon + 180) / 360 * Math.pow(2, zoom);
+  }
+  function latToTileY(lat, zoom) {
+    const rad = lat * Math.PI / 180;
+    return (1 - Math.log(Math.tan(rad) + 1 / Math.cos(rad)) / Math.PI) /
+      2 * Math.pow(2, zoom);
+  }
+  function tileXToLon(x, zoom) {
+    return x / Math.pow(2, zoom) * 360 - 180;
+  }
+  function tileYToLat(y, zoom) {
+    const n = Math.PI - 2 * Math.PI * y / Math.pow(2, zoom);
+    return 180 / Math.PI * Math.atan(0.5 * (Math.exp(n) - Math.exp(-n)));
+  }
+  function updateMapPickTiles() {
+    const box = $("map-pick");
+    if (!box || !mapPick) return;
+    const w = box.clientWidth, h = box.clientHeight;
+    if (!w || !h) return;
+    const zoom = mapPick.zoom;
+    const cx = lonToTileX(mapPick.centerLon, zoom) * 256;
+    const cy = latToTileY(mapPick.centerLat, zoom) * 256;
+    const x0 = Math.floor((cx - w / 2) / 256);
+    const x1 = Math.floor((cx + w / 2) / 256);
+    const y0 = Math.floor((cy - h / 2) / 256);
+    const y1 = Math.floor((cy + h / 2) / 256);
+    const maxTile = Math.pow(2, zoom) - 1;
+    let html = "";
+    for (let ty = y0; ty <= y1; ty++) {
+      if (ty < 0 || ty > maxTile) continue;
+      for (let tx = x0; tx <= x1; tx++) {
+        const wrapped = ((tx % (maxTile + 1)) + maxTile + 1) % (maxTile + 1);
+        html += `<img class="map-tile" alt="" draggable="false" ` +
+          `src="https://tile.openstreetmap.org/${zoom}/${wrapped}/${ty}.png" ` +
+          `style="left:${Math.round(tx * 256 - (cx - w / 2))}px;` +
+          `top:${Math.round(ty * 256 - (cy - h / 2))}px">`;
+      }
+    }
+    $("map-tiles").innerHTML = html;
+    const pin = $("map-pin");
+    if (pin) {
+      const px = lonToTileX(mapPick.pinLon, zoom) * 256 - (cx - w / 2);
+      const py = latToTileY(mapPick.pinLat, zoom) * 256 - (cy - h / 2);
+      pin.style.left = Math.round(px) + "px";
+      pin.style.top = Math.round(py) + "px";
+    }
+  }
+  function bindMapPick() {
+    const box = $("map-pick");
+    if (!box || !mapPick) return;
+    updateMapPickTiles();
+    const pointers = new Map();
+    let dragStart = null;
+    let pinchStart = null;
+    const toLatLon = (ev) => {
+      const rect = box.getBoundingClientRect();
+      const zoom = mapPick.zoom;
+      const cx = lonToTileX(mapPick.centerLon, zoom) * 256;
+      const cy = latToTileY(mapPick.centerLat, zoom) * 256;
+      const px = cx - rect.width / 2 + (ev.clientX - rect.left);
+      const py = cy - rect.height / 2 + (ev.clientY - rect.top);
+      return { lat: tileYToLat(py / 256, zoom),
+        lon: tileXToLon(px / 256, zoom) };
+    };
+    box.addEventListener("pointerdown", (ev) => {
+      box.setPointerCapture(ev.pointerId);
+      pointers.set(ev.pointerId, { x: ev.clientX, y: ev.clientY });
+      if (pointers.size === 1) {
+        dragStart = { x: ev.clientX, y: ev.clientY,
+          centerLat: mapPick.centerLat, centerLon: mapPick.centerLon,
+          moved: false, t: Date.now() };
+        pinchStart = null;
+      } else if (pointers.size === 2) {
+        const pts = [...pointers.values()];
+        pinchStart = {
+          dist: Math.hypot(pts[0].x - pts[1].x, pts[0].y - pts[1].y),
+          zoom: mapPick.zoom,
+        };
+        dragStart = null;
+      }
+    });
+    box.addEventListener("pointermove", (ev) => {
+      if (!pointers.has(ev.pointerId)) return;
+      pointers.set(ev.pointerId, { x: ev.clientX, y: ev.clientY });
+      if (pinchStart && pointers.size === 2) {
+        const pts = [...pointers.values()];
+        const dist = Math.hypot(pts[0].x - pts[1].x, pts[0].y - pts[1].y);
+        if (dist > 0 && pinchStart.dist > 0) {
+          const zoom = Math.max(10, Math.min(18,
+            pinchStart.zoom + Math.round(Math.log2(dist / pinchStart.dist))));
+          if (zoom !== mapPick.zoom) {
+            mapPick.zoom = zoom;
+            updateMapPickTiles();
+          }
+        }
+        return;
+      }
+      if (!dragStart) return;
+      const dx = ev.clientX - dragStart.x;
+      const dy = ev.clientY - dragStart.y;
+      if (Math.abs(dx) + Math.abs(dy) > 6) dragStart.moved = true;
+      if (!dragStart.moved) return;
+      const zoom = mapPick.zoom;
+      const cx = lonToTileX(dragStart.centerLon, zoom) * 256 - dx;
+      const cy = latToTileY(dragStart.centerLat, zoom) * 256 - dy;
+      mapPick.centerLon = tileXToLon(cx / 256, zoom);
+      mapPick.centerLat = Math.max(-85, Math.min(85,
+        tileYToLat(cy / 256, zoom)));
+      updateMapPickTiles();
+    });
+    const finish = (ev) => {
+      const wasTap = dragStart && !dragStart.moved &&
+        Date.now() - dragStart.t < 600 && pointers.size === 1;
+      pointers.delete(ev.pointerId);
+      if (pointers.size < 2) pinchStart = null;
+      if (wasTap) {
+        const ll = toLatLon(ev);
+        mapPick.pinLat = ll.lat;
+        mapPick.pinLon = ll.lon;
+        updateMapPickTiles();
+      }
+      if (!pointers.size) dragStart = null;
+    };
+    box.addEventListener("pointerup", finish);
+    box.addEventListener("pointercancel", finish);
+    box.addEventListener("wheel", (ev) => {
+      ev.preventDefault();
+      const zoom = Math.max(10, Math.min(18,
+        mapPick.zoom + (ev.deltaY < 0 ? 1 : -1)));
+      if (zoom !== mapPick.zoom) {
+        mapPick.zoom = zoom;
+        updateMapPickTiles();
+      }
+    }, { passive: false });
   }
   // すべて／のりば別／ポールごとのタブの行一覧（発車＋着便を定刻順に混ぜる）。
   // 次発・初期アンカーは乗車できる便だけで決める。
@@ -7499,6 +7805,194 @@ if (typeof document !== "undefined") {
     const label = m ? `${Number(m[2])}/${Number(m[3])}` : serviceDate;
     return `<div class="empty">翌運行日（${escapeHtml(label)}）分の時刻表です。発車案内は午前4時に切り替わります（前日発車済みの便は表示できません）。</div>`;
   }
+  // 最寄りの発車案内（まとめ表示を直接出す）。バス停名タップで
+  // そのバス停を中心バス停にした停留所ページ、のりば見出し
+  // タップでそののりばのタブを開く。経路案内は乗り場ごと。
+  function renderNearest(nowUnix, content) {
+    const basis = nearestBasis;
+    const headHtml = `<div class="stop-page-head">` +
+      `<button class="chip" type="button" data-other-back="1">← 停留所検索</button>` +
+      `<h2>位置から最寄りのバス停</h2></div>`;
+    if (!basis) {
+      content.innerHTML = headHtml +
+        `<div class="empty">基準位置が指定されていません。停留所検索から「現在位置から探す」または「地図で位置を指定」を選んでください。</div>`;
+      return;
+    }
+    const basisHtml = `<div class="nearest-basis">基準：<strong>${escapeHtml(basis.label)}</strong>` +
+      (basis.accuracy !== null && basis.accuracy !== undefined
+        ? `（精度約${basis.accuracy}m）` : "") +
+      `<br>距離は<strong>直線距離</strong>です。実際の歩行距離は乗り場ごとの「経路」で確認できます。` +
+      `<div class="loc-btns nearest-basis-btns">` +
+      `<button class="loc-btn" type="button" data-locate-nearest="1"${locating ? " disabled" : ""}>現在位置から探す</button>` +
+      `<button class="loc-btn" type="button" data-map-pick="1">地図で位置を指定</button>` +
+      `</div></div>` +
+      (nearestNotice
+        ? `<div class="fav-notice">${escapeHtml(nearestNotice)}</div>` : "");
+    if (!stopsIndexState.data) {
+      content.innerHTML = headHtml + basisHtml +
+        (stopsIndexState.status === "error"
+          ? `<div class="empty">停留所一覧を取得できませんでした。<button class="chip" type="button" data-other-retry="1">再取得</button></div>`
+          : `<div class="loading">停留所一覧を読み込み中…<button class="chip" type="button" data-other-retry="1">再取得</button></div>`);
+      return;
+    }
+    if (!nearestList.length) {
+      nearestList = nearestStopsByLocation(
+        stopsIndexState.data.stops, basis.lat, basis.lon);
+    }
+    const tripsAll = tripsAllState.data;
+    if (!tripsAll) {
+      content.innerHTML = headHtml + basisHtml +
+        (tripsAllState.status === "error"
+          ? `<div class="empty">発車情報を取得できませんでした。<button class="chip" type="button" data-other-retry="1">再取得</button></div>`
+          : `<div class="loading">発車情報を読み込み中…<button class="chip" type="button" data-other-retry="1">再取得</button></div>`);
+      return;
+    }
+    if (debugMode && debugSnapshot &&
+        debugSnapshot.serviceDate !== tripsAll.serviceDate) {
+      content.innerHTML = headHtml + basisHtml +
+        `<div class="empty">記録なし（デバッグ対象日 ${escapeHtml(debugSnapshot.serviceDate)} の停留所データが保持されていないため、最寄りの発車案内は再現できません）。</div>`;
+      return;
+    }
+    if (!debugMode && (!obs || obs.serviceDate !== tripsAll.serviceDate)) {
+      obs = loadObservations(tripsAll.serviceDate);
+    }
+    const obsForBoard = obs && obs.serviceDate === tripsAll.serviceDate
+      ? obs : null;
+    const shown = nearestList.slice(0, nearestShown);
+    const fares = {};
+    const sections = [];
+    const newDepCache = new Map();
+    let arrivalTotal = 0;
+    shown.forEach((near, rank) => {
+      const shardState = shardStates.get(near.id);
+      const shard = shardState ? shardState.data : null;
+      const stopHead = `<button class="nearest-stop-head" type="button" ` +
+        `data-nearest-stop="${escapeHtml(near.id)}" ` +
+        `aria-label="${escapeHtml(near.name)}を中心バス停にして表示">` +
+        `<span class="nearest-rank">${rank + 1}番目</span>` +
+        `<span class="nearest-stop-name">${escapeHtml(near.name)}</span>` +
+        `<span class="nearest-dist"><span class="nearest-dist-m">${escapeHtml(formatStraightDistanceM(near.distanceM))}</span>` +
+        `<span class="nearest-dist-kind">直線距離</span></span></button>`;
+      if (!shard || shard.serviceDate !== tripsAll.serviceDate) {
+        sections.push(`<div class="nearest-section" id="nearest-${rank}">` +
+          stopHead +
+          (shardState && shardState.status === "error"
+            ? `<div class="empty">この停留所の発車情報を取得できませんでした。<button class="chip" type="button" data-other-retry="1">再取得</button></div>`
+            : `<div class="loading">発車情報を読み込み中…</div>`) +
+          `</div>`);
+        return;
+      }
+      Object.assign(fares, shard.fares || {});
+      const allPoles = (shard.stop && shard.stop.poles) || [];
+      // 最寄り表示はそのバス停自身の乗り場だけを出す（近隣併記は
+      // バス停名タップで中心バス停にした停留所ページ側）
+      const ownPoles = allPoles.filter(
+        (pole) => !pole.base || pole.base === near.id);
+      const { departures, arrivals: arrivalInputs } =
+        buildShardDepartures(shard, tripsAll);
+      arrivalTotal += arrivalInputs.filter(
+        (d) => ownPoles.some((pole) => pole.id === d.stopId)).length;
+      const boardData = {
+        ...tripsAll,
+        stops: { [near.id]: { name: near.name, platforms: [] } },
+        fares: shard.fares || {},
+      };
+      if (!debugMode && obsForBoard && serverActuals) {
+        const merged = mergeServerActuals(obsForBoard, serverActuals, boardData);
+        if (merged) saveObservations(obsForBoard);
+      }
+      const board = buildBoard(boardData, near.id, RT, nowUnix, vehHistory, {
+        obs: obsForBoard,
+        departures,
+        arrivals: showArrivals ? arrivalInputs : [],
+        skipAccumulate: true,
+      });
+      const deps = board.deps;
+      const arrivals = board.arrivals;
+      const dayStart = board.dayStart;
+      renderDayStart = dayStart;
+      for (const d of [...deps, ...arrivals]) {
+        newDepCache.set(depKeyOf(d), d);
+      }
+      const arrivalOnlyIds = new Set([
+        ...ownPoles.filter((pole) => pole.arrivalOnly).map((pole) => pole.id),
+        ...arrivalOnlyPoleIds(departures, arrivalInputs),
+      ]);
+      const visiblePoleList = visiblePoles(
+        ownPoles, showArrivals, arrivalOnlyIds, near.id);
+      const poleSymbols = poleSymbolsById(allPoles);
+      // 乗り場ごとの表示本数は最低2本（2027-01-03 ユーザー指示）
+      const limit = Math.max(2,
+        summaryLimitForPoleCount(visiblePoleList.length));
+      const upcomingArrivals = showArrivals
+        ? arrivals.filter((d) => !d.departed && !d.cancelled && !d.skipped &&
+            ownPoles.some((pole) => pole.id === d.stopId))
+        : [];
+      const ownDeps = deps.filter(
+        (d) => ownPoles.some((pole) => pole.id === d.stopId));
+      let body;
+      if (isBeforeOperatingDay(tripsAll.serviceDate, nowUnix)) {
+        body = `<div class="group-end">本日の運行は終了しました（発車案内は午前4時に切り替わります）</div>`;
+      } else if (!ownDeps.length && !upcomingArrivals.length) {
+        body = `<div class="group-end">${arrivalInputs.length ? "本日の発車はありません" : "本日の運行はありません"}</div>`;
+      } else if (ownDeps.length &&
+          ownDeps.every((d) => d.departed || d.cancelled || d.skipped) &&
+          !upcomingArrivals.length) {
+        body = `<div class="group-end">本日の運行は終了しました</div>`;
+      } else {
+        const poleSections = visiblePoleList.map((pole) => {
+          const arrivalOnly = isArrivalOnlyPole(pole, arrivalOnlyIds);
+          const group = arrivalOnly && showArrivals
+            ? arrivals.filter((d) => d.stopId === pole.id)
+            : deps.filter((d) => d.stopId === pole.id);
+          const { picked } = pickStopSummary(group, nowUnix, limit);
+          const label = arrivalOnly
+            ? "降車専用"
+            : directionLabel(group, tripsAll.stopNames) ||
+              pole.direction || "";
+          const platformLabel = polePlatformLabel(pole) ||
+            (pole.label ? String(pole.label) : "");
+          const routeUrl = googleMapsDirectionsUrl(
+            basis.lat, basis.lon, pole.lat, pole.lon);
+          const rowsHtml = picked.length
+            ? picked.map((d) => compactRowHtml(d, nowUnix, dayStart)).join("")
+            : `<div class="group-end">${group.length ? "本日分は終了しました" : "本日の運行はありません"}</div>`;
+          return `<div class="pf-section pole-section"><div class="pf-rows">` +
+            `<div class="pole-head">` +
+            `<button class="pole-head-btn" type="button" ` +
+            `data-nearest-pole="${escapeHtml(near.id)}|${escapeHtml(pole.id)}" ` +
+            `aria-label="${escapeHtml(near.name)}のこの乗り場のタブを開く">` +
+            (ownPoles.length > 1 &&
+                !(platformLabel && pole.variant === undefined)
+              ? `<span class="pole-sym">${escapeHtml(poleSymbols[pole.id] || "")}</span>` : "") +
+            (platformLabel
+              ? `<span class="pole-platform">${escapeHtml(platformLabel)}</span>` : "") +
+            (pole.dir && !platformLabel
+              ? `<span class="pole-platform">${escapeHtml(pole.dir)}</span>` : "") +
+            (label ? `<span class="pole-dir">${escapeHtml(label)}</span>` : "") +
+            `</button>` +
+            (routeUrl
+              ? `<a class="pole-map" href="${escapeHtml(routeUrl)}" target="_blank" rel="noopener" aria-label="基準位置からこの乗り場へのGoogleマップ徒歩経路案内を開く">経路</a>` : "") +
+            `</div>${rowsHtml}</div></div>`;
+        });
+        body = columnGridHtml(poleSections);
+      }
+      sections.push(`<div class="nearest-section" id="nearest-${rank}">` +
+        stopHead + body + `</div>`);
+    });
+    detailData = { ...tripsAll, stops: {}, fares };
+    const prevDetailDep = detailKey ? depCache.get(detailKey) : null;
+    depCache = newDepCache;
+    if (detailKey && prevDetailDep && !depCache.has(detailKey)) {
+      depCache.set(detailKey, prevDetailDep);
+    }
+    const moreHtml = nearestShown < nearestList.length
+      ? `<button class="nearest-more" type="button" data-nearest-more="1">続きへ` +
+        `<small>${nearestShown + 1}番目に近いバス停の発車案内を表示</small></button>`
+      : `<div class="stop-search-note">最寄りのバス停はここまでです（全${nearestList.length}件）。</div>`;
+    content.innerHTML = headHtml + basisHtml +
+      arrivalNoteHtml(arrivalTotal) + sections.join("") + moreHtml;
+  }
   function renderOther(nowUnix) {
     renderNowUnix = nowUnix;
     $("clock").textContent = new Date(nowUnix * 1000).toLocaleTimeString("ja-JP",
@@ -7532,6 +8026,12 @@ if (typeof document !== "undefined") {
         `<div class="stop-search"><input id="stop-search-input" type="search" ` +
         `placeholder="停留所名・読みで検索" value="${escapeHtml(stopQuery)}" ` +
         `autocomplete="off" enterkeyhint="search">` +
+        `<div class="loc-btns">` +
+        `<button class="loc-btn" type="button" data-locate-nearest="1"${locating ? " disabled" : ""}>現在位置から探す<small>端末の位置情報を使う</small></button>` +
+        `<button class="loc-btn" type="button" data-map-pick="1">地図で位置を指定<small>地図をタップして決める</small></button>` +
+        `</div>` +
+        (nearestNotice
+          ? `<div class="fav-notice">${escapeHtml(nearestNotice)}</div>` : "") +
         `<div id="stop-search-results">${searchResultsHtml()}</div></div>`;
       if (focusSearchInput) {
         focusSearchInput = false;
@@ -7539,6 +8039,36 @@ if (typeof document !== "undefined") {
         if (el) el.focus();
       }
       lastMinute = Math.floor(nowUnix / 60);
+      return;
+    }
+    if (otherScreen === "map") {
+      $("tabs-wrap").style.display = "none";
+      $("alerts").style.display = "none";
+      if (!mapPick) openMapPick();
+      content.innerHTML =
+        `<div class="stop-page-head">` +
+        `<button class="chip" type="button" data-other-back="1">← 停留所検索</button>` +
+        `<h2>位置を指定</h2></div>` +
+        `<div class="stop-search-note">地図をタップするとピンが移動します。ドラッグで地図移動、＋－・ピンチ・ホイールで拡大縮小できます。探す基準の位置にピンを合わせてください。</div>` +
+        `<div id="map-pick" class="map-pick">` +
+        `<div id="map-tiles"></div>` +
+        `<div id="map-pin" class="map-pin"><div class="map-pin-dot"></div><div class="map-pin-label">この位置</div></div>` +
+        `<div class="map-zoom"><button type="button" data-map-zoom="1" aria-label="地図を拡大">＋</button><button type="button" data-map-zoom="-1" aria-label="地図を縮小">－</button></div>` +
+        `<div class="map-attr">© <a href="https://www.openstreetmap.org/copyright" target="_blank" rel="noopener">OpenStreetMap</a> contributors</div>` +
+        `</div>` +
+        `<button class="nearest-confirm" type="button" data-map-confirm="1">この位置から探す</button>`;
+      bindMapPick();
+      lastMinute = Math.floor(nowUnix / 60);
+      return;
+    }
+    if (otherScreen === "nearest") {
+      $("tabs-wrap").style.display = "none";
+      $("alerts").style.display = "";
+      renderNearest(nowUnix, content);
+      renderAlerts();
+      setupMarquees();
+      lastMinute = Math.floor(nowUnix / 60);
+      if (detailKey) renderDetail();
       return;
     }
     $("tabs-wrap").style.display = "";
@@ -7883,8 +8413,9 @@ if (typeof document !== "undefined") {
   }
   function render() {
     const nowUnix = effectiveNowUnix();
-    if (viewMode === "other" && otherScreen === "search") {
-      // 検索画面はデバッグ記録の有無によらず使える
+    if (viewMode === "other" &&
+        (otherScreen === "search" || otherScreen === "map")) {
+      // 検索画面・地図指定はデバッグ記録の有無によらず使える
       renderOther(nowUnix);
       return;
     }
@@ -8458,6 +8989,47 @@ if (typeof document !== "undefined") {
       }
       if (ev.target.closest("[data-other-back]")) {
         openStopSearch();
+        return;
+      }
+      if (ev.target.closest("[data-locate-nearest]")) {
+        locateAndStartNearest();
+        return;
+      }
+      if (ev.target.closest("[data-map-pick]")) {
+        openMapPick();
+        return;
+      }
+      const zoomBtn = ev.target.closest("[data-map-zoom]");
+      if (zoomBtn && mapPick) {
+        mapPick.zoom = Math.max(10, Math.min(18,
+          mapPick.zoom + Number(zoomBtn.getAttribute("data-map-zoom"))));
+        updateMapPickTiles();
+        return;
+      }
+      if (ev.target.closest("[data-map-confirm]") && mapPick) {
+        startNearest({ lat: mapPick.pinLat, lon: mapPick.pinLon,
+          label: "指定した位置", accuracy: null });
+        return;
+      }
+      if (ev.target.closest("[data-nearest-more]")) {
+        nearestShown += 1;
+        ensureOtherData();
+        render();
+        const el = document.getElementById(
+          "nearest-" + (nearestShown - 1));
+        if (el) el.scrollIntoView({ behavior: "auto", block: "start" });
+        return;
+      }
+      const nearestPoleBtn = ev.target.closest("[data-nearest-pole]");
+      if (nearestPoleBtn) {
+        const [stopId, poleId] = String(
+          nearestPoleBtn.getAttribute("data-nearest-pole")).split("|");
+        selectOtherStop(stopId, poleId);
+        return;
+      }
+      const nearestStopBtn = ev.target.closest("[data-nearest-stop]");
+      if (nearestStopBtn) {
+        selectOtherStop(nearestStopBtn.getAttribute("data-nearest-stop"));
         return;
       }
       const omitBtn = ev.target.closest("[data-omit-toggle]");
