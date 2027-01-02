@@ -960,12 +960,15 @@ def compute_nearby_poles(bases, pole_info, pole_route_codes=None,
     （例: 大津町役場中心の大津中央）ため、合算はしない。
 
     戻り値: (中心基礎ID -> [(相手ポールID, 道のりm or None,
-                              直線仮判定)], 統計dict)。
+                              直線仮判定,
+                              {中心ポールID: 道のりm or None})],
+             統計dict)。
     相手ポールの道のりは中心の乗り場からの最短値で、500mを
-    超える乗り場も実値を入れる。経路なし（キャッシュ None）や
-    キャッシュに無い遠い乗り場は None（見出しの距離表示は
-    フロントがバス停内の最短 walkM を使うため、対象判定に
-    使った近接乗り場の最短値が表示される）。
+    超える乗り場も実値を入れる。あわせて中心乗り場ごとの
+    道のりも持たせる（中心側も上り・下りで乗り場位置が
+    離れている場合があるため。2027-01-02 ユーザー指示）。
+    経路なし（キャッシュ None）やキャッシュに無い遠い
+    組み合わせは None。
     """
     pole_route_codes = pole_route_codes or {}
     in_pref_bases = in_pref_bases or set()
@@ -1009,6 +1012,22 @@ def compute_nearby_poles(bases, pole_info, pole_route_codes=None,
             if d is not None and (best is None or d < best):
                 best, best_fallback = d, fallback
         return best, best_fallback
+
+    def walk_distances_from_center(center, other):
+        """中心乗り場ごとの相手乗り場への道のり。
+
+        直線仮判定で500mを超える組み合わせは、道のりとして
+        出せる値が無いため None（最短値の扱いと同じ）。
+        """
+        out = {}
+        for center_pole in bases[center]:
+            d, fallback = pole_walk_distance(
+                center_pole, other, pole_info, cache)
+            if fallback and (d is None
+                             or d > NEARBY_WALK_DISTANCE_M):
+                d = None
+            out[center_pole] = d
+        return out
 
     nearby_by_center = {}
     fallback_pairs = 0
@@ -1090,11 +1109,12 @@ def compute_nearby_poles(bases, pole_info, pole_route_codes=None,
                 if fallback and (d is None
                                  or d > NEARBY_WALK_DISTANCE_M):
                     d, fallback = None, False
-                kept.append((other, d, fallback))
+                kept.append((other, d, fallback,
+                             walk_distances_from_center(center, other)))
         if kept:
             nearby_by_center[center] = kept
     counts = [len(v) for v in nearby_by_center.values()]
-    base_counts = [len({parent_of(p) for p, _d, _f in v})
+    base_counts = [len({parent_of(p) for p, _d, _f, _w in v})
                    for v in nearby_by_center.values()]
     stats = {
         "centers": len(nearby_by_center),
@@ -3724,7 +3744,7 @@ def main():
                       f"{pole_info[p]['name']}[{p}]:"
                       f"{d:.0f}m" if d is not None else
                       f"{pole_info[p]['name']}[{p}]:-m"
-                      for p, d, _f in nearby_by_center.get(center, [])),
+                      for p, d, _f, _w in nearby_by_center.get(center, [])),
                   file=sys.stderr)
     # 上り／下り判定（県内停留所だけ数える。証拠判定できない
     # 2ポールは桜町までのバス停数が少ない方を上りとする）
@@ -3877,7 +3897,8 @@ def main():
         suffix = pole_suffix(pole)
         return (0, int(suffix), pole) if suffix.isdigit() else (1, 0, pole)
 
-    def pole_obj(pole, variant=None, sym=None, order=None, walk_m=None):
+    def pole_obj(pole, variant=None, sym=None, order=None, walk_m=None,
+                 walk_from=None):
         info = pole_info[pole]
         obj = {"id": pole, "suffix": pole_suffix(pole),
                "lat": info["lat"], "lon": info["lon"]}
@@ -3917,6 +3938,15 @@ def main():
                 obj["sym"] = sym
             if walk_m is not None:
                 obj["walkM"] = round(walk_m)
+            # 中心乗り場ごとの道のり（相手乗り場の見出し・タブに
+            # 「上459m・下419m」のように出す。2027-01-02
+            # ユーザー指示）。値が取れた組み合わせだけ入れる
+            if walk_from:
+                entries = [[pid, round(d)]
+                           for pid, d in walk_from.items()
+                           if d is not None]
+                if entries:
+                    obj["walkFrom"] = entries
         return obj
 
     def base_sort_key(base):
@@ -4056,7 +4086,8 @@ def main():
         }
 
     def display_poles_for(center):
-        """表示乗り場 [(ポール, 道のりm or None)] を表示順で返す。
+        """表示乗り場 [(ポール, 道のりm or None,
+        中心乗り場別道のり or None)] を表示順で返す。
 
         先頭は中心バス停の全乗り場（枝番順）、続いて近接バス停を
         バス停ごとにまとめ（バス停の最短道のり順）、バス停内は
@@ -4065,18 +4096,20 @@ def main():
         center_poles = sorted(bases[center], key=pole_sort_key)
         nearby = nearby_by_center.get(center, [])
         by_base = {}
-        for pole, d, _fallback in nearby:
-            by_base.setdefault(parent_of(pole), []).append((pole, d))
+        for pole, d, _fallback, walk_from in nearby:
+            by_base.setdefault(parent_of(pole), []).append(
+                (pole, d, walk_from))
         ordered_bases = sorted(
             by_base,
-            key=lambda b: (min((d for _p, d in by_base[b]
+            key=lambda b: (min((d for _p, d, _w in by_base[b]
                                 if d is not None), default=float("inf")),
                            b))
-        out = [(pole, None) for pole in center_poles]
+        out = [(pole, None, None) for pole in center_poles]
         for base in ordered_bases:
-            for pole, d in sorted(by_base[base],
-                                  key=lambda pd: pole_sort_key(pd[0])):
-                out.append((pole, d))
+            for pole, d, walk_from in sorted(
+                    by_base[base],
+                    key=lambda pd: pole_sort_key(pd[0])):
+                out.append((pole, d, walk_from))
         return out
 
     def display_pole_objs(display):
@@ -4085,12 +4118,12 @@ def main():
         # 区別・記号の頭1文字・中心からの道のりを持たせ、まとめは
         # バス停名見出しの下に乗り場を並べる階層表示になる。
         display_bases = []
-        for pole, _d in display:
+        for pole, _d, _w in display:
             base = parent_of(pole)
             if base not in display_bases:
                 display_bases.append(base)
         if len(display_bases) < 2:
-            return [pole_obj(pole) for pole, _d in display]
+            return [pole_obj(pole) for pole, _d, _w in display]
         heads = {}
         used = set()
         for member in display_bases:
@@ -4116,18 +4149,18 @@ def main():
                              pick if not variant or pick != variant[0]
                              else "")
         pole_objs = []
-        for order, (pole, d) in enumerate(display):
+        for order, (pole, d, walk_from) in enumerate(display):
             variant, sym = heads[parent_of(pole)]
             pole_objs.append(pole_obj(
                 pole, variant=variant, sym=sym, order=order,
-                walk_m=d))
+                walk_m=d, walk_from=walk_from))
         return pole_objs
 
     for center in sorted(in_pref_bases, key=base_sort_key):
         display = display_poles_for(center)
         display_pole_ids = {pole for pole, _d in display}
         display_bases = []
-        for pole, _d in display:
+        for pole, _d, _w in display:
             base = parent_of(pole)
             if base not in display_bases:
                 display_bases.append(base)

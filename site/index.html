@@ -487,7 +487,7 @@
   .stop-page-head { display: flex; align-items: center; gap: 0.625rem; padding: 0.375rem 0 0.5rem; }
   .stop-page-head h2 { flex: 1 1 auto; min-width: 0; font-size: 1.25rem; font-weight: 900; margin: 0; overflow-wrap: anywhere; }
   .stop-paren { color: var(--dim); font-size: 0.75rem; font-weight: 400; margin-left: 0.25rem; }
-  .pole-head { display: flex; align-items: center; gap: 0.5rem; padding: 0.4375rem 0.5rem; border-bottom: 1px solid var(--border); background: var(--surface); }
+  .pole-head { display: flex; align-items: center; gap: 0.5rem; flex-wrap: wrap; padding: 0.4375rem 0.5rem; border-bottom: 1px solid var(--border); background: var(--surface); }
   .pole-sym { flex: 0 0 auto; min-width: 1.75rem; height: 1.75rem; padding: 0 0.25rem; background: var(--surface-raised); color: var(--accent); display: inline-flex; align-items: center; justify-content: center; font-size: 1rem; font-weight: 900; white-space: nowrap; }
   .pole-platform { flex: 0 0 auto; font-weight: 900; font-size: 0.8125rem; white-space: nowrap; }
   /* 統合バス停の階層表示: 統合元のバス停名は乗り場表示の
@@ -497,7 +497,12 @@
   .member-name { flex: 0 1 auto; min-width: 0; font-weight: 900; font-size: 1rem; overflow-wrap: anywhere; }
   .member-section .pole-section { border-bottom: none; }
   .pole-name { flex: 0 1 auto; min-width: 0; font-weight: 900; font-size: 0.875rem; overflow-wrap: anywhere; }
-  .pole-distance { flex: 0 0 auto; font-size: 0.75rem; color: var(--dim); white-space: nowrap; }
+  .pole-distance { flex: 0 1 auto; min-width: 0; font-size: 0.75rem; color: var(--dim); overflow-wrap: anywhere; }
+  /* 近隣バス停併記時の省略注記（省略便が時系列で入る位置に
+     塊ごとに置く。タップで省略解除・再度タップで省略。
+     高さはできる限り小さく: 0.625rem文字・行高0.75rem・
+     上下余白0.125remで境界線込み約17px、全幅タップ可） */
+  .omit-note { display: block; width: 100%; box-sizing: border-box; background: none; border: none; border-bottom: 1px dashed var(--border); color: var(--dim); font-size: 0.625rem; line-height: 0.75rem; text-align: left; padding: 0.125rem 0.5rem; cursor: pointer; }
   .pole-count { flex: 0 0 auto; font-size: 0.75rem; color: var(--dim); white-space: nowrap; }
   .pole-dir { flex: 1 1 auto; min-width: 0; font-weight: 700; font-size: 0.875rem; overflow-wrap: anywhere; }
   .pole-map { flex: 0 0 auto; color: var(--accent); font-size: 0.75rem; font-weight: 700; text-decoration: none; border: 1px solid var(--accent); border-radius: 0.375rem; padding: 0.25rem 0.5rem; }
